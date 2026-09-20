@@ -101,7 +101,7 @@ def load_cpp_extension(
     cpp_ext = types.ModuleType(f"{package_name}._cpp_ext")
     if extension is not None:
         for name in dir(extension):
-            if not name.startswith("_"):
+            if not name.startswith("_") or name == "_source_action_prefix_enabled":
                 setattr(cpp_ext, name, getattr(extension, name))
 
     sys.modules[cpp_ext.__name__] = cpp_ext

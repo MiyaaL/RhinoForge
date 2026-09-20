@@ -5,7 +5,10 @@
 #include <string>
 
 namespace rpu_source_ops {
-struct Configuration { bool gelu = false, layernorm = false, rmsnorm = false; };
+struct Configuration {
+    bool gelu = false, layernorm = false, rmsnorm = false;
+    bool action_prefix = false;
+};
 inline Configuration parse(const char* value) {
     Configuration config;
     if (!value || !*value) return config;
@@ -17,7 +20,9 @@ inline Configuration parse(const char* value) {
         if (token == "gelu") config.gelu = true;
         else if (token == "layernorm") config.layernorm = true;
         else if (token == "rmsnorm") config.rmsnorm = true;
-        else throw std::invalid_argument("RPU_SOURCE_OPS accepts only gelu,layernorm,rmsnorm or an empty value");
+        else if (token == "action_prefix") config.action_prefix = true;
+        else throw std::invalid_argument(
+            "RPU_SOURCE_OPS accepts only gelu,layernorm,rmsnorm,action_prefix or an empty value");
         if (comma == std::string::npos) break;
         start = comma + 1;
     }

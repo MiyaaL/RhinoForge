@@ -357,16 +357,22 @@ void KernelCache::initialize() {
 
     const auto& source = rpu_source_ops::configuration();
 #ifndef RPU_HAS_SOURCE_OPS
-    TORCH_CHECK(!source.gelu && !source.layernorm && !source.rmsnorm,
+    TORCH_CHECK(!source.gelu && !source.layernorm && !source.rmsnorm &&
+                    !source.action_prefix,
                 "RPU_SOURCE_OPS requires a RhinoForge build linked with rpu_ops; configure rpu_ops_DIR");
 #else
-    if (source.gelu || source.layernorm || source.rmsnorm) {
+    if (source.gelu || source.layernorm || source.rmsnorm ||
+        source.action_prefix) {
         TORCH_CHECK(rpu_ops::library_abi_version() == rpu_ops::abi::version,
                     "rpu_ops host library/header ABI mismatch");
     }
 #ifndef RPU_OPS_HAS_RMSNORM
     TORCH_CHECK(!source.rmsnorm,
                 "RPU_SOURCE_OPS=rmsnorm requires the RMSNorm-capable rpu_ops SDK and a rebuilt RhinoForge");
+#endif
+#ifndef RPU_HAS_SOURCE_ACTION_PREFIX
+    TORCH_CHECK(!source.action_prefix,
+                "RPU_SOURCE_OPS=action_prefix requires the Action Prefix ABI 4 SDK and a rebuilt RhinoForge");
 #endif
 #endif
 
@@ -463,7 +469,9 @@ void KernelCache::initialize() {
     // Graph capture obtains these Programs through its existing named-kernel path.
     for (const auto& item : {std::make_pair("gelu_f16", source.gelu),
                              std::make_pair("layernorm_f16", source.layernorm),
-                             std::make_pair("rmsnorm_f16", source.rmsnorm)}) {
+                             std::make_pair("rmsnorm_f16", source.rmsnorm),
+                             std::make_pair("copy_physical_prefix_f16",
+                                            source.action_prefix)}) {
         if (!item.second) continue;
         TORCH_CHECK(!available.count(item.first),
                     "source/reference kernel name collision: ", item.first);

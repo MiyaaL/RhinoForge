@@ -85,6 +85,7 @@ TORCH_LIBRARY(rpu, m) {
   m.def("qwen3_5_set_prefill_rope(int handle, Tensor cos, Tensor sin) -> ()");
   m.def("qwen3_5_set_wall_action_prefix_bucket",
         TORCH_FN(rpu_qwen3_5_set_wall_action_prefix_bucket));
+  m.def("qwen3_5_copy_physical_prefix(Tensor[] source_k, Tensor[] source_v, Tensor(a!)[] destination_k, Tensor(b!)[] destination_v, int prefix_len, int bucket_len) -> ()");
   // int-only (no tensor arg) ⇒ DEFAULT block only, no device dispatch (mirror
   // qwen3_5_get_resolved_chunk_size below; schema inferred from the function signature).
   m.def("qwen3_5_set_valid_prefill_len", TORCH_FN(rpu_qwen3_5_set_valid_prefill_len));
@@ -749,6 +750,8 @@ TORCH_LIBRARY_IMPL(rpu, PrivateUse1, m) {
   m.impl("qwen3_5_set_action_io_weights", TORCH_FN(rpu_qwen3_5_set_action_io_weights));
   m.impl("qwen3_5_action_step_forward", TORCH_FN(rpu_qwen3_5_action_step_forward));
   m.impl("qwen3_5_wall_action_loop", TORCH_FN(rpu_qwen3_5_wall_action_loop));
+  m.impl("qwen3_5_copy_physical_prefix",
+         TORCH_FN(rpu_qwen3_5_copy_physical_prefix));
   m.impl("qwen3_5_set_prefill_rope", TORCH_FN(rpu_qwen3_5_set_prefill_rope));
   m.impl("causal_decoder_set_lm_head", TORCH_FN(rpu_causal_decoder_set_lm_head));
   m.impl("lm_head_logits_top1", TORCH_FN(rpu_lm_head_logits_top1));
@@ -914,6 +917,8 @@ TORCH_LIBRARY_IMPL(rpu, AutogradPrivateUse1, m) {
   m.impl("qwen3_5_set_action_io_weights", torch::CppFunction::makeFallthrough());
   m.impl("qwen3_5_action_step_forward", torch::CppFunction::makeFallthrough());
   m.impl("qwen3_5_wall_action_loop", torch::CppFunction::makeFallthrough());
+  m.impl("qwen3_5_copy_physical_prefix",
+         torch::CppFunction::makeFallthrough());
   m.impl("qwen3_5_set_prefill_rope", torch::CppFunction::makeFallthrough());
   m.impl("causal_decoder_set_lm_head", torch::CppFunction::makeFallthrough());
   m.impl("lm_head_logits_top1", torch::CppFunction::makeFallthrough());

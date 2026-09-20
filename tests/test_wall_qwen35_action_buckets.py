@@ -91,6 +91,130 @@ def test_old_native_without_bucket_abi_is_rejected(monkeypatch):
         action.require_wall_fp16_loop_runtime()
 
 
+@pytest.mark.parametrize("expected_bucket", [299, 320])
+def test_source_prefix_dispatches_all_six_layers_once(
+    monkeypatch, expected_bucket
+):
+    from types import SimpleNamespace
+
+    class Physical:
+        device = SimpleNamespace(type="rpu")
+        dtype = torch.float16
+        ndim = 7
+        shape = (1, 26, 1, 16, 8, 16, 16)
+
+        def __init__(self, address):
+            self._address = address
+
+        def data_ptr(self):
+            return self._address
+
+    source_k = [Physical(0x100000 + i * 0x10000) for i in range(24)]
+    source_v = [Physical(0x300000 + i * 0x10000) for i in range(24)]
+    destination_k = [Physical(0x500000 + i * 0x10000) for i in range(24)]
+    destination_v = [Physical(0x700000 + i * 0x10000) for i in range(24)]
+    state = SimpleNamespace(
+        action_prefix_source=True,
+        action_k_caches=destination_k,
+        action_v_caches=destination_v,
+    )
+    prefix_cache = SimpleNamespace(
+        position=299, k_caches=source_k, v_caches=source_v
+    )
+    calls = []
+    monkeypatch.setattr(
+        torch.ops.rpu,
+        "qwen3_5_copy_physical_prefix",
+        lambda *args: calls.append(args),
+        raising=False,
+    )
+
+    prefix_lens = action._copy_physical_prefix(
+        state, prefix_cache, 299, expected_bucket
+    )
+
+    assert len(calls) == 1
+    sk, sv, dk, dv, actual_prefix, actual_bucket = calls[0]
+    assert sk == [source_k[i] for i in action._FULL_LAYERS]
+    assert sv == [source_v[i] for i in action._FULL_LAYERS]
+    assert dk == [destination_k[i] for i in action._FULL_LAYERS]
+    assert dv == [destination_v[i] for i in action._FULL_LAYERS]
+    assert (actual_prefix, actual_bucket) == (299, expected_bucket)
+    assert [i for i, value in enumerate(prefix_lens) if value] == list(
+        action._FULL_LAYERS
+    )
+    assert all(
+        prefix_lens[i] == expected_bucket for i in action._FULL_LAYERS
+    )
+
+
+def test_source_prefix_failure_does_not_commit_state(monkeypatch):
+    from types import SimpleNamespace
+
+    class Physical:
+        device = SimpleNamespace(type="rpu")
+        dtype = torch.float16
+        ndim = 7
+        shape = (1, 26, 1, 16, 8, 16, 16)
+
+        def data_ptr(self):
+            return id(self)
+
+    source_k = [Physical() for _ in range(24)]
+    source_v = [Physical() for _ in range(24)]
+    destination_k = [Physical() for _ in range(24)]
+    destination_v = [Physical() for _ in range(24)]
+    state = SimpleNamespace(
+        action_prefix_source=True,
+        action_k_caches=destination_k,
+        action_v_caches=destination_v,
+        action_prefix_lens=[7] * 24,
+        action_prefix_len=7,
+    )
+    prefix_cache = SimpleNamespace(
+        position=299, k_caches=source_k, v_caches=source_v
+    )
+
+    def fail(*_args):
+        raise RuntimeError("launch failed")
+
+    monkeypatch.setattr(
+        torch.ops.rpu, "qwen3_5_copy_physical_prefix", fail, raising=False
+    )
+    with pytest.raises(RuntimeError, match="launch failed"):
+        action._copy_physical_prefix(state, prefix_cache, 299, 320)
+    assert state.action_prefix_lens == [7] * 24
+    assert state.action_prefix_len == 7
+
+
+def test_physical_prefix_requires_action_suffix_capacity():
+    from types import SimpleNamespace
+
+    class Physical:
+        device = SimpleNamespace(type="rpu")
+        dtype = torch.float16
+        ndim = 7
+        shape = (1, 20, 1, 16, 8, 16, 16)
+
+        def data_ptr(self):
+            return id(self)
+
+    source_k = [Physical() for _ in range(24)]
+    source_v = [Physical() for _ in range(24)]
+    destination_k = [Physical() for _ in range(24)]
+    destination_v = [Physical() for _ in range(24)]
+    state = SimpleNamespace(
+        action_prefix_source=True,
+        action_k_caches=destination_k,
+        action_v_caches=destination_v,
+    )
+    prefix_cache = SimpleNamespace(
+        position=299, k_caches=source_k, v_caches=source_v
+    )
+    with pytest.raises(ValueError, match="invalid topology"):
+        action._copy_physical_prefix(state, prefix_cache, 299, 320)
+
+
 def test_all_buckets_retained_with_aba_and_frozen_replay(monkeypatch):
     import contextlib
     from types import SimpleNamespace

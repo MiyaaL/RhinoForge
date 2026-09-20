@@ -713,6 +713,7 @@ def patch_wall_qwen35_action_for_rpu(
     if type(one_graph) is not bool:
         raise ValueError("one_graph must be bool")
     require_wall_fp16_loop_runtime()
+    source_action_prefix = _source_action_prefix_selected()
     if getattr(expert, "_wall_qwen35_action_ready", False):
         state = getattr(expert, "_rpu_qwen3_5", None)
         if state is not None and getattr(state, "action_graph_cache", None) is not None:
@@ -765,6 +766,7 @@ def patch_wall_qwen35_action_for_rpu(
 
         state = expert._rpu_qwen3_5
         state.action_one_graph = one_graph
+        state.action_prefix_source = source_action_prefix
         from rpu_backend.runtime.weights import tp_col_swizzle_mc_weight
 
         input_w, output_w = io_weights
@@ -1002,16 +1004,48 @@ def _adaptive_modulation(
     return modulation
 
 
+def _source_action_prefix_selected() -> bool:
+    """Match Python policy to the immutable native source-op selection."""
+    import rpu_backend
+
+    selected = "action_prefix" in os.environ.get("RPU_SOURCE_OPS", "").split(",")
+    query = getattr(
+        getattr(rpu_backend, "_cpp_ext", None),
+        "_source_action_prefix_enabled",
+        None,
+    )
+    if not callable(query):
+        if selected:
+            raise RuntimeError(
+                "RPU_SOURCE_OPS=action_prefix requires a rebuilt RhinoForge "
+                "linked with the Action Prefix ABI 4 rpu_ops SDK"
+            )
+        return False
+    native_selected = bool(query())
+    if native_selected != selected:
+        raise RuntimeError(
+            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+        )
+    return selected
+
+
 def require_wall_fp16_loop_runtime() -> None:
     """Reject stale native packages before loading/transforming model weights."""
     import rpu_backend
 
+    source_action_prefix = _source_action_prefix_selected()
     if (getattr(getattr(rpu_backend, "_cpp_ext", None), "graph_single_segment_abi", 0) != 1
             or not hasattr(torch.ops.rpu, "qwen3_5_wall_action_loop")
             or not hasattr(torch.ops.rpu, "qwen3_5_set_wall_action_prefix_bucket")):
         raise RuntimeError(
             "FP16 Wall Action loop requires a rebuilt Python/native RhinoForge package "
             "with Wall Action prefix bucketing and single-segment Graph support"
+        )
+    if source_action_prefix and not hasattr(
+        torch.ops.rpu, "qwen3_5_copy_physical_prefix"
+    ):
+        raise RuntimeError(
+            "RPU_SOURCE_OPS=action_prefix requires the native physical-prefix op"
         )
     for name, default, minimum, maximum in (
         ("LKN_MAX_BATCH_ENTRIES", 65536, 65536, 4194304),
@@ -1288,6 +1322,10 @@ def _copy_physical_prefix(
 
     blocks = (prefix_len + 15) // 16
     prefix_lens = [0] * ACTION_NUM_LAYERS
+    selected_source_k = []
+    selected_source_v = []
+    selected_destination_k = []
+    selected_destination_v = []
     for index in _FULL_LAYERS:
         src_k = source_k[index]
         src_v = source_v[index]
@@ -1316,12 +1354,34 @@ def _copy_physical_prefix(
                 raise ValueError(
                     f"Wall physical {name} cache layer {index} has invalid topology"
                 )
-        # Always refresh the six physical prefixes.  The base cache is reused
-        # in place and intentionally has no generation marker.
-        dst_k[:, :blocks].copy_(src_k[:, :blocks])
-        dst_v[:, :blocks].copy_(src_v[:, :blocks])
-        _zero_action_prefix_padding(dst_k, dst_v, prefix_len, bucket_len)
+        selected_source_k.append(src_k)
+        selected_source_v.append(src_v)
+        selected_destination_k.append(dst_k)
+        selected_destination_v.append(dst_v)
         prefix_lens[index] = bucket_len
+
+    # Always refresh the six physical prefixes. The base cache is reused in
+    # place and intentionally has no generation marker. The source path fuses
+    # all 12 copies plus bucket-gap clearing into one synchronous RPU launch.
+    if getattr(state, "action_prefix_source", False):
+        torch.ops.rpu.qwen3_5_copy_physical_prefix(
+            selected_source_k,
+            selected_source_v,
+            selected_destination_k,
+            selected_destination_v,
+            int(prefix_len),
+            int(bucket_len),
+        )
+    else:
+        for src_k, src_v, dst_k, dst_v in zip(
+            selected_source_k,
+            selected_source_v,
+            selected_destination_k,
+            selected_destination_v,
+        ):
+            dst_k[:, :blocks].copy_(src_k[:, :blocks])
+            dst_v[:, :blocks].copy_(src_v[:, :blocks])
+            _zero_action_prefix_padding(dst_k, dst_v, prefix_len, bucket_len)
     state.action_prefix_lens = prefix_lens
     state.action_prefix_len = prefix_len
     return prefix_lens

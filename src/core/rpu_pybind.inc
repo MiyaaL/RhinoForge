@@ -7,6 +7,11 @@ PYBIND11_MODULE(rpu_backend, m) {
 
   // Explicit startup chain: PrivateUse1 allocator/guard, then kernel cache.
   initialize_rpu_backend_runtime();
+  // Internal adapter preflight: agree with immutable native source selection
+  // before any model installation or irreversible weight transformation.
+  m.def("_source_action_prefix_enabled", []() {
+    return rpu_source_ops::configuration().action_prefix;
+  });
 
   m.def("rpu_runtime_is_available", &rpu_runtime_is_available,
         "Return whether the initialized backend can access required device nodes");

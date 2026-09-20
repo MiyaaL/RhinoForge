@@ -54,6 +54,7 @@ set(RPU_GRAPH_SOURCES
 )
 
 set(RPU_OPS_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_action_prefix.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_argmax.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_bmm.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_cast.cpp"
@@ -107,6 +108,24 @@ find_package(rpu_ops 0.2 CONFIG QUIET)
 if(TARGET rpu_ops::rpu_ops)
     target_link_libraries(rpu_backend PRIVATE rpu_ops::rpu_ops)
     target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_OPS=1)
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_LIBRARIES rpu_ops::rpu_ops)
+    # Recheck when reconfiguring against another installed SDK prefix.
+    unset(RPU_OPS_HAS_ACTION_PREFIX_ABI4 CACHE)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+static_assert(rpu_ops::abi::version == 4);
+int main() {
+  rpu_ops::abi::CopyPhysicalPrefixF16Args args{};
+  return args.layers.size() == rpu_ops::abi::wall_action_full_attention_layers &&
+         rpu_ops::abi::Entry::CopyPhysicalPrefixF16 ==
+             rpu_ops::abi::Entry::CopyPhysicalPrefixF16 ? 0 : 1;
+}" RPU_OPS_HAS_ACTION_PREFIX_ABI4)
+    cmake_pop_check_state()
+    if(RPU_OPS_HAS_ACTION_PREFIX_ABI4)
+        target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_ACTION_PREFIX=1)
+    endif()
 endif()
 option(RPU_BUILD_SOURCE_OPS_GRAPH_TEST "Include the board-only source-library Graph test hook" OFF)
 if(RPU_BUILD_SOURCE_OPS_GRAPH_TEST)

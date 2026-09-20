@@ -9,6 +9,39 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_native_loader_retains_internal_action_prefix_preflight(monkeypatch):
+    import sys
+    import types
+
+    from rpu_backend import _native_loader as loader
+
+    package = types.ModuleType("action_prefix_loader_test")
+    extension = types.ModuleType("action_prefix_native_test")
+    extension._source_action_prefix_enabled = lambda: True
+    extension._unrelated_private = object()
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, package.__name__ + "._cpp_ext", None)
+    monkeypatch.setattr(loader, "find_shared_object", lambda: "/unused/mock.so")
+    monkeypatch.setattr(loader, "device_nodes_accessible", lambda: True)
+    monkeypatch.setattr(loader, "_load_extension", lambda *args: extension)
+
+    native, loaded = loader.load_cpp_extension(package.__name__)
+
+    assert loaded and native._source_action_prefix_enabled()
+    assert not hasattr(native, "_unrelated_private")
+    assert not hasattr(package, "_source_action_prefix_enabled")
+
+
+def test_native_action_prefix_preflight_binding_matches_frozen_configuration():
+    bindings = (ROOT / "src/core/rpu_pybind.inc").read_text()
+    expected = (
+        'm.def("_source_action_prefix_enabled", []() {\n'
+        "    return rpu_source_ops::configuration().action_prefix;\n"
+        "  });"
+    )
+    assert expected in bindings
+
+
 def compile_and_run(tmp_path, source, sdk=False):
     compiler = shutil.which("c++")
     if not compiler: pytest.skip("C++ compiler unavailable")
@@ -36,6 +69,8 @@ int main() {
   assert(parse("layernorm,gelu").gelu && parse("layernorm,gelu").layernorm);
   assert(parse("rmsnorm").rmsnorm && !parse("rmsnorm").gelu);
   assert(!parse(nullptr).rmsnorm);
+  assert(parse("action_prefix").action_prefix && !parse("action_prefix").gelu);
+  assert(parse("rmsnorm,action_prefix").rmsnorm && parse("rmsnorm,action_prefix").action_prefix);
   for (auto value : {"all", "rope", "GELU", "gelu,", ",gelu", "gelu,unknown"}) {
     bool rejected = false;
     try { parse(value); } catch (const std::invalid_argument&) { rejected = true; }
@@ -47,6 +82,27 @@ int main() {
   assert(configuration().gelu && !configuration().layernorm);
 }
 ''')
+
+
+def test_action_prefix_native_contract_is_gated_and_graph_safe():
+    cmake = (ROOT / "src/CMakeLists.txt").read_text()
+    source = (ROOT / "src/ops/rpu_action_prefix.cpp").read_text()
+    dispatch = (ROOT / "src/core/rpu_dispatch_registrations.inc").read_text()
+    body = source.split("void rpu_qwen3_5_copy_physical_prefix(", 1)[1]
+
+    assert "static_assert(rpu_ops::abi::version == 4)" in cmake
+    assert "RPU_HAS_SOURCE_ACTION_PREFIX=1" in cmake
+    assert body.index("check_direct_immediate_dma_allowed") < body.index(
+        "device_address(source_k[layer])"
+    )
+    assert body.index("check_direct_immediate_dma_allowed") < body.index(
+        "GET_KERNEL("
+    )
+    assert "GET_QUEUE(/*core_num=*/8)" in body
+    assert "QueueCache::instance()" not in body
+    assert "bucket_len + 32" in body
+    assert "Tensor(a!)[] destination_k" in dispatch
+    assert "Tensor(b!)[] destination_v" in dispatch
 
 
 def test_source_plan_and_reference_fallback(tmp_path):
