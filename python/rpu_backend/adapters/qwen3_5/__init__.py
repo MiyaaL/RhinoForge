@@ -638,6 +638,7 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
         hidden, position_ids = fuse_visual_embeds(
             self, hidden, input_ids, pixel_values, image_grid_thw,
             attention_mask=attention_mask,
+            position_ids=position_ids,
             mm_token_type_ids=mm_token_type_ids,
             past_key_values=cache)
 

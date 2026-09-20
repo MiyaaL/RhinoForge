@@ -421,6 +421,44 @@ def test_numpy_mrope_exact_and_updates_rope_delta(tail):
     assert torch.equal(model.rope_deltas, reference_delta)
 
 
+def test_profiled_three_image_positions_keep_prefix_and_action_delta():
+    model = _position_only_model()
+    grids = torch.tensor([[1, 8, 14], [1, 10, 14], [1, 10, 14]])
+    prefix_types = (
+        [0] * 78
+        + [1] * 28
+        + [0] * 7
+        + [1] * 35
+        + [0] * 7
+        + [1] * 35
+        + [0] * 109
+    )
+    full_types = prefix_types + [0] * 32
+
+    def compute(types):
+        mm = torch.tensor([types], dtype=torch.int32)
+        inputs = SimpleNamespace(
+            input_ids=torch.zeros((1, len(types)), dtype=torch.int64),
+            attention_mask=torch.ones((1, len(types)), dtype=torch.int64),
+        )
+        positions = wall_preprocessing._compute_wall_positions(
+            model,
+            model.compute_3d_position_ids,
+            inputs,
+            mm,
+            grids,
+        )
+        return positions, model.rope_deltas.clone()
+
+    full, full_delta = compute(full_types)
+    prefix, prefix_delta = compute(prefix_types)
+    assert torch.equal(full[:, :, :299], prefix)
+    expected_action = torch.arange(222, 254).view(1, 1, 32).expand(3, 1, -1)
+    assert torch.equal(full[:, :, 299:], expected_action)
+    assert torch.equal(prefix_delta, torch.tensor([[-77]]))
+    assert torch.equal(full_delta, torch.tensor([[-77]]))
+
+
 def test_custom_vision_position_method_uses_reference_path():
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model
     class CustomModel(Qwen3_5Model):

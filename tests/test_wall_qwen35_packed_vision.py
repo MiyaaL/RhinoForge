@@ -10,6 +10,63 @@ import torch
 from rpu_backend.adapters.qwen3_5 import vision
 
 
+def test_supplied_prefill_positions_skip_hf_and_refresh_delta():
+    sequence_length = 299
+    supplied = torch.arange(sequence_length, dtype=torch.int32).clamp_max(221)
+    supplied = supplied.expand(3, 1, -1).clone()
+
+    class Fusion:
+        rope_deltas = torch.tensor([[999]])
+
+        @staticmethod
+        def compute_3d_position_ids(**_kwargs):
+            pytest.fail("supplied position_ids must skip HF get_rope_index")
+
+    fusion = Fusion()
+    actual = vision._resolve_prefill_position_ids(
+        fusion,
+        supplied,
+        input_ids_cpu=torch.zeros((1, sequence_length), dtype=torch.long),
+        hidden=object(),
+        image_grid_thw=torch.tensor([[1, 8, 14]]),
+        attention_mask=None,
+        past_key_values=object(),
+        mm_token_type_ids=None,
+    )
+
+    assert tuple(actual.shape) == (3, sequence_length)
+    assert actual.dtype is torch.int64 and actual.is_contiguous()
+    assert torch.equal(actual, supplied[:, 0].long())
+    assert torch.equal(fusion.rope_deltas, torch.tensor([[-77]]))
+
+
+def test_missing_prefill_positions_keep_hf_fallback():
+    calls = []
+    expected = torch.arange(12).view(1, 1, 12).expand(3, 1, -1).clone()
+
+    class Fusion:
+        rope_deltas = torch.tensor([[0]])
+
+        @staticmethod
+        def compute_3d_position_ids(**kwargs):
+            calls.append(kwargs)
+            return expected
+
+    actual = vision._resolve_prefill_position_ids(
+        Fusion(),
+        None,
+        input_ids_cpu=torch.zeros((1, 12), dtype=torch.long),
+        hidden=object(),
+        image_grid_thw=torch.tensor([[1, 4, 4]]),
+        attention_mask=None,
+        past_key_values=object(),
+        mm_token_type_ids=torch.zeros((1, 12), dtype=torch.int32),
+    )
+
+    assert len(calls) == 1
+    assert torch.equal(actual, expected[:, 0])
+
+
 @pytest.fixture
 def packed_runtime(monkeypatch):
     # Execute the real adapter control flow, redirecting only device transfers

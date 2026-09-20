@@ -42,7 +42,10 @@ import torch
 import torch.nn as nn
 
 import rpu_backend
-from rpu_backend.adapters.qwen3_5.text import _oneshot_scope
+from rpu_backend.adapters.qwen3_5.text import (
+    _normalize_prefill_position_ids,
+    _oneshot_scope,
+)
 from rpu_backend.runtime import rpu_env_bool
 from rpu_backend.runtime.log import _LOG
 from rpu_backend.runtime.weights import (
@@ -1267,9 +1270,77 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
 # minus DeepStack; contiguous image spans use direct-to-final-DDR merger output.
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _resolve_prefill_position_ids(
+    fusion,
+    supplied_position_ids,
+    *,
+    input_ids_cpu,
+    hidden,
+    image_grid_thw,
+    attention_mask,
+    past_key_values,
+    mm_token_type_ids,
+):
+    """Use caller positions when present; otherwise run HF's M-RoPE builder.
+
+    Wall preprocessing already computes the exact full-request positions and
+    passes the prefix slice into the model. Recomputing them after the vision
+    tower is both redundant and observably expensive. The supplied branch
+    revalidates the public prefill shape and rebuilds ``rope_deltas`` instead
+    of trusting model state left by an earlier request.
+    """
+    if input_ids_cpu.dim() != 2 or int(input_ids_cpu.shape[0]) != 1:
+        raise ValueError(
+            "Qwen3.5 vision fuse supports batch_size == 1 for position_ids."
+        )
+    sequence_length = int(input_ids_cpu.shape[1])
+    if supplied_position_ids is not None:
+        raw = supplied_position_ids.detach().to("cpu")
+        if (
+            raw.dtype is torch.bool
+            or raw.dtype.is_floating_point
+            or raw.dtype.is_complex
+        ):
+            raise TypeError(
+                "Qwen3.5 supplied position_ids must have integer dtype."
+            )
+        if raw.dim() not in (2, 3) or int(raw.shape[-1]) != sequence_length:
+            raise ValueError(
+                "Qwen3.5 supplied position_ids must exactly cover the current "
+                f"input length {sequence_length}."
+            )
+        position_ids = _normalize_prefill_position_ids(
+            raw,
+            real_len=sequence_length,
+            padded_len=sequence_length,
+        ).long().contiguous()
+        delta = int(position_ids.max().item()) + 1 - sequence_length
+        fusion.rope_deltas = torch.tensor([[delta]], dtype=torch.long)
+        return position_ids
+
+    if mm_token_type_ids is None:
+        raise ValueError(
+            "Qwen3.5 vision fuse: mm_token_type_ids is required for M-RoPE "
+            "when position_ids is not supplied."
+        )
+    computed = fusion.compute_3d_position_ids(
+        input_ids=input_ids_cpu,
+        inputs_embeds=hidden,
+        image_grid_thw=image_grid_thw.detach().cpu(),
+        video_grid_thw=None,
+        attention_mask=(
+            attention_mask.to("cpu") if attention_mask is not None else None
+        ),
+        past_key_values=past_key_values,
+        mm_token_type_ids=mm_token_type_ids.to("cpu"),
+    )  # [3, batch, seq]
+    return computed[:, 0, :].contiguous()
+
+
 def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
                        *, attention_mask=None, video_grid_thw=None,
-                       mm_token_type_ids=None, past_key_values=None, **kw):
+                       position_ids=None, mm_token_type_ids=None,
+                       past_key_values=None, **kw):
     """Run the vision tower + fuse into ``hidden``; return ``(hidden, position_ids)``.
 
     ``model`` is the top ``Qwen3_5ForConditionalGeneration``; ``model.model`` is the
@@ -1281,8 +1352,9 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
          image-token runs of ``hidden`` on RPU.
       2. Fall back to CPU ``masked_scatter`` only for fragmented token layouts or
          when the RPU merger is disabled.
-      3. 3D ``position_ids`` via ``compute_3d_position_ids`` (get_rope_index) →
-         return ``position_ids[:, 0, :]`` = ``[3, seq]`` for the prefill M-RoPE.
+      3. Reuse caller-supplied 3D ``position_ids`` when available; otherwise
+         compute them via ``compute_3d_position_ids`` (get_rope_index). Return
+         canonical ``[3, seq]`` positions for the prefill M-RoPE.
     """
     fusion = model.model  # Qwen3_5Model
     vision_model = fusion.visual
@@ -1333,24 +1405,19 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
             visual_mask_expanded, image_embeds.to("cpu", dtype=torch.float16))
         hidden = hidden_cpu.to(device="rpu", dtype=torch.float16).contiguous()
 
-    # ----- 3. 3D position_ids via compute_3d_position_ids (get_rope_index) ----
-    # Image input is admitted only at cache position 0, so this takes the
-    # get_rope_index path and stashes fusion.rope_deltas for decode.
-    if mm_token_type_ids is None:
-        raise ValueError(
-            "Qwen3.5 vision fuse: mm_token_type_ids is required for M-RoPE "
-            "(returned by the processor alongside input_ids).")
-    position_ids = fusion.compute_3d_position_ids(
-        input_ids=input_ids_cpu,
-        inputs_embeds=hidden,
-        image_grid_thw=image_grid_thw.detach().cpu(),
-        video_grid_thw=None,
-        attention_mask=attention_mask.to("cpu") if attention_mask is not None else None,
+    # ----- 3. Supplied positions, or HF get_rope_index fallback -------------
+    # Image input is admitted only at cache position 0. Wall preprocessing
+    # already computed this tensor; generic Qwen3.5 callers retain the HF path.
+    position_ids = _resolve_prefill_position_ids(
+        fusion,
+        position_ids,
+        input_ids_cpu=input_ids_cpu,
+        hidden=hidden,
+        image_grid_thw=image_grid_thw,
+        attention_mask=attention_mask,
         past_key_values=past_key_values,
-        mm_token_type_ids=mm_token_type_ids.to("cpu"),
-    )  # [3, batch, seq]
-    # batch=1 ⇒ [3, seq] token-indexed T/H/W for the prefill partial M-RoPE.
-    position_ids = position_ids[:, 0, :].contiguous()
+        mm_token_type_ids=mm_token_type_ids,
+    )
 
     # Push the decode M-RoPE offset (HF rope_deltas, set by compute_3d_position_ids)
     # to the C++ text model. DECODE after this image indexes the static cos_ at
