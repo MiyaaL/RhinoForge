@@ -1,24 +1,50 @@
 """Board-free selection tests for the optional source operator SDK."""
 from pathlib import Path
+import ctypes
+import hashlib
+import json
 import os
 import shutil
 import subprocess
+import sys
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_native_loader_retains_internal_action_prefix_preflight(monkeypatch):
+def _write_identity(package_dir: Path, library: Path, *, abi_version: int = 4):
+    identity = {
+        "schema": "rhinoforge-rpu-ops-identity-v1",
+        "abi_version": abi_version,
+        "soname": f"librpu_ops.so.{abi_version}",
+        "sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
+    }
+    package_dir.mkdir(exist_ok=True)
+    (package_dir / "rpu_ops_identity.json").write_text(json.dumps(identity))
+    return identity
+
+
+def _maps_line(path: Path, info=None) -> str:
+    info = path.stat() if info is None else info
+    return (
+        "7f000000-7f001000 r-xp 00000000 "
+        f"{os.major(info.st_dev):x}:{os.minor(info.st_dev):x} "
+        f"{info.st_ino} {path}\n"
+    )
+
+
+def test_native_loader_retains_internal_source_preflights(monkeypatch):
     import sys
     import types
-
     from rpu_backend import _native_loader as loader
 
-    package = types.ModuleType("action_prefix_loader_test")
-    extension = types.ModuleType("action_prefix_native_test")
+    package = types.ModuleType("vision_loader_test")
+    extension = types.ModuleType("vision_native_test")
+    extension._source_vision_enabled = lambda: True
     extension._source_action_prefix_enabled = lambda: True
     extension._unrelated_private = object()
+    monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
     monkeypatch.setitem(sys.modules, package.__name__, package)
     monkeypatch.setitem(sys.modules, package.__name__ + "._cpp_ext", None)
     monkeypatch.setattr(loader, "find_shared_object", lambda: "/unused/mock.so")
@@ -27,19 +53,338 @@ def test_native_loader_retains_internal_action_prefix_preflight(monkeypatch):
 
     native, loaded = loader.load_cpp_extension(package.__name__)
 
-    assert loaded and native._source_action_prefix_enabled()
+    assert loaded and native._source_vision_enabled()
+    assert native._source_action_prefix_enabled()
     assert not hasattr(native, "_unrelated_private")
-    assert not hasattr(package, "_source_action_prefix_enabled")
+    assert not hasattr(package, "_source_vision_enabled")
 
 
-def test_native_action_prefix_preflight_binding_matches_frozen_configuration():
-    bindings = (ROOT / "src/core/rpu_pybind.inc").read_text()
-    expected = (
-        'm.def("_source_action_prefix_enabled", []() {\n'
-        "    return rpu_source_ops::configuration().action_prefix;\n"
-        "  });"
+def test_native_loader_accepts_valid_source_ops_identity(tmp_path):
+    from rpu_backend import _native_loader as loader
+
+    library = tmp_path / "librpu_ops.so.4"
+    library.write_bytes(b"exact source operator build")
+    package = tmp_path / "package"
+    identity = _write_identity(package, library)
+
+    assert loader._read_source_ops_identity(package) == identity
+
+
+@pytest.mark.parametrize(
+    ("replacement", "message"),
+    [
+        ({"schema": "wrong"}, "invalid schema"),
+        ({"abi_version": 0}, "invalid ABI version"),
+        ({"abi_version": True}, "invalid ABI version"),
+        ({"soname": "librpu_ops.so.2"}, "invalid SONAME"),
+        ({"sha256": "A" * 64}, "invalid SHA256"),
+    ],
+)
+def test_native_loader_rejects_invalid_source_ops_identity(
+    tmp_path, replacement, message
+):
+    from rpu_backend import _native_loader as loader
+
+    library = tmp_path / "librpu_ops.so.4"
+    library.write_bytes(b"pinned build")
+    package = tmp_path / "package"
+    identity = _write_identity(package, library)
+    identity.update(replacement)
+    (package / "rpu_ops_identity.json").write_text(json.dumps(identity))
+
+    with pytest.raises(ImportError, match=message):
+        loader._read_source_ops_identity(package)
+
+
+@pytest.mark.parametrize(
+    ("raw", "requested"),
+    [
+        (None, False),
+        ("", False),
+        (",,", True),
+        (" \t,  ,", True),
+        ("vision", True),
+        (" vision , rmsnorm ", True),
+        (",rmsnorm,", True),
+    ],
+)
+def test_native_loader_normalizes_source_ops_request(monkeypatch, raw, requested):
+    from rpu_backend import _native_loader as loader
+
+    if raw is None:
+        monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
+    else:
+        monkeypatch.setenv("RPU_SOURCE_OPS", raw)
+
+    assert loader._source_ops_requested() is requested
+
+
+def test_native_loader_rejects_hash_mismatch_before_cdll(tmp_path, monkeypatch):
+    from rpu_backend import _native_loader as loader
+
+    pinned = tmp_path / "pinned" / "librpu_ops.so.4"
+    pinned.parent.mkdir()
+    pinned.write_bytes(b"pinned source operator build")
+    package = tmp_path / "package"
+    _write_identity(package, pinned)
+    candidate = tmp_path / "selected" / "librpu_ops.so.4"
+    candidate.parent.mkdir()
+    candidate.write_bytes(b"different source operator build")
+    maps = tmp_path / "maps"
+    maps.write_text("")
+    monkeypatch.setenv("RPU_OPS_LIBRARY", str(candidate))
+    calls = []
+
+    def unexpected_cdll(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("ctypes.CDLL must not run for a hash mismatch")
+
+    with pytest.raises(ImportError, match="no rpu_ops candidate matches"):
+        loader._preload_source_ops_library(
+            package, maps_path=maps, cdll_fn=unexpected_cdll
+        )
+    assert calls == []
+
+
+def test_native_loader_preloads_matching_candidate_and_checks_mapped_inode(
+    tmp_path, monkeypatch
+):
+    from rpu_backend import _native_loader as loader
+
+    wrong_dir = tmp_path / "wrong"
+    right_dir = tmp_path / "right"
+    wrong_dir.mkdir()
+    right_dir.mkdir()
+    wrong = wrong_dir / "librpu_ops.so.4"
+    right = right_dir / "librpu_ops.so.4"
+    wrong.write_bytes(b"same ABI, wrong build")
+    right.write_bytes(b"pinned source operator build")
+    package = tmp_path / "package"
+    identity = _write_identity(package, right)
+    maps = tmp_path / "maps"
+    maps.write_text("")
+    monkeypatch.delenv("RPU_OPS_LIBRARY", raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", f"{wrong_dir}:{right_dir}")
+    retained = []
+    monkeypatch.setattr(loader, "_SOURCE_OPS_HANDLES", retained)
+    handle = object()
+    calls = []
+
+    soname_probe = object()
+
+    def fake_cdll(name, *, mode):
+        calls.append((name, mode))
+        if name == identity["soname"]:
+            assert mode == os.RTLD_NOLOAD | os.RTLD_NOW
+            return soname_probe
+        assert Path(name).read_bytes() == right.read_bytes()
+        assert os.stat(name).st_ino == right.stat().st_ino
+        maps.write_text(_maps_line(right))
+        return handle
+
+    loaded = loader._preload_source_ops_library(
+        package, maps_path=maps, cdll_fn=fake_cdll
     )
-    assert expected in bindings
+
+    assert loaded == {**identity, "path": str(right.resolve())}
+    assert calls[0][1] == ctypes.RTLD_GLOBAL
+    assert calls[1] == (identity["soname"], os.RTLD_NOLOAD | os.RTLD_NOW)
+    assert retained == [handle]
+
+
+@pytest.mark.parametrize(
+    ("actual_soname", "expect_success"),
+    [("librpu_ops.so.4", True), ("librpu_ops.so.99", False)],
+)
+def test_native_loader_checks_actual_soname(
+    tmp_path, actual_soname, expect_success
+):
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("C compiler unavailable")
+    source = tmp_path / "dummy_soname.c"
+    source.write_text("int rpu_ops_test_symbol(void) { return 0; }\n")
+    library = tmp_path / "librpu_ops.so.4"
+    subprocess.run(
+        [
+            compiler,
+            "-shared",
+            "-fPIC",
+            f"-Wl,-soname,{actual_soname}",
+            str(source),
+            "-o",
+            str(library),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    package = tmp_path / "package"
+    _write_identity(package, library)
+    probe = f'''\
+import importlib.util
+import os
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location(
+    "rpu_native_loader_soname_probe", {str(ROOT / "python/rpu_backend/_native_loader.py")!r}
+)
+loader = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(loader)
+os.environ["RPU_OPS_LIBRARY"] = {str(library)!r}
+expect_success = {expect_success!r}
+try:
+    loader._preload_source_ops_library(Path({str(package)!r}))
+except ImportError as exc:
+    if expect_success or "pinned SONAME" not in str(exc):
+        raise
+else:
+    if not expect_success:
+        raise SystemExit("wrong DT_SONAME was accepted")
+'''
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_native_loader_rejects_preexisting_wrong_library(tmp_path):
+    from rpu_backend import _native_loader as loader
+
+    pinned = tmp_path / "pinned" / "librpu_ops.so.4"
+    pinned.parent.mkdir()
+    pinned.write_bytes(b"pinned source operator build")
+    package = tmp_path / "package"
+    _write_identity(package, pinned)
+    loaded = tmp_path / "loaded" / "librpu_ops.so.4"
+    loaded.parent.mkdir()
+    loaded.write_bytes(b"different build with the same ABI")
+    maps = tmp_path / "maps"
+    maps.write_text(_maps_line(loaded))
+
+    with pytest.raises(ImportError, match="does not match rpu_backend.so"):
+        loader._preload_source_ops_library(package, maps_path=maps)
+
+
+def test_native_loader_rejects_preexisting_stale_path_inode(tmp_path):
+    from rpu_backend import _native_loader as loader
+
+    loaded = tmp_path / "librpu_ops.so.4"
+    loaded.write_bytes(b"pinned source operator build")
+    mapped_info = loaded.stat()
+    package = tmp_path / "package"
+    _write_identity(package, loaded)
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(loaded.read_bytes())
+    replacement.replace(loaded)
+    assert loaded.stat().st_ino != mapped_info.st_ino
+    maps = tmp_path / "maps"
+    maps.write_text(_maps_line(loaded, mapped_info))
+
+    with pytest.raises(ImportError, match="no longer names the loaded inode"):
+        loader._preload_source_ops_library(package, maps_path=maps)
+
+
+@pytest.mark.parametrize("selector", ["vision", ",,", " \t"])
+def test_native_loader_retains_preloaded_identity_binding(monkeypatch, selector):
+    import sys
+    import types
+    from rpu_backend import _native_loader as loader
+
+    package = types.ModuleType("source_identity_loader_test")
+    extension = types.ModuleType("source_identity_native_test")
+    identity = {
+        "schema": "rhinoforge-rpu-ops-identity-v1",
+        "abi_version": 4,
+        "soname": "librpu_ops.so.4",
+        "sha256": "0" * 64,
+        "path": "/verified/librpu_ops.so.4",
+    }
+    order = []
+    monkeypatch.setenv("RPU_SOURCE_OPS", selector)
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setattr(loader, "find_shared_object", lambda: "/package/rpu_backend.so")
+    monkeypatch.setattr(loader, "device_nodes_accessible", lambda: True)
+    monkeypatch.setattr(
+        loader,
+        "_preload_source_ops_library",
+        lambda package_dir: order.append(("preload", package_dir)) or identity,
+    )
+    monkeypatch.setattr(
+        loader,
+        "_load_extension",
+        lambda *args: order.append(("extension", args)) or extension,
+    )
+    monkeypatch.setattr(
+        loader,
+        "_source_ops_mapping_identity",
+        lambda: order.append(("mapping",)) or (0x103, 0x15, 12345),
+    )
+
+    native, loaded = loader.load_cpp_extension(package.__name__)
+
+    assert loaded
+    assert native._source_ops_loaded_identity is identity
+    assert order[0] == ("preload", Path("/package"))
+    assert order[1] == ("mapping",)
+    assert order[2][0] == "extension"
+    assert order[3] == ("mapping",)
+
+
+def test_native_loader_rejects_second_source_ops_inode_after_extension(monkeypatch):
+    import sys
+    import types
+    from rpu_backend import _native_loader as loader
+
+    package = types.ModuleType("source_double_load_test")
+    extension = types.ModuleType("source_double_load_native_test")
+    identity = {
+        "schema": "rhinoforge-rpu-ops-identity-v1",
+        "abi_version": 4,
+        "soname": "librpu_ops.so.4",
+        "sha256": "0" * 64,
+        "path": "/verified/librpu_ops.so.4",
+    }
+    first = (0x103, 0x15, 12345, Path("/verified/librpu_ops.so.4"))
+    second = (0x103, 0x15, 67890, Path("/other/librpu_ops.so.4"))
+    mapping_snapshots = iter(((first,), (first, second)))
+    extension_loaded = []
+    monkeypatch.setenv("RPU_SOURCE_OPS", "vision")
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setattr(loader, "find_shared_object", lambda: "/package/rpu_backend.so")
+    monkeypatch.setattr(loader, "device_nodes_accessible", lambda: True)
+    monkeypatch.setattr(loader, "_preload_source_ops_library", lambda package_dir: identity)
+    monkeypatch.setattr(
+        loader,
+        "_load_extension",
+        lambda *args: extension_loaded.append(args) or extension,
+    )
+    monkeypatch.setattr(
+        loader,
+        "_read_maps",
+        lambda path=loader._PROC_SELF_MAPS: next(mapping_snapshots),
+    )
+
+    with pytest.raises(
+        ImportError, match="exactly one loaded librpu_ops build; found 2"
+    ):
+        loader.load_cpp_extension(package.__name__)
+    assert extension_loaded
+
+
+def test_native_source_preflight_bindings_match_frozen_configuration():
+    bindings = (ROOT / "src/core/rpu_pybind.inc").read_text()
+
+    for symbol, field in (
+        ("_source_vision_enabled", "vision"),
+        ("_source_action_prefix_enabled", "action_prefix"),
+    ):
+        expected = (
+            f'm.def("{symbol}", []() {{\n'
+            f"    return rpu_source_ops::configuration().{field};\n"
+            "  });"
+        )
+        assert expected in bindings
 
 
 def compile_and_run(tmp_path, source, sdk=False):
@@ -69,9 +414,11 @@ int main() {
   assert(parse("layernorm,gelu").gelu && parse("layernorm,gelu").layernorm);
   assert(parse("rmsnorm").rmsnorm && !parse("rmsnorm").gelu);
   assert(!parse(nullptr).rmsnorm);
-  assert(parse("action_prefix").action_prefix && !parse("action_prefix").gelu);
-  assert(parse("rmsnorm,action_prefix").rmsnorm && parse("rmsnorm,action_prefix").action_prefix);
-  for (auto value : {"all", "rope", "GELU", "gelu,", ",gelu", "gelu,unknown"}) {
+  assert(parse("vision").vision && !parse("vision").gelu && !parse("vision").layernorm);
+  assert(parse("vision,rmsnorm").vision && parse("vision,rmsnorm").rmsnorm);
+  assert(parse("action_prefix").action_prefix && !parse("action_prefix").vision);
+  for (auto value : {"all", "rope", "GELU", "gelu,", ",gelu", "gelu,unknown",
+                     "vision,action_prefix", "action_prefix,vision"}) {
     bool rejected = false;
     try { parse(value); } catch (const std::invalid_argument&) { rejected = true; }
     assert(rejected);

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 ENV_SH="${ENV_SH:-/home/hx/miyaa/work/env.sh}"
@@ -10,6 +11,15 @@ CHECKPOINT_PATH="${CHECKPOINT_PATH:-/mnt/nvme/miyaa/work/ckpt/0_200000}"
 WALL_INPUT_RPU_OPS_ROOT="${RPU_OPS_ROOT:-}"
 WALL_INPUT_KERNEL_LIB_PATH="${RPU_KERNEL_LIB_PATH:-}"
 WALL_INPUT_LAUNCH_LIB_DIR="${RHINO_LAUNCH_LIB_DIR:-}"
+WALL_INPUT_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
+WALL_INPUT_RPU_OPS_LIBRARY="${RPU_OPS_LIBRARY:-}"
+WALL_INPUT_RPU_SOURCE_OPS_SET=0
+WALL_INPUT_RPU_SOURCE_OPS=''
+if [[ ${RPU_SOURCE_OPS+x} == x ]]; then
+    WALL_INPUT_RPU_SOURCE_OPS_SET=1
+    WALL_INPUT_RPU_SOURCE_OPS="$RPU_SOURCE_OPS"
+fi
+WALL_INPUT_PYTHONPATH="${PYTHONPATH:-}"
 INSTRUCTION_SOURCE="${INSTRUCTION_SOURCE:-distribute}"
 ROBOT_ID="${ROBOT_ID:-10070}"
 NORM_KEY="${NORM_KEY:-x2_normal}"
@@ -95,7 +105,7 @@ Environment overrides:
   RPU_OPS_ROOT (default: ../rpu_ops beside this script),
   RPU_KERNEL_LIB_PATH (default: RPU_OPS_ROOT/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref),
   RHINO_LAUNCH_LIB_DIR (default: RPU_OPS_ROOT/runtime/launch/lib),
-  RPU_SOURCE_OPS, PYTHONPATH, RUN_ID.
+  RPU_SOURCE_OPS, RPU_OPS_LIBRARY, PYTHONPATH, RUN_ID.
 Runtime path precedence: explicit caller override, ENV_SH, repository default.
 The REF sidecar and Launch shared library must exist; no legacy path fallback.
 
@@ -338,9 +348,15 @@ fi
 # shellcheck disable=SC1090
 source "$ENV_SH"
 [[ -n "${CONDA_PREFIX:-}" ]] || fatal "ENV_SH did not set CONDA_PREFIX"
+if ((WALL_INPUT_RPU_SOURCE_OPS_SET)); then
+    # An explicit empty value is meaningful: it selects the reference arm and
+    # must override a stale source-operator default in ENV_SH.
+    RPU_SOURCE_OPS="$WALL_INPUT_RPU_SOURCE_OPS"
+fi
 RPU_OPS_ROOT="${WALL_INPUT_RPU_OPS_ROOT:-${RPU_OPS_ROOT:-$SCRIPT_DIR/../rpu_ops}}"
 RPU_KERNEL_LIB_PATH="${WALL_INPUT_KERNEL_LIB_PATH:-${RPU_KERNEL_LIB_PATH:-$RPU_OPS_ROOT/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref}}"
 RHINO_LAUNCH_LIB_DIR="${WALL_INPUT_LAUNCH_LIB_DIR:-${RHINO_LAUNCH_LIB_DIR:-$RPU_OPS_ROOT/runtime/launch/lib}}"
+SELECTED_RPU_OPS_LIBRARY="${WALL_INPUT_RPU_OPS_LIBRARY:-${RPU_OPS_LIBRARY:-}}"
 # ENV_SH is allowed to provide the local evaluation defaults.  Resolve the
 # cold candidate selectors after sourcing it, then normalize before preflight
 # so the explicit /usr/bin/env below (including sudo) cannot drop the arm.
@@ -391,7 +407,59 @@ if ((hw_perf_enabled)); then
 fi
 
 TORCH_LIB_DIR="$($PYTHON_BIN -c 'from pathlib import Path; import torch; print(Path(torch.__file__).resolve().parent / "lib")')"
-RUNTIME_LD_LIBRARY_PATH="$RHINO_LAUNCH_LIB_DIR:$CONDA_PREFIX/lib:$TORCH_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+RUNTIME_LD_PATHS=()
+append_runtime_ld_paths() {
+    local path_list="$1"
+    local path existing duplicate
+    local -a paths=()
+    [[ -n "$path_list" ]] || return 0
+    IFS=: read -r -a paths <<< "$path_list"
+    for path in "${paths[@]}"; do
+        [[ -n "$path" ]] || continue
+        duplicate=0
+        for existing in "${RUNTIME_LD_PATHS[@]}"; do
+            if [[ "$existing" == "$path" ]]; then
+                duplicate=1
+                break
+            fi
+        done
+        ((duplicate)) || RUNTIME_LD_PATHS+=("$path")
+    done
+}
+# Keep the selected Launch runtime first.  The caller may be selecting a
+# private rpu_ops build whose librpu_ops must win over the copy in the active
+# Conda environment, so restore its incoming search path before paths added by
+# ENV_SH.  Retain those environment additions and the Torch runtime as fallbacks.
+append_runtime_ld_paths "$RHINO_LAUNCH_LIB_DIR"
+append_runtime_ld_paths "$WALL_INPUT_LD_LIBRARY_PATH"
+append_runtime_ld_paths "${LD_LIBRARY_PATH:-}"
+append_runtime_ld_paths "$CONDA_PREFIX/lib"
+append_runtime_ld_paths "$TORCH_LIB_DIR"
+RUNTIME_LD_LIBRARY_PATH="$(IFS=:; printf '%s' "${RUNTIME_LD_PATHS[*]}")"
+RUNTIME_PYTHON_PATHS=()
+append_runtime_python_paths() {
+    local path_list="$1"
+    local path existing duplicate
+    local -a paths=()
+    [[ -n "$path_list" ]] || return 0
+    IFS=: read -r -a paths <<< "$path_list"
+    for path in "${paths[@]}"; do
+        [[ -n "$path" ]] || continue
+        duplicate=0
+        for existing in "${RUNTIME_PYTHON_PATHS[@]}"; do
+            if [[ "$existing" == "$path" ]]; then
+                duplicate=1
+                break
+            fi
+        done
+        ((duplicate)) || RUNTIME_PYTHON_PATHS+=("$path")
+    done
+}
+# ENV_SH may prepend a globally installed backend to the caller's artifact.
+# Restore caller entries first, then retain distinct environment additions.
+append_runtime_python_paths "$WALL_INPUT_PYTHONPATH"
+append_runtime_python_paths "${PYTHONPATH:-}"
+RUNTIME_PYTHONPATH="$(IFS=:; printf '%s' "${RUNTIME_PYTHON_PATHS[*]}")"
 PYTHON_ARGS=(
     "$SCRIPT_DIR/examples/wall_qwen35_openloop.py"
     --dataset-dir "$DATASET_DIR"
@@ -499,11 +567,14 @@ ENV_ARGS=(
     "MPLBACKEND=Agg"
     "MPLCONFIGDIR=/tmp/rhinoforge-matplotlib"
 )
-if [[ -n "${RPU_SOURCE_OPS:-}" ]]; then
+if [[ ${RPU_SOURCE_OPS+x} == x ]]; then
     ENV_ARGS+=("RPU_SOURCE_OPS=$RPU_SOURCE_OPS")
 fi
-if [[ -n "${PYTHONPATH:-}" ]]; then
-    ENV_ARGS+=("PYTHONPATH=$PYTHONPATH")
+if [[ -n "$SELECTED_RPU_OPS_LIBRARY" ]]; then
+    ENV_ARGS+=("RPU_OPS_LIBRARY=$SELECTED_RPU_OPS_LIBRARY")
+fi
+if [[ -n "$RUNTIME_PYTHONPATH" ]]; then
+    ENV_ARGS+=("PYTHONPATH=$RUNTIME_PYTHONPATH")
 fi
 
 if [[ $use_sudo == 1 ]]; then

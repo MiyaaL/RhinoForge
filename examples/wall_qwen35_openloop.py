@@ -22,6 +22,9 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
+import stat
+import subprocess
 import sys
 from types import SimpleNamespace
 import time
@@ -78,11 +81,104 @@ EXPECTED_DOF_CONFIG = {
 MASK26 = np.asarray([1] * 20 + [0] * 6, dtype=np.float32)
 ACTION_HORIZON = 32
 SEED_DEFAULT = 3407
-def _json_dump(path: Path, value: Any) -> None:
-    path.write_text(
-        json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        encoding="utf-8",
+CONSUMED_INPUT_SCHEMA = "rhinoforge-wall-qwen35-consumed-input-v1"
+_PRIVATE_OUTPUT_FILES: set[Path] = set()
+
+
+def _absolute_path_without_resolving(path: Path) -> Path:
+    path = path.expanduser()
+    return path if path.is_absolute() else Path.cwd() / path
+
+
+def _require_no_symlink_components(path: Path) -> None:
+    """Reject an output path if any existing component is a symlink."""
+
+    absolute = _absolute_path_without_resolving(path)
+    current = Path(absolute.anchor)
+    for component in absolute.parts[1:]:
+        current /= component
+        if current.is_symlink():
+            raise RuntimeError(f"refusing symlink output path: {current}")
+
+
+def _ensure_private_directory(path: Path, *, exist_ok: bool) -> None:
+    """Create or admit one sensitive artifact directory as mode 0700."""
+
+    path = _absolute_path_without_resolving(path)
+    _require_no_symlink_components(path)
+    if os.path.lexists(path):
+        if not exist_ok:
+            raise FileExistsError(path)
+        if not path.is_dir():
+            raise RuntimeError(f"sensitive output path is not a directory: {path}")
+    else:
+        path.mkdir(mode=0o700, parents=True, exist_ok=False)
+    _require_no_symlink_components(path)
+    os.chmod(path, 0o700, follow_symlinks=False)
+    if stat.S_IMODE(path.stat(follow_symlinks=False).st_mode) != 0o700:
+        raise RuntimeError(f"failed to secure sensitive output directory: {path}")
+
+
+@contextlib.contextmanager
+def _private_output_stream(path: Path, *, binary: bool):
+    """Open one run-owned file as 0600 without following or replacing a symlink."""
+
+    path = _absolute_path_without_resolving(path)
+    _require_no_symlink_components(path.parent)
+    key = Path(os.path.abspath(path))
+    already_owned = key in _PRIVATE_OUTPUT_FILES
+    exists = os.path.lexists(path)
+    if exists and not already_owned:
+        raise RuntimeError(f"refusing to overwrite sensitive output: {path}")
+    if exists:
+        file_stat = os.lstat(path)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise RuntimeError(f"sensitive output is not a regular file: {path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW
+    flags |= os.O_TRUNC if already_owned else os.O_EXCL
+    descriptor = os.open(path, flags, 0o600)
+    os.fchmod(descriptor, 0o600)
+    stream = os.fdopen(
+        descriptor,
+        "wb" if binary else "w",
+        **({} if binary else {"encoding": "utf-8"}),
     )
+    succeeded = False
+    try:
+        yield stream
+        stream.flush()
+        succeeded = True
+    finally:
+        stream.close()
+        if succeeded:
+            _PRIVATE_OUTPUT_FILES.add(key)
+
+
+def _secure_generated_file(path: Path) -> None:
+    """Admit a file produced by an external writer and force mode 0600."""
+
+    path = _absolute_path_without_resolving(path)
+    _require_no_symlink_components(path)
+    file_stat = os.lstat(path)
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise RuntimeError(f"generated artifact is not a regular file: {path}")
+    os.chmod(path, 0o600, follow_symlinks=False)
+    if stat.S_IMODE(os.lstat(path).st_mode) != 0o600:
+        raise RuntimeError(f"failed to secure generated artifact: {path}")
+    _PRIVATE_OUTPUT_FILES.add(Path(os.path.abspath(path)))
+
+
+def _numpy_save(path: Path, value: Any) -> None:
+    with _private_output_stream(path, binary=True) as stream:
+        np.save(stream, value)
+
+
+def _json_dump(path: Path, value: Any) -> None:
+    with _private_output_stream(path, binary=False) as stream:
+        stream.write(
+            json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False)
+            + "\n"
+        )
 
 
 def _sha256(path: Path) -> str:
@@ -91,6 +187,177 @@ def _sha256(path: Path) -> str:
         for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _json_sha256(value: Any) -> str:
+    payload = json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _numpy_receipt(value: Any) -> dict[str, Any]:
+    array = np.ascontiguousarray(np.asarray(value))
+    return {
+        "dtype": str(array.dtype),
+        "shape": list(array.shape),
+        "sha256": hashlib.sha256(array.tobytes(order="C")).hexdigest(),
+    }
+
+
+def _tensor_receipt(value: torch.Tensor | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    tensor = value.detach().to(device="cpu").contiguous()
+    return {
+        "dtype": str(tensor.dtype),
+        "shape": list(tensor.shape),
+        "sha256": hashlib.sha256(
+            tensor.view(torch.uint8).numpy().tobytes(order="C")
+        ).hexdigest(),
+    }
+
+
+def _text_receipt(value: str) -> dict[str, Any]:
+    payload = value.encode("utf-8")
+    return {
+        "encoding": "utf-8",
+        "bytes": len(payload),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+
+
+def _image_receipt(value: Image.Image) -> dict[str, Any]:
+    if not isinstance(value, Image.Image):
+        raise TypeError(f"expected PIL image, got {type(value).__name__}")
+    array = np.ascontiguousarray(np.asarray(value))
+    return {
+        "mode": value.mode,
+        "size": [int(value.size[0]), int(value.size[1])],
+        **_numpy_receipt(array),
+    }
+
+
+def _prepared_input_receipt(prepared: Any) -> dict[str, Any]:
+    """Bind every deterministic preprocessing value consumed by the runtime."""
+
+    return {
+        "prefix_length": int(prepared.prefix_length),
+        "dataset_key": str(prepared.dataset_key),
+        "prefix_input_ids": _tensor_receipt(prepared.prefix_input_ids),
+        "prefix_attention_mask": _tensor_receipt(
+            prepared.prefix_attention_mask
+        ),
+        "prefix_mm_token_type_ids": _tensor_receipt(
+            prepared.prefix_mm_token_type_ids
+        ),
+        "prefix_position_ids": _tensor_receipt(prepared.prefix_position_ids),
+        "pixel_values": _tensor_receipt(prepared.pixel_values),
+        "image_grid_thw": _tensor_receipt(prepared.image_grid_thw),
+        "action_position_ids": _tensor_receipt(prepared.action_position_ids),
+        "normalized_state": _tensor_receipt(prepared.normalized_state),
+        "agent_pos_mask": _tensor_receipt(prepared.agent_pos_mask),
+        "dof_mask": _tensor_receipt(prepared.dof_mask),
+    }
+
+
+def _consumed_input_manifest(
+    request_receipts: list[dict[str, Any]],
+    flow_noise: np.ndarray,
+) -> dict[str, Any]:
+    if len(request_receipts) != len(flow_noise):
+        raise ValueError("request receipt/noise count mismatch")
+    requests: list[dict[str, Any]] = []
+    for request_index, (receipt, noise) in enumerate(
+        zip(request_receipts, flow_noise, strict=True)
+    ):
+        if receipt.get("request_idx") != request_index:
+            raise ValueError("request input receipts must be ordered and contiguous")
+        entry = {
+            **receipt,
+            "initial_noise": _numpy_receipt(noise),
+        }
+        entry["sha256"] = _json_sha256(entry)
+        requests.append(entry)
+    manifest = {
+        "schema": CONSUMED_INPUT_SCHEMA,
+        "request_count": len(requests),
+        "requests": requests,
+    }
+    manifest["sha256"] = _json_sha256(manifest)
+    return manifest
+
+
+def _python_tree_sha256(root: Path) -> str:
+    files = {
+        str(path.relative_to(root)): _sha256(path)
+        for path in sorted(root.rglob("*.py"))
+        if path.is_file()
+    }
+    return _json_sha256(files)
+
+
+def _git_source_identity(root: Path) -> dict[str, Any]:
+    """Hash every tracked/untracked source file without exposing its contents."""
+
+    root = root.expanduser().resolve(strict=True)
+    paths = subprocess.check_output(
+        [
+            "git",
+            "-c",
+            f"safe.directory={root}",
+            "-C",
+            str(root),
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ]
+    ).decode().split("\0")
+    files: dict[str, Any] = {}
+    for name in sorted(set(filter(None, paths))):
+        path = root / name
+        if path.is_symlink():
+            files[name] = {"symlink": os.readlink(path)}
+        elif path.is_file():
+            files[name] = _sha256(path)
+        else:
+            files[name] = {"missing": True}
+    head = subprocess.check_output(
+        [
+            "git",
+            "-c",
+            f"safe.directory={root}",
+            "-C",
+            str(root),
+            "rev-parse",
+            "HEAD",
+        ],
+        text=True,
+    ).strip()
+    return {
+        "root": str(root),
+        "git_head": head,
+        "workspace_sha256": _json_sha256(files),
+    }
+
+
+def _rhinoforge_source_identity(package_dir: Path) -> dict[str, Any]:
+    """Return scalar hashes for the checkout and imported Python package."""
+
+    root = Path(__file__).resolve().parents[1]
+    identity = _git_source_identity(root)
+    runner = Path(__file__).resolve(strict=True)
+    return {
+        **identity,
+        "runner_sha256": _sha256(runner),
+        "installed_python_tree_sha256": _python_tree_sha256(package_dir),
+    }
 
 
 def _flow_noise_schedule(
@@ -207,6 +474,28 @@ def _configure_execution_runtime() -> bool:
     return opt
 
 
+def _wall_oss_fast_replay_config() -> dict[str, Any]:
+    """Reject the generic replay skip whose Prefill valid length is dynamic."""
+
+    raw = os.environ.get("RPU_WALL_OSS_FAST_REPLAY")
+    # Mirror FusedModelBase's native parser exactly: unset, empty, a leading
+    # '0', or a leading 'f'/'F' is false.  In particular, "off" is true in
+    # native code and therefore must be rejected here rather than normalized.
+    enabled = bool(
+        raw is not None
+        and raw != ""
+        and raw[0] != "0"
+        and raw[0] not in {"f", "F"}
+    )
+    config = {"raw": raw, "enabled": enabled}
+    if enabled:
+        raise RuntimeError(
+            "RPU_WALL_OSS_FAST_REPLAY must be unset or explicitly false for "
+            "Wall Qwen3.5; enabling it freezes Prefill's dynamic valid length"
+        )
+    return config
+
+
 def _require_action_execution_runtime() -> None:
     from rpu_backend.adapters.wall_qwen35 import action
 
@@ -223,14 +512,28 @@ def _runtime_provenance(policy: Any) -> dict[str, Any]:
     import rpu_backend
 
     package_dir = Path(rpu_backend.__file__).resolve().parent
+    rpu_ops_root = Path(os.environ["RPU_OPS_ROOT"]).resolve(strict=True)
     extension = package_dir / "rpu_backend.so"
     operator_asset = Path(os.environ["RPU_KERNEL_LIB_PATH"]).resolve(strict=True)
     launch_dir = Path(os.environ["RHINO_LAUNCH_LIB_DIR"]).resolve(strict=True)
     launch_library = (launch_dir / "librhino_launch.so.1.0.0").resolve(strict=True)
+    source_operator_libraries: dict[str, str] = {}
+    verified_source_ops = getattr(
+        getattr(rpu_backend, "_cpp_ext", None),
+        "_source_ops_loaded_identity",
+        None,
+    )
+    if isinstance(verified_source_ops, dict):
+        loaded_path = verified_source_ops.get("path")
+        loaded_sha256 = verified_source_ops.get("sha256")
+        if isinstance(loaded_path, str) and isinstance(loaded_sha256, str):
+            source_operator_libraries[loaded_path] = loaded_sha256
     manifest = getattr(policy, "_profile", None)
     return {
         "rhinoforge_version": importlib.metadata.version("rhinoforge"),
         "python_package": str(package_dir),
+        "rhinoforge_source": _rhinoforge_source_identity(package_dir),
+        "rpu_ops_source": _git_source_identity(rpu_ops_root),
         "extension": {"path": str(extension), "sha256": _sha256(extension)},
         "operator_asset": {
             "path": str(operator_asset),
@@ -240,10 +543,67 @@ def _runtime_provenance(policy: Any) -> dict[str, Any]:
             "path": str(launch_library),
             "sha256": _sha256(launch_library),
         },
+        "loaded_source_operator_libraries": source_operator_libraries,
         "checkpoint_file_sha256": dict(manifest.file_sha256),
         "checkpoint_tensor_manifest_sha256": manifest.tensor_manifest_sha256,
         "checkpoint_action_manifest_sha256": manifest.action_manifest_sha256,
         "checkpoint_base_manifest_sha256": manifest.base_manifest_sha256,
+    }
+
+
+def _source_operator_selection() -> dict[str, Any]:
+    """Return the immutable, machine-readable source implementation arms."""
+
+    import rpu_backend
+
+    raw = os.environ.get("RPU_SOURCE_OPS", "")
+    tokens = [] if raw == "" else raw.split(",")
+    allowed = {"gelu", "layernorm", "rmsnorm", "vision", "action_prefix"}
+    if any(not token or token not in allowed for token in tokens):
+        raise RuntimeError(
+            "native initialization accepted an invalid RPU_SOURCE_OPS value"
+        )
+    normalized = sorted(set(tokens))
+    native_query = getattr(
+        getattr(rpu_backend, "_cpp_ext", None), "_source_vision_enabled", None
+    )
+    if not callable(native_query):
+        raise RuntimeError(
+            "the installed RhinoForge build cannot report the effective Vision "
+            "source-operator selection; rebuild and reinstall"
+        )
+    vision_enabled = bool(native_query())
+    if vision_enabled != ("vision" in normalized):
+        raise RuntimeError(
+            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+        )
+    action_query = getattr(
+        getattr(rpu_backend, "_cpp_ext", None),
+        "_source_action_prefix_enabled",
+        None,
+    )
+    if not callable(action_query):
+        if "action_prefix" in normalized:
+            raise RuntimeError(
+                "RPU_SOURCE_OPS=action_prefix requires a rebuilt RhinoForge "
+                "package that can report the effective Action Prefix selection"
+            )
+        # Older Vision-source builds predate the optional Action Prefix source
+        # arm.  They can only execute the reference prefix path, so absence of
+        # the query is itself an unambiguous negative selection.
+        action_prefix_enabled = False
+    else:
+        action_prefix_enabled = bool(action_query())
+    if action_prefix_enabled != ("action_prefix" in normalized):
+        raise RuntimeError(
+            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+        )
+    return {
+        "normalized": normalized,
+        "vision_implementation": "source" if vision_enabled else "reference",
+        "action_prefix_implementation": (
+            "source" if action_prefix_enabled else "reference"
+        ),
     }
 
 
@@ -287,13 +647,19 @@ def _profile_directory_arg(value: str) -> Path:
 
 
 def _resolve_output_path(path: Path) -> Path:
-    path = path.expanduser()
-    if not path.is_absolute():
-        path = Path.cwd() / path
+    path = _absolute_path_without_resolving(path)
+    try:
+        _require_no_symlink_components(path)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
     return path.resolve(strict=False)
 
 
 def _validate_profile_directory(profile_dir: Path) -> None:
+    try:
+        _require_no_symlink_components(profile_dir)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
     if profile_dir.exists():
         if not profile_dir.is_dir():
             raise SystemExit(
@@ -383,11 +749,14 @@ def _finalize_hw_perf_metadata(metadata: dict[str, Any]) -> None:
     output_dir = Path(metadata["output_dir"])
     artifacts = []
     for path in sorted(output_dir.glob("rpu_hwperf_*.json")):
+        if path.is_symlink():
+            raise RuntimeError(f"refusing symlink hardware trace: {path}")
         if (
             path.is_file()
             and path.stat().st_size > 0
             and path.stat().st_mtime_ns >= int(metadata["session_started_ns"])
         ):
+            _secure_generated_file(path)
             artifacts.append(
                 {
                     "path": str(path),
@@ -416,7 +785,7 @@ def _create_torch_profiler(
     _, metadata["activities"] = _torch_profiler_activities()
     profile_dir = Path(metadata["directory"])
     _validate_profile_directory(profile_dir)
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_private_directory(profile_dir, exist_ok=True)
     # Each request gets its own profiler; preparation must not start recording.
     return None, metadata
 
@@ -439,11 +808,12 @@ def _export_torch_profile(
 ) -> None:
     if trace_path is None:
         trace_path = Path(metadata["output"])
-    if trace_path.exists():
+    if os.path.lexists(trace_path):
         raise RuntimeError(f"refusing to overwrite Torch trace: {trace_path}")
     profiler.export_chrome_trace(str(trace_path))
     if not trace_path.is_file() or trace_path.stat().st_size <= 0:
         raise RuntimeError(f"Torch profiler did not create a non-empty trace: {trace_path}")
+    _secure_generated_file(trace_path)
     artifact = {
         "path": str(trace_path),
         "trace_bytes": trace_path.stat().st_size,
@@ -915,7 +1285,7 @@ def _host_prefix_preflight(
     *,
     dataset_key: str,
     robot_id: str,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Validate all real images/prompts before irreversible RPU installation."""
 
     from transformers import AutoConfig
@@ -953,21 +1323,24 @@ def _host_prefix_preflight(
     # larger physical KV-cache extent.
     position_model = _build_wall_qwen35_meta_model(config, Qwen3_5ForConditionalGeneration)
     results: list[dict[str, Any]] = []
+    request_receipts: list[dict[str, Any]] = []
     try:
         for request_index, segment in enumerate(parsed["segments"]):
             start = int(segment["start"])
             state = _make_state26(parsed["trajectory"][start])
+            images = {
+                name: frames[start]
+                for name, frames in parsed["frames"].items()
+            }
+            instruction = {
+                "task": parsed["base_instruction"],
+                "detail": segment["caption"],
+            }
             prepared = prepare_wall_qwen35_input(
                 processor,
                 position_model,
-                images={
-                    name: frames[start]
-                    for name, frames in parsed["frames"].items()
-                },
-                instruction={
-                    "task": parsed["base_instruction"],
-                    "detail": segment["caption"],
-                },
+                images=images,
+                instruction=instruction,
                 state=state,
                 state_min=normalizer[f"min.{dataset_key}"],
                 state_delta=normalizer[f"delta.{dataset_key}"],
@@ -975,6 +1348,7 @@ def _host_prefix_preflight(
                 robot_id=robot_id,
                 agent_pos_mask=MASK26,
                 dof_mask=MASK26,
+                pixel_dtype=torch.float16,
             )
             action_positions = _canonical_action_positions(
                 prepared.action_position_ids, prepared.prefix_length
@@ -990,6 +1364,34 @@ def _host_prefix_preflight(
                     "action_position_end": int(action_positions[0, -1]),
                 }
             )
+            request_receipt = {
+                "request_idx": request_index,
+                "frame": start,
+                "segment": {
+                    "event_idx": int(segment["event_idx"]),
+                    "segment_idx_in_event": int(segment["segment_idx_in_event"]),
+                    "event_bounds": [int(value) for value in segment["event_bounds"]],
+                    "start": start,
+                    "stop": int(segment["stop"]),
+                    "eval_steps": int(segment["eval_steps"]),
+                },
+                "images": {
+                    name: _image_receipt(images[name]) for name in CAMERA_FILES
+                },
+                "instruction": {
+                    "task": _text_receipt(instruction["task"]),
+                    "detail": _text_receipt(instruction["detail"]),
+                    "mapping_sha256": _json_sha256(instruction),
+                },
+                "proprioception": _numpy_receipt(state),
+                "agent_pos_mask": _numpy_receipt(MASK26),
+                "dof_mask": _numpy_receipt(MASK26),
+                "preprocessed": _prepared_input_receipt(prepared),
+            }
+            request_receipt["sha256_without_noise"] = _json_sha256(
+                request_receipt
+            )
+            request_receipts.append(request_receipt)
             if prepared.image_grid_thw.tolist() != EXPECTED_IMAGE_GRID_THW:
                 raise RuntimeError(
                     "Dataset-V2 image grid drift: "
@@ -1002,7 +1404,7 @@ def _host_prefix_preflight(
         del position_model
         del processor
         gc.collect()
-    return results
+    return results, request_receipts
 
 
 def _graph_stats(cache: Any) -> dict[str, Any] | None:
@@ -1444,7 +1846,8 @@ def _write_plot(
     axes[-1].set_xlabel("recorded frame (20 FPS media index)")
     figure.tight_layout()
     path = output_dir / "openloop_abs14.png"
-    figure.savefig(path, dpi=140)
+    with _private_output_stream(path, binary=True) as stream:
+        figure.savefig(stream, format="png", dpi=140)
     plt.close(figure)
     return str(path)
 
@@ -1494,6 +1897,8 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
+    run_id = secrets.token_hex(16)
+    wall_oss_fast_replay = _wall_oss_fast_replay_config()
     profile_requested = _torch_profile_requested(args)
     hw_perf_requested = args.hw_perf_dir is not None
     if args.check_config and (profile_requested or hw_perf_requested):
@@ -1520,8 +1925,8 @@ def main() -> int:
             )
         if args.output_dir is None:
             raise SystemExit("real execution requires a fresh --output-dir")
-        output_dir = args.output_dir.expanduser().resolve()
-        if output_dir.exists():
+        output_dir = _resolve_output_path(args.output_dir)
+        if os.path.lexists(output_dir):
             raise SystemExit(f"output directory already exists: {output_dir}")
         profile_plan = _plan_torch_profile(args, output_dir)
         hw_perf_meta = _plan_hw_perf(args, output_dir)
@@ -1530,10 +1935,12 @@ def main() -> int:
 
     opt = _configure_execution_runtime()
     action_mode = "fp16_one_graph" if opt else "fp16_steps"
+    source_operator_selection: dict[str, Any] | None = None
     if not args.check_config:
         _require_packed_vision_runtime()
         _require_graph_budget_runtime()
         _require_action_execution_runtime()
+        source_operator_selection = _source_operator_selection()
 
     # Exact checkpoint admission is intentionally completed before image decode
     # and before any irreversible model installation.
@@ -1549,7 +1956,7 @@ def main() -> int:
         instruction_source=args.instruction_source,
         max_requests=args.max_requests,
     )
-    prefix_preflight = _host_prefix_preflight(
+    prefix_preflight, request_input_receipts = _host_prefix_preflight(
         checkpoint, parsed, dataset_key=args.dataset_key, robot_id=args.robot_id
     )
     prefix_lengths = [item["prefix_length"] for item in prefix_preflight]
@@ -1566,6 +1973,9 @@ def main() -> int:
         )
     except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
+    consumed_input_manifest = _consumed_input_manifest(
+        request_input_receipts, flow_noise
+    )
     print(
         "[wall-qwen35-openloop] preflight OK: "
         f"frames={len(parsed['trajectory'])}, events={len(parsed['events'])}, "
@@ -1579,8 +1989,13 @@ def main() -> int:
     assert output_dir is not None
     assert profile_plan is not None
     assert hw_perf_meta is not None
+    if _wall_oss_fast_replay_config() != wall_oss_fast_replay:
+        raise RuntimeError(
+            "RPU_WALL_OSS_FAST_REPLAY changed during preflight; start a fresh process"
+        )
+    assert source_operator_selection is not None
     try:
-        output_dir.mkdir(parents=True, exist_ok=False)
+        _ensure_private_directory(output_dir, exist_ok=False)
     except FileExistsError as exc:
         raise SystemExit(f"output directory already exists: {output_dir}") from exc
     _, torch_profile_meta = _create_torch_profiler(
@@ -1589,7 +2004,7 @@ def main() -> int:
         profile_plan=profile_plan,
     )
     flow_noise_path = output_dir / "flow_noise.npy"
-    np.save(flow_noise_path, flow_noise)
+    _numpy_save(flow_noise_path, flow_noise)
     flow_noise_meta = {
         **flow_noise_meta,
         "artifact": str(flow_noise_path),
@@ -1598,6 +2013,7 @@ def main() -> int:
 
     common_meta = {
         "mode": "wall_qwen35_openloop",
+        "run_id": run_id,
         "status": "installing",
         "dataset": str(dataset_dir),
         "episode": parsed["episode"],
@@ -1632,6 +2048,7 @@ def main() -> int:
             "downstream_processor_resize": False,
         },
         "prefix_preflight": prefix_preflight,
+        "consumed_input_manifest": consumed_input_manifest,
         "agent_pos_mask": MASK26.tolist(),
         "dof_mask": MASK26.tolist(),
         "controlled_evaluation": True,
@@ -1652,6 +2069,8 @@ def main() -> int:
         },
         "cold_runtime_profile": {
             "WALL_QWEN35_OPT": os.environ.get("WALL_QWEN35_OPT"),
+            "RPU_WALL_OSS_FAST_REPLAY": wall_oss_fast_replay,
+            "LKN_RPU_FREQ_MHZ": os.environ.get("LKN_RPU_FREQ_MHZ"),
             "RPU_GRAPH_MAX_SEGMENT_ENTRIES": os.environ.get(
                 "RPU_GRAPH_MAX_SEGMENT_ENTRIES"
             ),
@@ -1680,11 +2099,15 @@ def main() -> int:
         "torch_profile": torch_profile_meta,
         "hw_perf": hw_perf_meta,
         "provenance": _runtime_provenance(policy),
+        "source_operator_selection": source_operator_selection,
     }
     _json_dump(output_dir / "meta.json", common_meta)
     runtime_stack = contextlib.ExitStack()
     runtime_stack.callback(policy.close)
     if hw_perf_meta["enabled"]:
+        _ensure_private_directory(
+            Path(hw_perf_meta["output_dir"]), exist_ok=True
+        )
         if not hasattr(torch.rpu, "hw_perf_trace"):
             runtime_stack.close()
             raise RuntimeError(
@@ -1862,31 +2285,31 @@ def main() -> int:
                     "graph": graph,
                 }
             )
-            np.save(
+            _numpy_save(
                 output_dir / "pred_relative26.npy",
                 np.stack(predictions_relative).astype(np.float32),
             )
-            np.save(
+            _numpy_save(
                 output_dir / "pred_abs14.npy",
                 np.concatenate(predictions_absolute).astype(np.float32),
             )
-            np.save(
+            _numpy_save(
                 output_dir / "pred_concat.npy",
                 np.concatenate(predictions_absolute).astype(np.float32),
             )
-            np.save(
+            _numpy_save(
                 output_dir / "gt_abs14.npy",
                 np.concatenate(ground_truth_chunks).astype(np.float32),
             )
-            np.save(
+            _numpy_save(
                 output_dir / "gt_concat.npy",
                 np.concatenate(ground_truth_chunks).astype(np.float32),
             )
-            np.save(
+            _numpy_save(
                 output_dir / "time.npy",
                 np.concatenate(time_chunks).astype(np.int64),
             )
-            np.save(
+            _numpy_save(
                 output_dir / "time_concat.npy",
                 np.concatenate(time_chunks).astype(np.int64),
             )

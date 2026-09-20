@@ -339,12 +339,61 @@ def test_packed_install_rejects_old_native_without_mutation(monkeypatch):
     assert vars(tower) == before
 
 
-def test_packed_mode_is_monotonic():
+def test_source_install_rejects_unavailable_native_before_swizzle(monkeypatch):
+    cfg = SimpleNamespace(num_heads=16, hidden_size=1024, intermediate_size=4096,
+                          spatial_merge_size=2)
+    tower = SimpleNamespace(blocks=[object()] * 24, merger=object(), config=cfg)
+    monkeypatch.setenv("RPU_SOURCE_OPS", "vision")
+    monkeypatch.setattr(vision.rpu_backend, "_cpp_ext", SimpleNamespace())
+    before = vars(tower).copy()
+    with pytest.raises(RuntimeError, match="ABI 4 native build"):
+        vision.install_qwen3_5_vision_for_rpu(tower)
+    assert vars(tower) == before
+
+
+def test_source_cache_views_keep_aligned_zeroed_storage(monkeypatch):
+    shape = (3, 13, 2, 4, 8, 16, 16)
+    cache = SimpleNamespace(
+        k_caches=[torch.full(shape, 7.0, dtype=torch.float16) for _ in range(2)],
+        v_caches=[torch.full(shape, 9.0, dtype=torch.float16) for _ in range(2)],
+    )
+    monkeypatch.setattr(vision, "RPUCache", lambda **kwargs: cache)
+    result = vision._make_dummy_vision_kv_caches(2, 196, 16, 64, batch_size=3, source_alignment=True)
+    addresses = set()
+    for tensor in result.k_caches + result.v_caches:
+        assert tensor.shape == shape and tensor.is_contiguous()
+        assert tensor.data_ptr() % 256 == 0 and tensor._base is not None
+        assert tensor.stride(0) * tensor.element_size() % 256 == 0
+        assert torch.count_nonzero(tensor) == 0
+        addresses.add(tensor.data_ptr())
+    assert len(addresses) == 4
+
+
+@pytest.mark.parametrize("grid", [
+    [[1, 16, 12], [1, 10, 14], [1, 10, 14]],
+    [[2, 8, 14], [1, 10, 14], [1, 10, 14]],
+])
+def test_source_rejects_out_of_envelope_before_native(packed_runtime, grid):
+    tower, calls, graph = packed_runtime
+    tower._rpu_vision_source = True
+    grid = torch.tensor(grid)
+    pixels = torch.zeros((int(grid.prod(-1).sum()), 4), dtype=torch.float16)
+    with pytest.raises(ValueError, match="Vision source operators require|video grids are not supported"):
+        vision._rpu_vision_forward(tower, pixels, grid)
+    assert not calls and not graph.calls
+
+
+@pytest.mark.parametrize("name", ["_rpu_vision_packed_spatial", "_rpu_vision_source"])
+def test_vision_mode_is_monotonic_after_parent_install(name):
     from rpu_backend.api.errors import RPUConfigError
     from rpu_backend.runtime.hw_attrs import install_hw_attr_validator
 
-    tower = torch.nn.Module()
-    install_hw_attr_validator(tower)
-    tower._rpu_vision_packed_spatial = True
+    parent = torch.nn.Module()
+    parent.visual = torch.nn.Module()
+    install_hw_attr_validator(parent)
+    tower = parent.visual
+    # Wall installs its text tower first; Vision installs lazily on an already
+    # stamped child at the first image forward.
+    setattr(tower, name, True)
     with pytest.raises(RPUConfigError, match="monotonic"):
-        tower._rpu_vision_packed_spatial = False
+        setattr(tower, name, False)

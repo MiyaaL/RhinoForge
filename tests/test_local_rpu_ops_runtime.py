@@ -16,8 +16,8 @@ HEADERS = (
     "rhino_launch_kernel.h", "rhino_launch_buffer.h", "rhino_launch_queue.h", "version.h",
 )
 RUNTIME_KEYS = (
-    "RPU_OPS_ROOT", "RPU_KERNEL_LIB_PATH", "RHINO_LAUNCH_LIB_DIR", "RPU_SOURCE_OPS",
-    "PYTHONPATH", "TORCH_PROFILE_DIR", "HW_PERF_DIR", "FLOW_NOISE",
+    "RPU_OPS_ROOT", "RPU_KERNEL_LIB_PATH", "RHINO_LAUNCH_LIB_DIR", "RPU_OPS_LIBRARY",
+    "RPU_SOURCE_OPS", "PYTHONPATH", "TORCH_PROFILE_DIR", "HW_PERF_DIR", "FLOW_NOISE",
 )
 
 
@@ -48,7 +48,7 @@ def wrapper_env(tmp_path):
     fake_python.write_text(
         '#!/bin/bash\nif [[ "$1" == -c ]]; then printf "/tmp/torch/lib\\n"; else\n'
         + "\n".join(f'printf "TEST_{k}=%s\\n" "${{{k}-<unset>}}"'
-                    for k in (*RUNTIME_KEYS[:5], "LD_LIBRARY_PATH"))
+                    for k in (*RUNTIME_KEYS[:6], "LD_LIBRARY_PATH"))
         + "\nfi\n"
     )
     fake_python.chmod(0o755)
@@ -64,6 +64,12 @@ def run_wrapper(wrapper, env, *, sudo=False):
         ["bash", str(wrapper), "--check", "--sudo" if sudo else "--no-sudo"],
         env=env, capture_output=True, text=True,
     )
+
+
+def test_wrapper_sets_private_umask_before_creating_outputs():
+    source = (ROOT / "run_wall_qwen35_openloop.sh").read_text()
+    assert source.index("umask 077") < source.index("OUTPUT_DIR=")
+    assert source.index("umask 077") < source.index("LOG_FILE=")
 
 
 def test_wrapper_defaults_to_sibling_repository(wrapper_env):
@@ -114,6 +120,105 @@ def test_root_override_alone_selects_both_runtime_assets(wrapper_env, tmp_path):
     assert f"TEST_RHINO_LAUNCH_LIB_DIR={runtime / 'launch/lib'}" in result.stdout
 
 
+@pytest.mark.parametrize("sudo", [False, True])
+def test_caller_library_path_precedes_conda_and_preserves_env_paths(
+        wrapper_env, tmp_path, sudo):
+    wrapper, runtime, env_sh, env = wrapper_env
+    caller_ops = "/custom/ops/lib"
+    caller_fallback = "/caller/fallback/lib"
+    env_added = "/environment/added/lib"
+    env["LD_LIBRARY_PATH"] = f"{caller_ops}:{caller_fallback}"
+    env_sh.write_text(
+        env_sh.read_text()
+        + f'export LD_LIBRARY_PATH={env_added}:$CONDA_PREFIX/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\n'
+    )
+    if sudo:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        fake_sudo = bin_dir / "sudo"
+        fake_sudo.write_text('#!/bin/bash\nexec /usr/bin/env -i "$@"\n')
+        fake_sudo.chmod(0o755)
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+
+    result = run_wrapper(wrapper, env, sudo=sudo)
+
+    assert result.returncode == 0, result.stderr
+    marker = "TEST_LD_LIBRARY_PATH="
+    line = next(line for line in result.stdout.splitlines() if line.startswith(marker))
+    paths = line.removeprefix(marker).split(":")
+    assert paths[0] == str(runtime / "launch/lib")
+    assert paths.index(caller_ops) < paths.index(str(tmp_path / "lib"))
+    assert caller_fallback in paths
+    assert env_added in paths
+    assert len(paths) == len(set(paths))
+
+
+@pytest.mark.parametrize("sudo", [False, True])
+def test_caller_source_selector_overrides_environment_script(
+        wrapper_env, tmp_path, sudo):
+    wrapper, _, env_sh, env = wrapper_env
+    env["RPU_SOURCE_OPS"] = "vision"
+    env_sh.write_text(env_sh.read_text() + "export RPU_SOURCE_OPS=rmsnorm\n")
+    if sudo:
+        bin_dir = tmp_path / "selector-bin"
+        bin_dir.mkdir()
+        fake_sudo = bin_dir / "sudo"
+        fake_sudo.write_text('#!/bin/bash\nexec /usr/bin/env -i "$@"\n')
+        fake_sudo.chmod(0o755)
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+
+    result = run_wrapper(wrapper, env, sudo=sudo)
+
+    assert result.returncode == 0, result.stderr
+    assert "TEST_RPU_SOURCE_OPS=vision" in result.stdout
+
+
+def test_caller_explicit_empty_selector_restores_reference_arm(wrapper_env):
+    wrapper, _, env_sh, env = wrapper_env
+    env["RPU_SOURCE_OPS"] = ""
+    env_sh.write_text(env_sh.read_text() + "export RPU_SOURCE_OPS=vision\n")
+
+    result = run_wrapper(wrapper, env)
+
+    assert result.returncode == 0, result.stderr
+    assert "TEST_RPU_SOURCE_OPS=" in result.stdout
+    assert "TEST_RPU_SOURCE_OPS=vision" not in result.stdout
+
+
+@pytest.mark.parametrize("sudo", [False, True])
+def test_caller_pythonpath_precedes_environment_entries_without_duplicates(
+        wrapper_env, tmp_path, sudo):
+    wrapper, _, env_sh, env = wrapper_env
+    caller = "/caller/artifact/package"
+    environment = "/environment/package"
+    env["PYTHONPATH"] = caller
+    env_sh.write_text(
+        env_sh.read_text()
+        + f"export PYTHONPATH={environment}:$PYTHONPATH\n"
+    )
+    if sudo:
+        bin_dir = tmp_path / "pythonpath-bin"
+        bin_dir.mkdir()
+        fake_sudo = bin_dir / "sudo"
+        fake_sudo.write_text('#!/bin/bash\nexec /usr/bin/env -i "$@"\n')
+        fake_sudo.chmod(0o755)
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+
+    result = run_wrapper(wrapper, env, sudo=sudo)
+
+    assert result.returncode == 0, result.stderr
+    marker = "TEST_PYTHONPATH="
+    value = next(
+        line.removeprefix(marker)
+        for line in result.stdout.splitlines()
+        if line.startswith(marker)
+    )
+    paths = value.split(":")
+    assert paths[0] == caller
+    assert paths.index(caller) < paths.index(environment)
+    assert len(paths) == len(set(paths))
+
+
 @pytest.mark.parametrize("missing,message", [
     (ASSET, "operator reference is missing"),
     (f"{ASSET}.kernels", "operator reference manifest is missing"),
@@ -140,13 +245,16 @@ def test_sudo_explicitly_forwards_source_selection_and_pythonpath(wrapper_env, t
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     if selectors:
         env_sh.write_text(env_sh.read_text() +
-                          "export RPU_SOURCE_OPS=rmsnorm\nexport PYTHONPATH='/local/framework code'\n")
+                          "export RPU_SOURCE_OPS=rmsnorm\n"
+                          "export RPU_OPS_LIBRARY=/local/sdk/librpu_ops.so.4\n"
+                          "export PYTHONPATH='/local/framework code'\n")
     result = run_wrapper(wrapper, env, sudo=True)
     assert result.returncode == 0, result.stderr
     assert f"TEST_RPU_KERNEL_LIB_PATH={runtime / ASSET}" in result.stdout
     assert f"TEST_LD_LIBRARY_PATH={runtime / 'launch/lib'}:" in result.stdout
     assert f"TEST_RPU_SOURCE_OPS={'rmsnorm' if selectors else '<unset>'}" in result.stdout
     assert f"TEST_PYTHONPATH={'/local/framework code' if selectors else '<unset>'}" in result.stdout
+    assert f"TEST_RPU_OPS_LIBRARY={'/local/sdk/librpu_ops.so.4' if selectors else '<unset>'}" in result.stdout
 
 
 def configure_launch(tmp_path, launch=None, *, extra_args=()):

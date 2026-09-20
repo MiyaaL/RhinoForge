@@ -578,9 +578,11 @@ TORCH_LIBRARY(rpu, m) {
   // DIFFERENT caps; before this the first forward in the process pinned one
   // cap for every handle created afterwards.
   m.def("qwen3_5_vision_set_chunk_size_cap", TORCH_FN(rpu_qwen3_5_vision_set_chunk_size_cap));
-  // Per-layer debug snapshots (int -> Tensor, DEFAULT block). Read after a get_debug_export() forward.
+  // Debug snapshots (int -> Tensor, DEFAULT block). Read after a get_debug_export() forward.
+  m.def("qwen3_5_vision_get_dbg_step0", TORCH_FN(rpu_qwen3_5_vision_get_dbg_step0));
   m.def("qwen3_5_vision_get_dbg_hidden", TORCH_FN(rpu_qwen3_5_vision_get_dbg_hidden));
   m.def("qwen3_5_vision_get_dbg_q", TORCH_FN(rpu_qwen3_5_vision_get_dbg_q));
+  m.def("qwen3_5_vision_get_dbg_probe", TORCH_FN(rpu_qwen3_5_vision_get_dbg_probe));
   m.def("qwen3_5_vision_set_weights(int handle, "
         "Tensor[] q_w_list, Tensor[] k_w_list, "
         "Tensor[] v_w_list, Tensor[] o_w_list, "

@@ -29,6 +29,25 @@ framework's named-kernel Graph path, and freeze selection for the process.
 Validate parameter/address units and fallback geometry before board runs;
 record standalone Launch-batch results separately from Graph BUILD/REPLAY and
 model quality. [Source-library boundary](concepts/launch-runtime.md).
+For the complete Wall Vision source path, select `RPU_SOURCE_OPS=vision` before
+import and verify ABI 4 before weight conversion. Use an empty selector for the
+Reference Vision arm so the component comparison changes only Vision.
+Check every retained Vision compute node against the source entry list; test
+aligned cache/weight ownership, expanded RoPE refresh, independent merger LN
+output, and fresh direct-fusion destinations. Keep independent FP32 gold
+immutable and report checkpoint-to-FP16 rounding separately. Keep downstream
+Prefill and Action stability outside the Vision component acceptance decision.
+The runnable verifier and build instructions are
+in [Vision source integration](../docs/vision_source_integration.md).
+For Wall Vision FP16 quality, the component v2 contract gates relative L2 at
+`sqrt(2*(1-0.999))`, row-cosine mean at `0.999`, and minimum row cosine at
+`0.90`; reference rows with norm at most `1e-8` use maximum absolute error at
+most `1e-6`. Keep the legacy global elementwise maximum-relative metric as a
+diagnostic because near-zero reference entries dominate it. A pinned CPU-FP16
+comparison remains useful for localization, but it does not replace the frozen
+component gates. Treat independently reproduced Prefill/Action reference-path
+anomalies as downstream findings: they invalidate full-policy evidence and do
+not decide the Vision component result.
 For local framework/operator dependency closure, keep REF and Launch in the
 approved `rpu_ops/runtime` tree and select that Launch root explicitly at build
 time. Test caller/`ENV_SH` path precedence, missing sidecar/library rejection,

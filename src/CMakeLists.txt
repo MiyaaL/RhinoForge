@@ -106,6 +106,55 @@ target_link_libraries(rpu_backend PRIVATE ${TORCH_LIBRARIES})
 # dependency set. Select an installed SDK with -Drpu_ops_DIR=<prefix>/lib/cmake/rpu_ops.
 find_package(rpu_ops 0.2 CONFIG QUIET)
 if(TARGET rpu_ops::rpu_ops)
+    # Pin the exact source-operator library selected for this build.  The
+    # Python loader reads this installed sidecar, verifies the candidate bytes,
+    # and preloads that inode before executing the extension module.
+    get_target_property(_rpu_ops_imported rpu_ops::rpu_ops IMPORTED)
+    if(NOT _rpu_ops_imported)
+        message(FATAL_ERROR
+            "rpu_ops::rpu_ops must be an imported SDK target so its exact library identity can be pinned")
+    endif()
+    set(_rpu_ops_library "")
+    if(CMAKE_BUILD_TYPE)
+        string(TOUPPER "${CMAKE_BUILD_TYPE}" _rpu_ops_build_config)
+        get_target_property(
+            _rpu_ops_library rpu_ops::rpu_ops
+            "IMPORTED_LOCATION_${_rpu_ops_build_config}")
+    endif()
+    if(NOT _rpu_ops_library OR NOT EXISTS "${_rpu_ops_library}")
+        get_target_property(_rpu_ops_library rpu_ops::rpu_ops IMPORTED_LOCATION)
+    endif()
+    if(NOT _rpu_ops_library OR NOT EXISTS "${_rpu_ops_library}")
+        get_target_property(_rpu_ops_configs rpu_ops::rpu_ops IMPORTED_CONFIGURATIONS)
+        list(LENGTH _rpu_ops_configs _rpu_ops_config_count)
+        if(_rpu_ops_config_count EQUAL 1)
+            list(GET _rpu_ops_configs 0 _rpu_ops_only_config)
+            string(TOUPPER "${_rpu_ops_only_config}" _rpu_ops_only_config)
+            get_target_property(
+                _rpu_ops_library rpu_ops::rpu_ops
+                "IMPORTED_LOCATION_${_rpu_ops_only_config}")
+        endif()
+    endif()
+    if(NOT _rpu_ops_library OR NOT EXISTS "${_rpu_ops_library}")
+        message(FATAL_ERROR
+            "rpu_ops::rpu_ops does not expose the imported library for this build configuration")
+    endif()
+    if(DEFINED rpu_ops_ABI_VERSION AND
+       rpu_ops_ABI_VERSION MATCHES "^[1-9][0-9]*$")
+        file(SHA256 "${_rpu_ops_library}" _rpu_ops_library_sha256)
+        set(_rpu_ops_identity "${CMAKE_CURRENT_BINARY_DIR}/rpu_ops_identity.json")
+        file(WRITE "${_rpu_ops_identity}"
+            "{\n"
+            "  \"schema\": \"rhinoforge-rpu-ops-identity-v1\",\n"
+            "  \"abi_version\": ${rpu_ops_ABI_VERSION},\n"
+            "  \"soname\": \"librpu_ops.so.${rpu_ops_ABI_VERSION}\",\n"
+            "  \"sha256\": \"${_rpu_ops_library_sha256}\"\n"
+            "}\n")
+        install(FILES "${_rpu_ops_identity}" DESTINATION rpu_backend)
+    else()
+        message(STATUS
+            "The selected legacy rpu_ops SDK has no ABI identity metadata; source selection will fail closed")
+    endif()
     target_link_libraries(rpu_backend PRIVATE rpu_ops::rpu_ops)
     target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_OPS=1)
     include(CheckCXXSourceCompiles)
@@ -113,7 +162,14 @@ if(TARGET rpu_ops::rpu_ops)
     cmake_push_check_state(RESET)
     set(CMAKE_REQUIRED_LIBRARIES rpu_ops::rpu_ops)
     # Recheck when reconfiguring against another installed SDK prefix.
+    unset(RPU_OPS_HAS_VISION_ABI4 CACHE)
     unset(RPU_OPS_HAS_ACTION_PREFIX_ABI4 CACHE)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+#include <rpu_ops/attention_abi.hpp>
+#include <rpu_ops/vision_projection.hpp>
+#include <rpu_ops/vision_aux_abi.hpp>
+static_assert(rpu_ops::abi::version == 4);
+int main() { return 0; }" RPU_OPS_HAS_VISION_ABI4)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 static_assert(rpu_ops::abi::version == 4);
 int main() {
@@ -123,6 +179,9 @@ int main() {
              rpu_ops::abi::Entry::CopyPhysicalPrefixF16 ? 0 : 1;
 }" RPU_OPS_HAS_ACTION_PREFIX_ABI4)
     cmake_pop_check_state()
+    if(RPU_OPS_HAS_VISION_ABI4)
+        target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_VISION=1)
+    endif()
     if(RPU_OPS_HAS_ACTION_PREFIX_ABI4)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_ACTION_PREFIX=1)
     endif()

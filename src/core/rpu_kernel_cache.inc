@@ -358,10 +358,10 @@ void KernelCache::initialize() {
     const auto& source = rpu_source_ops::configuration();
 #ifndef RPU_HAS_SOURCE_OPS
     TORCH_CHECK(!source.gelu && !source.layernorm && !source.rmsnorm &&
-                    !source.action_prefix,
+                    !source.vision && !source.action_prefix,
                 "RPU_SOURCE_OPS requires a RhinoForge build linked with rpu_ops; configure rpu_ops_DIR");
 #else
-    if (source.gelu || source.layernorm || source.rmsnorm ||
+    if (source.gelu || source.layernorm || source.rmsnorm || source.vision ||
         source.action_prefix) {
         TORCH_CHECK(rpu_ops::library_abi_version() == rpu_ops::abi::version,
                     "rpu_ops host library/header ABI mismatch");
@@ -369,6 +369,10 @@ void KernelCache::initialize() {
 #ifndef RPU_OPS_HAS_RMSNORM
     TORCH_CHECK(!source.rmsnorm,
                 "RPU_SOURCE_OPS=rmsnorm requires the RMSNorm-capable rpu_ops SDK and a rebuilt RhinoForge");
+#endif
+#ifndef RPU_HAS_SOURCE_VISION
+    TORCH_CHECK(!source.vision,
+                "RPU_SOURCE_OPS=vision requires the Vision ABI 4 SDK and a rebuilt RhinoForge");
 #endif
 #ifndef RPU_HAS_SOURCE_ACTION_PREFIX
     TORCH_CHECK(!source.action_prefix,
@@ -467,9 +471,26 @@ void KernelCache::initialize() {
 #ifdef RPU_HAS_SOURCE_OPS
     // Distinct source names preserve the existing reference cache and ABI.
     // Graph capture obtains these Programs through its existing named-kernel path.
-    for (const auto& item : {std::make_pair("gelu_f16", source.gelu),
-                             std::make_pair("layernorm_f16", source.layernorm),
+    TORCH_CHECK(!source.vision || rpu_ops::library_abi_version() == 4,
+                "RPU_SOURCE_OPS=vision requires rpu_ops ABI 4 and a rebuilt RhinoForge");
+    for (const auto& item : {std::make_pair("gelu_f16", source.gelu || source.vision),
+                             std::make_pair("layernorm_f16", source.layernorm || source.vision),
                              std::make_pair("rmsnorm_f16", source.rmsnorm),
+                             std::make_pair("rope_f16", source.vision),
+                             std::make_pair("vision_qkv", source.vision),
+                             std::make_pair("vision_o", source.vision),
+                             std::make_pair("vision_up", source.vision),
+                             std::make_pair("vision_down", source.vision),
+                             std::make_pair("patch_embedding", source.vision),
+                             std::make_pair("merger_fc1", source.vision),
+                             std::make_pair("merger_fc2", source.vision),
+                             std::make_pair("kcache_insert_f16", source.vision),
+                             std::make_pair("vcache_insert_f16", source.vision),
+                             std::make_pair("flash_attention_varlen_f16", source.vision),
+                             std::make_pair("vision_add_f16", source.vision),
+                             std::make_pair("fill_f16", source.vision),
+                             std::make_pair("all_gather_f16", source.vision),
+                             std::make_pair("all_reduce_residual", source.vision),
                              std::make_pair("copy_physical_prefix_f16",
                                             source.action_prefix)}) {
         if (!item.second) continue;

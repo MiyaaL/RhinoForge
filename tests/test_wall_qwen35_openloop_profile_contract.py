@@ -172,6 +172,291 @@ def test_flow_noise_schedule_rejects_wrong_shape_and_nonfinite(
         schedule(nonfinite, request_count=2, base_seed=3407)
 
 
+def test_consumed_input_manifest_binds_every_request_without_raw_text(
+    openloop_namespace,
+) -> None:
+    text_receipt = openloop_namespace["_text_receipt"]
+    image_receipt = openloop_namespace["_image_receipt"]
+    tensor_receipt = openloop_namespace["_tensor_receipt"]
+    build = openloop_namespace["_consumed_input_manifest"]
+    image_type = openloop_namespace["Image"]
+    torch = openloop_namespace["torch"]
+
+    secret_task = "private task text"
+    image = image_type.fromarray(
+        np.arange(3 * 4 * 3, dtype=np.uint8).reshape(3, 4, 3), mode="RGB"
+    )
+    prepared = {
+        "prefix_input_ids": tensor_receipt(
+            torch.tensor([[1, 2, 3]], dtype=torch.int64)
+        ),
+        "pixel_values": tensor_receipt(
+            torch.arange(12, dtype=torch.float16).reshape(2, 6)
+        ),
+    }
+    receipt = {
+        "request_idx": 0,
+        "frame": 17,
+        "segment": {"start": 17, "stop": 19, "eval_steps": 2},
+        "images": {"face_view": image_receipt(image)},
+        "instruction": {
+            "task": text_receipt(secret_task),
+            "detail": text_receipt("private detail text"),
+        },
+        "proprioception": openloop_namespace["_numpy_receipt"](
+            np.arange(26, dtype=np.float32)
+        ),
+        "preprocessed": prepared,
+    }
+    noise = np.arange(32 * 26, dtype=np.float32).reshape(1, 32, 26)
+
+    manifest = build([receipt], noise)
+    encoded = json.dumps(manifest, sort_keys=True)
+
+    assert manifest["schema"] == openloop_namespace["CONSUMED_INPUT_SCHEMA"]
+    assert manifest["request_count"] == 1
+    assert manifest["requests"][0]["request_idx"] == 0
+    assert manifest["requests"][0]["initial_noise"] == {
+        "dtype": "float32",
+        "shape": [32, 26],
+        "sha256": hashlib.sha256(noise[0].tobytes()).hexdigest(),
+    }
+    assert secret_task not in encoded
+    assert manifest == build([receipt], noise.copy())
+
+    changed = noise.copy()
+    changed[0, 0, 0] += 1
+    changed_manifest = build([receipt], changed)
+    assert changed_manifest["sha256"] != manifest["sha256"]
+    assert (
+        changed_manifest["requests"][0]["sha256"]
+        != manifest["requests"][0]["sha256"]
+    )
+
+
+def test_consumed_input_manifest_rejects_noncontiguous_or_mismatched_requests(
+    openloop_namespace,
+) -> None:
+    build = openloop_namespace["_consumed_input_manifest"]
+    noise = np.zeros((1, 32, 26), dtype=np.float32)
+
+    with pytest.raises(ValueError, match="ordered and contiguous"):
+        build([{"request_idx": 1}], noise)
+    with pytest.raises(ValueError, match="count mismatch"):
+        build([], noise)
+
+
+def test_openloop_metadata_uses_fresh_cryptographic_run_id(openloop_namespace) -> None:
+    source = inspect.getsource(openloop_namespace["main"])
+
+    assert "run_id = secrets.token_hex(16)" in source
+    assert '"run_id": run_id' in source
+
+
+@pytest.mark.parametrize(
+    ("selector", "vision_enabled", "normalized", "vision_arm"),
+    [
+        ("", False, [], "reference"),
+        ("vision", True, ["vision"], "source"),
+        (
+            "vision,gelu",
+            True,
+            ["gelu", "vision"],
+            "source",
+        ),
+    ],
+)
+def test_source_operator_selection_records_effective_vision_arm(
+    openloop_namespace,
+    monkeypatch: pytest.MonkeyPatch,
+    selector: str,
+    vision_enabled: bool,
+    normalized: list[str],
+    vision_arm: str,
+) -> None:
+    import rpu_backend
+
+    monkeypatch.setenv("RPU_SOURCE_OPS", selector)
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_vision_enabled",
+        lambda: vision_enabled,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_action_prefix_enabled",
+        lambda: False,
+        raising=False,
+    )
+    assert openloop_namespace["_source_operator_selection"]() == {
+        "normalized": normalized,
+        "vision_implementation": vision_arm,
+        "action_prefix_implementation": "reference",
+    }
+
+
+def test_source_operator_selection_rejects_environment_native_mismatch(
+    openloop_namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rpu_backend
+
+    monkeypatch.setenv("RPU_SOURCE_OPS", "vision")
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_vision_enabled",
+        lambda: False,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_action_prefix_enabled",
+        lambda: False,
+        raising=False,
+    )
+    with pytest.raises(RuntimeError, match="changed after native initialization"):
+        openloop_namespace["_source_operator_selection"]()
+
+
+def test_source_operator_selection_accepts_legacy_reference_action_prefix(
+    openloop_namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rpu_backend
+
+    monkeypatch.setenv("RPU_SOURCE_OPS", "vision")
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_vision_enabled",
+        lambda: True,
+        raising=False,
+    )
+    monkeypatch.delattr(
+        rpu_backend._cpp_ext, "_source_action_prefix_enabled", raising=False
+    )
+    assert openloop_namespace["_source_operator_selection"]() == {
+        "normalized": ["vision"],
+        "vision_implementation": "source",
+        "action_prefix_implementation": "reference",
+    }
+
+
+def test_source_operator_selection_requires_native_action_prefix_query_when_selected(
+    openloop_namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rpu_backend
+
+    monkeypatch.setenv("RPU_SOURCE_OPS", "action_prefix")
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_vision_enabled",
+        lambda: False,
+        raising=False,
+    )
+    monkeypatch.delattr(
+        rpu_backend._cpp_ext, "_source_action_prefix_enabled", raising=False
+    )
+    with pytest.raises(RuntimeError, match="requires a rebuilt RhinoForge package"):
+        openloop_namespace["_source_operator_selection"]()
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "000", "false", "False"])
+def test_wall_oss_fast_replay_guard_accepts_only_native_false_values(
+    openloop_namespace,
+    monkeypatch: pytest.MonkeyPatch,
+    value: str | None,
+) -> None:
+    if value is None:
+        monkeypatch.delenv("RPU_WALL_OSS_FAST_REPLAY", raising=False)
+    else:
+        monkeypatch.setenv("RPU_WALL_OSS_FAST_REPLAY", value)
+    assert openloop_namespace["_wall_oss_fast_replay_config"]() == {
+        "raw": value,
+        "enabled": False,
+    }
+
+
+@pytest.mark.parametrize("value", ["1", "true", "on", "off", " 0", "yes"])
+def test_wall_oss_fast_replay_guard_rejects_native_truthy_values(
+    openloop_namespace,
+    monkeypatch: pytest.MonkeyPatch,
+    value: str,
+) -> None:
+    monkeypatch.setenv("RPU_WALL_OSS_FAST_REPLAY", value)
+    with pytest.raises(RuntimeError, match="freezes Prefill's dynamic valid length"):
+        openloop_namespace["_wall_oss_fast_replay_config"]()
+    source = inspect.getsource(openloop_namespace["main"])
+    assert source.index("_wall_oss_fast_replay_config()") < source.index(
+        "from rpu_backend.api import WallQwen35Policy"
+    )
+    assert '"RPU_WALL_OSS_FAST_REPLAY": wall_oss_fast_replay' in source
+
+
+def test_sensitive_output_helpers_enforce_modes_and_refuse_unowned_files(
+    openloop_namespace,
+    tmp_path: Path,
+) -> None:
+    ensure_directory = openloop_namespace["_ensure_private_directory"]
+    save_numpy = openloop_namespace["_numpy_save"]
+    dump_json = openloop_namespace["_json_dump"]
+    output_dir = tmp_path / "run"
+
+    ensure_directory(output_dir, exist_ok=False)
+    assert output_dir.stat().st_mode & 0o777 == 0o700
+
+    array_path = output_dir / "values.npy"
+    save_numpy(array_path, np.arange(4, dtype=np.float32))
+    save_numpy(array_path, np.arange(5, dtype=np.float32))
+    assert array_path.stat().st_mode & 0o777 == 0o600
+    np.testing.assert_array_equal(np.load(array_path), np.arange(5, dtype=np.float32))
+
+    json_path = output_dir / "meta.json"
+    dump_json(json_path, {"iteration": 1})
+    dump_json(json_path, {"iteration": 2})
+    assert json_path.stat().st_mode & 0o777 == 0o600
+    assert json.loads(json_path.read_text(encoding="utf-8")) == {"iteration": 2}
+
+    unowned = output_dir / "preexisting.json"
+    unowned.write_text("keep", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="refusing to overwrite"):
+        dump_json(unowned, {"changed": True})
+    assert unowned.read_text(encoding="utf-8") == "keep"
+
+    target = tmp_path / "target.json"
+    target.write_text("target", encoding="utf-8")
+    symlink = output_dir / "symlink.json"
+    symlink.symlink_to(target)
+    with pytest.raises(RuntimeError, match="refusing to overwrite"):
+        dump_json(symlink, {"changed": True})
+    assert target.read_text(encoding="utf-8") == "target"
+
+
+def test_sensitive_output_paths_reject_symlink_components(
+    openloop_namespace,
+    tmp_path: Path,
+) -> None:
+    real_parent = tmp_path / "real"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked"
+    linked_parent.symlink_to(real_parent, target_is_directory=True)
+    with pytest.raises(SystemExit, match="symlink output path"):
+        openloop_namespace["_resolve_output_path"](
+            linked_parent / "private-run"
+        )
+
+
+def test_plot_artifact_is_private(openloop_namespace, tmp_path: Path) -> None:
+    output_dir = tmp_path / "run"
+    openloop_namespace["_ensure_private_directory"](output_dir, exist_ok=False)
+    values = [np.zeros((2, 14), dtype=np.float32)]
+    times = [np.arange(2, dtype=np.int64)]
+    path = openloop_namespace["_write_plot"](
+        output_dir, values, values, times
+    )
+    if path is None:
+        pytest.skip("matplotlib unavailable")
+    assert Path(path).stat().st_mode & 0o777 == 0o600
+
+
 def test_profile_is_disabled_by_default(openloop_namespace, tmp_path: Path) -> None:
     create = openloop_namespace["_create_torch_profiler"]
 
@@ -473,6 +758,7 @@ def test_real_per_request_profiles_export_separate_gzip_traces(
     _, metadata = openloop_namespace["_create_torch_profiler"](
         _profile_args(torch_profile_dir=tmp_path / "traces"), tmp_path / "run",
     )
+    assert Path(metadata["directory"]).stat().st_mode & 0o777 == 0o700
 
     class Policy:
         def predict_action_chunk(self, *, index):
@@ -492,6 +778,7 @@ def test_real_per_request_profiles_export_separate_gzip_traces(
         )
         with gzip.open(path, "rt") as trace_file:
             events = json.load(trace_file)["traceEvents"]
+        assert path.stat().st_mode & 0o777 == 0o600
         names = {event["name"] for event in events}
         assert f"request_{index}" in names and f"request_{1 - index}" not in names
         assert "generate_flow_action_batch" in names
@@ -500,6 +787,32 @@ def test_real_per_request_profiles_export_separate_gzip_traces(
     assert len(metadata["artifacts"]) == 2
     assert [a["request_idx"] for a in metadata["artifacts"]] == [0, 1]
     assert metadata["admission"] is None
+
+
+def test_hardware_trace_metadata_is_private(
+    openloop_namespace,
+    tmp_path: Path,
+) -> None:
+    trace_dir = tmp_path / "hardware"
+    openloop_namespace["_ensure_private_directory"](trace_dir, exist_ok=False)
+    trace = trace_dir / "rpu_hwperf_000001.json"
+    trace.write_text('{"trace": true}\n', encoding="utf-8")
+    trace.chmod(0o644)
+    metadata = {
+        "enabled": True,
+        "output_dir": str(trace_dir),
+        "session_started_ns": 0,
+        "artifacts": [],
+        "dump_count": 0,
+    }
+
+    openloop_namespace["_finalize_hw_perf_metadata"](metadata)
+
+    assert trace.stat().st_mode & 0o777 == 0o600
+    assert metadata["dump_count"] == 1
+    assert metadata["artifacts"][0]["trace_sha256"] == hashlib.sha256(
+        trace.read_bytes()
+    ).hexdigest()
 
 
 def test_profiled_policy_call_marks_one_step(

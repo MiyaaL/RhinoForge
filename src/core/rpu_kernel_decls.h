@@ -2522,10 +2522,13 @@ int64_t rpu_qwen3_5_vision_get_resolved_chunk_size(int64_t handle);
 // Cold per-handle vision chunk cap.
 void rpu_qwen3_5_vision_set_chunk_size_cap(int64_t handle, int64_t cap);
 
-// Per-layer debug snapshots (empty until a get_debug_export() forward). dbg_hidden =
-// [num_layers, N, hidden] Phase-2 output; dbg_q = [num_layers, NUM_CORES, N, local_q_dim].
+// Debug snapshots (empty until a get_debug_export() forward). dbg_step0 = [N, hidden];
+// dbg_hidden = [num_layers, N, hidden] Phase-2 output;
+// dbg_q = [num_layers, NUM_CORES, N, local_q_dim].
+at::Tensor rpu_qwen3_5_vision_get_dbg_step0(int64_t handle);
 at::Tensor rpu_qwen3_5_vision_get_dbg_hidden(int64_t handle);
 at::Tensor rpu_qwen3_5_vision_get_dbg_q(int64_t handle);
+at::Tensor rpu_qwen3_5_vision_get_dbg_probe(int64_t handle);
 
 
 // =============================================================================

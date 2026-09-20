@@ -402,6 +402,7 @@ def _make_dummy_vision_kv_caches(
     head_dim: int,
     *,
     batch_size: int = 1,
+    source_alignment: bool = False,
 ) -> RPUCache:
     """Create an RPUCache sized for bidirectional vision SDPA.
 
@@ -409,7 +410,7 @@ def _make_dummy_vision_kv_caches(
     autoregressive growth. Size the cache to ``max_seq_len`` (worst-case
     num_patches) so any forward shape fits. ``reset_to_position(0)`` per forward.
     """
-    return RPUCache(
+    cache = RPUCache(
         num_layers=num_layers,
         batch_size=batch_size,
         max_seq_len=max_seq_len,
@@ -417,6 +418,31 @@ def _make_dummy_vision_kv_caches(
         head_dim=head_dim,
         attn_tp=min(8, num_heads),
     )
+    if source_alignment:
+        # These tensors are model-owned for the entire retained Graph lifetime.
+        # Overallocate and retain a view; allocator alignment alone is only 32B.
+        for tensors in (cache.k_caches, cache.v_caches):
+            for index, tensor in enumerate(tensors):
+                storage = torch.empty(
+                    tensor.numel() + 128,
+                    dtype=tensor.dtype,
+                    device=tensor.device,
+                )
+                offset = (-storage.data_ptr()) % 256
+                aligned = storage.narrow(
+                    0, offset // tensor.element_size(), tensor.numel()
+                ).view(tensor.shape)
+                if (
+                    offset % tensor.element_size()
+                    or aligned.data_ptr() % 256
+                    or not aligned.is_contiguous()
+                ):
+                    raise RuntimeError(
+                        "cannot align Vision source KV cache to 256 bytes"
+                    )
+                aligned.zero_()
+                tensors[index] = aligned
+    return cache
 
 
 def _resolve_vision_model(model_or_vision):
@@ -429,6 +455,7 @@ def _resolve_vision_model(model_or_vision):
 
 
 _QWEN3_5_VISION_READY_ATTRS = (
+    "_rpu_vision_source",
     "_rpu_vision_handle",
     "_rpu_vision_handle_finalizer",
     "_rpu_vision_freq_cos",
@@ -695,6 +722,35 @@ def _install_qwen3_5_vision_for_rpu_impl(
             f"shared 2B/4B tower {supported_profile} is recognized for "
             "controlled evaluation."
         )
+    source_vision = "vision" in os.environ.get("RPU_SOURCE_OPS", "").split(",")
+    native_selection = getattr(
+        getattr(rpu_backend, "_cpp_ext", None), "_source_vision_enabled", None
+    )
+    if source_vision and (native_selection is None or not native_selection()):
+        raise RuntimeError(
+            "Vision source operators require an ABI 4 native build and "
+            "RPU_SOURCE_OPS=vision before import"
+        )
+    if not source_vision and native_selection is not None and native_selection():
+        raise RuntimeError(
+            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+        )
+    if source_vision:
+        if (
+            int(cfg.out_hidden_size) != 2048
+            or spatial_merge_size != 2
+            or int(cfg.patch_size) != 16
+            or int(cfg.temporal_patch_size) != 2
+            or int(cfg.in_channels) != 3
+        ):
+            raise ValueError(
+                "Vision source operators require the Wall H1024/out2048, "
+                "patch16, temporal-patch2 profile"
+            )
+        if not rpu_env_bool(
+            "RPU_VISION_STEP0", default=True
+        ) or not rpu_env_bool("RPU_VISION_MERGER", default=True):
+            raise ValueError("RPU_SOURCE_OPS=vision requires RPU STEP0 and merger")
     if os.environ.get("QWEN3_5_VISION_ALLOW_NUMERIC_BLOCKED") != "1":
         raise NotImplementedError(
             "Qwen3.5 Vision is experimental/numeric-blocked: the 2B/4B "
@@ -716,6 +772,7 @@ def _install_qwen3_5_vision_for_rpu_impl(
         vision_model._rpu_qwen3_5_had_instance_forward = "forward" in model_vars
         vision_model._rpu_qwen3_5_original_forward = model_vars.get("forward")
     vision_model._rpu_vision_installing = True
+    vision_model._rpu_vision_source = source_vision
 
     # ------------------------------------------------------------------ #
     # Step 1: create handle + GC finalizer
@@ -888,6 +945,7 @@ def _install_qwen3_5_vision_for_rpu_impl(
     vision_model._rpu_vision_kv_cache = _make_dummy_vision_kv_caches(
         num_layers, 196 if packed_spatial else max_seq_len, num_heads, head_dim,
         batch_size=3 if packed_spatial else 1,
+        source_alignment=source_vision,
     )
     vision_model._rpu_vision_packed_spatial = packed_spatial
     # One signature now covers the complete Wall image triple. Capacity was
@@ -963,6 +1021,18 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
     grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.device.type != "cpu" else grid_thw
     _validate_vision_grid(
         grid_thw_cpu, spatial_merge_size, "Qwen3.5 vision forward")
+    if getattr(self, "_rpu_vision_source", False):
+        if (
+            not bool(torch.all(grid_thw_cpu[:, 0] == 1))
+            or not bool(torch.all(grid_thw_cpu[:, 1:] <= 14))
+            or temporal_num_frames != 1
+            or camera_batch_count != 1
+            or hidden_states.dim() != 2
+        ):
+            raise ValueError(
+                "Vision source operators require single-frame images with "
+                "even H/W <=14 patches"
+            )
     packed_spatial = getattr(self, "_rpu_vision_packed_spatial", False)
     image_patch_counts = ()
     if packed_spatial:

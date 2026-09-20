@@ -16,6 +16,8 @@
 //   SETUP            emit_preload_weights (per-layer norm/bias DMA), set_weights, set_rope_tables
 //   C-API (bottom)   rpu_qwen3_5_vision_* free funcs — Python handle ↔ object bridges
 #include "rpu_qwen3_5_vision_model.h"
+#include "rpu_qwen3_5_vision_source.h"
+#include <cstring>
 
 #include "model_handle_registry.h"
 #include "rpu_ops.h"
@@ -109,6 +111,15 @@ static at::Tensor empty_256b_aligned_fp16_rpu(
     return aligned;
 }
 
+static at::Tensor aligned_source_weight(const at::Tensor& weight) {
+    if (!qwen35_vision_source::enabled() ||
+        (RpuGetDevAddr(weight.data_ptr<c10::Half>()) & 255u) == 0) return weight;
+    auto aligned = empty_256b_aligned_fp16_rpu(weight.sizes().vec(), weight.options(), "Vision source weight");
+    std::memcpy(aligned.data_ptr(), weight.data_ptr(), weight.nbytes());
+    rpu_ddr_flush_force_sized(aligned.data_ptr<c10::Half>(), aligned.nbytes());
+    return aligned;
+}
+
 // QWEN3_5_VISION_DBG_Q=1 enables the Phase-1 RoPE-Q probe. OFF by default because
 // its 8-core scatter emits a 7+7 barrier fence per layer, i.e. ~336 extra barriers
 // across the tower. The dbg_hidden probe next to it passes num_cores=1, so those loops never run
@@ -125,6 +136,24 @@ static bool dbg_q_enabled() {
 }
 
 namespace v3 {
+
+static Qwen3_5VisionDebugStage parse_debug_probe_stage(const std::string& name) {
+    if (name == "k_rope") return Qwen3_5VisionDebugStage::KRope;
+    if (name == "v") return Qwen3_5VisionDebugStage::V;
+    if (name == "sdpa") return Qwen3_5VisionDebugStage::Sdpa;
+    if (name == "o_partial") return Qwen3_5VisionDebugStage::OPartial;
+    if (name == "post_attention_reduce") return Qwen3_5VisionDebugStage::PostAttentionReduce;
+    if (name == "ln2") return Qwen3_5VisionDebugStage::Ln2;
+    if (name == "fc1_pre_gelu") return Qwen3_5VisionDebugStage::Fc1PreGelu;
+    if (name == "fc1_post_gelu") return Qwen3_5VisionDebugStage::Fc1PostGelu;
+    if (name == "fc2_partial") return Qwen3_5VisionDebugStage::Fc2Partial;
+    if (name == "block_output") return Qwen3_5VisionDebugStage::BlockOutput;
+    TORCH_CHECK(false,
+                "QWEN3_5_VISION_DBG_PROBE_STAGE must be one of k_rope,v,sdpa,"
+                "o_partial,post_attention_reduce,ln2,fc1_pre_gelu,"
+                "fc1_post_gelu,fc2_partial,block_output; got ", name);
+    return Qwen3_5VisionDebugStage::None;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MAIN FLOW
@@ -144,6 +173,9 @@ at::Tensor Qwen3_5VisionModel::forward(
     int64_t camera_batch_count,
     at::IntArrayRef image_patch_counts)
 {
+    // Do not expose a stale STEP0 prefix if this forward rejects before it has
+    // established the current input contract.
+    dbg_step0_ready_ = false;
     TORCH_CHECK(num_layers() > 0,
                 "Qwen3_5VisionModel::forward called before set_weights");
     TORCH_CHECK(has_rope_,
@@ -155,6 +187,11 @@ at::Tensor Qwen3_5VisionModel::forward(
     TORCH_CHECK(input.is_contiguous(),
                 "Qwen3_5VisionModel::forward: input must be contiguous");
     const bool compact_input = input.dim() == 5;
+    if (qwen35_vision_source::enabled()) {
+        TORCH_CHECK(!compact_input && temporal_num_frames == 1 && camera_batch_count == 1 &&
+                    num_patches_in > 0 && num_patches_in <= (image_patch_counts.empty() ? 196 : 588),
+                    "Vision source profile requires single-frame Wall images: <=196 patches/image, <=588 packed");
+    }
     current_compact_step0_ = compact_input;
     TORCH_CHECK(input.dim() == 3 || compact_input,
                 "Qwen3_5VisionModel::forward: input must be 3D [1,N,H] or the "
@@ -317,6 +354,25 @@ at::Tensor Qwen3_5VisionModel::forward(
     // collapsing 2D RoPE to identity. Same pattern as Qwen3 M-RoPE in
     // CausalDecoderModel::forward (Phase 1 keepalive flush).
     rpu_ddr_flush_force(position_idx_keepalive_.data_ptr<int16_t>());
+    if (qwen35_vision_source::enabled()) {
+        TORCH_CHECK(source_rope_cos_.defined() && source_rope_sin_.defined(),
+                    "Vision source RoPE storage is not initialized");
+        const auto* positions = position_idx_keepalive_.data_ptr<int16_t>();
+        const auto* cosine = freq_cos_.data_ptr<c10::Half>();
+        const auto* sine = freq_sin_.data_ptr<c10::Half>();
+        auto* expanded_cos = source_rope_cos_.data_ptr<c10::Half>();
+        auto* expanded_sin = source_rope_sin_.data_ptr<c10::Half>();
+        for (int64_t row = 0; row < num_patches_in; ++row) {
+            for (int axis = 0; axis < 2; ++axis) {
+                const int position = positions[2 * row + axis];
+                TORCH_CHECK(position >= 0 && position < max_hw_, "Vision source RoPE position out of range");
+                std::memcpy(expanded_cos + row * 32 + axis * 16, cosine + position * 16, 32);
+                std::memcpy(expanded_sin + row * 32 + axis * 16, sine + position * 16, 32);
+            }
+        }
+        rpu_ddr_flush_force_sized(expanded_cos, num_patches_in * 64);
+        rpu_ddr_flush_force_sized(expanded_sin, num_patches_in * 64);
+    }
 
     // KV_FIRST 双向分块：不单 chunk override，规划器按 SPM 预算挑 chunk_size
     // （显式 QWEN3_5_VISION_CHUNK 可设上界）。q_ddr_buf_ 存每 core 的 rope 后 Q
@@ -356,6 +412,10 @@ at::Tensor Qwen3_5VisionModel::forward(
     // Per-layer debug snapshots (get_debug_export() only), read after forward.
     // Fixed DMAs bind their destinations at BUILD, so snapshots are allocated once
     // per shape; shape changes force a rebuild.
+    dbg_probe_stage_ = Qwen3_5VisionDebugStage::None;
+    dbg_probe_layer_ = -1;
+    dbg_probe_cores_ = 0;
+    dbg_probe_columns_ = 0;
     if (get_debug_export()) {
         const int64_t L = num_layers(), N = num_patches_in, H = hidden_size();
         if (!dbg_hidden_.defined() || dbg_hidden_.size(0) != L ||
@@ -369,6 +429,56 @@ at::Tensor Qwen3_5VisionModel::forward(
                 dbg_q_.size(3) != lq) {
                 dbg_q_ = at::empty({L, (int64_t)NUM_CORES, N, lq}, input.options());
             }
+        }
+        const char* probe_layer = std::getenv("QWEN3_5_VISION_DBG_PROBE_LAYER");
+        const char* probe_stage = std::getenv("QWEN3_5_VISION_DBG_PROBE_STAGE");
+        TORCH_CHECK((probe_layer == nullptr) == (probe_stage == nullptr),
+                    "QWEN3_5_VISION_DBG_PROBE_LAYER and "
+                    "QWEN3_5_VISION_DBG_PROBE_STAGE must be set together");
+        if (probe_layer != nullptr) {
+            TORCH_CHECK(temporal_num_frames == 1,
+                        "targeted Vision debug probes support only spatial forwards");
+            char* end = nullptr;
+            const long selected_layer = std::strtol(probe_layer, &end, 10);
+            TORCH_CHECK(end != probe_layer && *end == '\0' && selected_layer >= 0 &&
+                            selected_layer < L,
+                        "QWEN3_5_VISION_DBG_PROBE_LAYER must be in [0,", L,
+                        "), got ", probe_layer);
+            dbg_probe_layer_ = static_cast<int>(selected_layer);
+            dbg_probe_stage_ = parse_debug_probe_stage(probe_stage);
+            const int64_t local_q = (num_q_heads() / NUM_CORES) * head_dim();
+            const int64_t local_intermediate = intermediate_size() / NUM_CORES;
+            switch (dbg_probe_stage_) {
+                case Qwen3_5VisionDebugStage::KRope:
+                case Qwen3_5VisionDebugStage::V:
+                case Qwen3_5VisionDebugStage::Sdpa:
+                    dbg_probe_cores_ = NUM_CORES;
+                    dbg_probe_columns_ = local_q;
+                    break;
+                case Qwen3_5VisionDebugStage::OPartial:
+                case Qwen3_5VisionDebugStage::Fc2Partial:
+                    dbg_probe_cores_ = NUM_CORES;
+                    dbg_probe_columns_ = H;
+                    break;
+                case Qwen3_5VisionDebugStage::Fc1PreGelu:
+                case Qwen3_5VisionDebugStage::Fc1PostGelu:
+                    dbg_probe_cores_ = NUM_CORES;
+                    dbg_probe_columns_ = local_intermediate;
+                    break;
+                case Qwen3_5VisionDebugStage::PostAttentionReduce:
+                case Qwen3_5VisionDebugStage::Ln2:
+                case Qwen3_5VisionDebugStage::BlockOutput:
+                    dbg_probe_cores_ = 1;
+                    dbg_probe_columns_ = H;
+                    break;
+                case Qwen3_5VisionDebugStage::None:
+                    TORCH_INTERNAL_ASSERT(false);
+            }
+            const std::vector<int64_t> shape = dbg_probe_cores_ == 1
+                ? std::vector<int64_t>{N, dbg_probe_columns_}
+                : std::vector<int64_t>{dbg_probe_cores_, N, dbg_probe_columns_};
+            if (!dbg_probe_.defined() || dbg_probe_.sizes().vec() != shape)
+                dbg_probe_ = at::empty(shape, input.options());
         }
     }
 
@@ -506,6 +616,8 @@ at::Tensor Qwen3_5VisionModel::forward(
         /*mask=*/std::nullopt, /*position=*/0, /*is_causal=*/false,
         input_chunks, spans);
 
+    dbg_step0_ready_ = get_debug_export() && has_step0_;
+
     return result;
 }
 
@@ -601,7 +713,7 @@ void Qwen3_5VisionModel::emit_step0() {
 
         // patch_embed: col-parallel GEMM. m=len, n=h (split → h/8 per core), k=pd.
         // Dims are FULL/global here — the graph-layer op divides by tp internally.
-        rpu_launch_linear_spm_to_spm_acc16_kernel(
+        qwen35_vision_source::linear(
             patch_input_addr, pe_w_, addr(0, "s0_patch"),
             len, h, pd, /*partition=*/1, NUM_CORES, addr(0, "s0_bias"));
 
@@ -615,10 +727,10 @@ void Qwen3_5VisionModel::emit_step0() {
                 /*elements_per_core=*/len * local_h,
                 /*core_stride_bytes=*/N * local_h * DWIDTH,
                 addr(0, "s0_pos_emb"), NUM_CORES);
-            rpu_launch_eltwise_binary_spm_kernel(
+            qwen35_vision_source::add(
                 addr(0, "s0_patch"), addr(0, "s0_pos_emb"), addr(0, "s0_patch"),
                 len * local_h, ValuOpType::ADD, c10::Half(1.0), NUM_CORES);
-            rpu_launch_all_gather_spm_kernel(
+            qwen35_vision_source::gather(
                 addr(0, "s0_patch"), addr(0, "s0_attn_in"),
                 /*n=*/len, /*chunk_elems=*/local_h, /*dwidth=*/DWIDTH, NUM_CORES);
         } else {
@@ -628,10 +740,10 @@ void Qwen3_5VisionModel::emit_step0() {
                 /*src_offset_bytes=*/off * h * DWIDTH,
                 /*num_elements=*/len * h,
                 addr(0, "s0_pos_emb"), NUM_CORES);
-            rpu_launch_all_gather_spm_kernel(
+            qwen35_vision_source::gather(
                 addr(0, "s0_patch"), addr(0, "s0_attn_in"),
                 /*n=*/len, /*chunk_elems=*/local_h, /*dwidth=*/DWIDTH, NUM_CORES);
-            rpu_launch_eltwise_binary_spm_kernel(
+            qwen35_vision_source::add(
                 addr(0, "s0_attn_in"), addr(0, "s0_pos_emb"), addr(0, "s0_attn_in"),
                 len * h, ValuOpType::ADD, c10::Half(1.0), NUM_CORES);
         }
@@ -717,41 +829,48 @@ void Qwen3_5VisionModel::emit_merger() {
 
             // (2) LayerNorm over hidden (真 LayerNorm，eps 在方差内，无 skip)。gamma/beta
             //     由 preload broadcast 到所有核。
-            rpu_launch_layernorm_spm_kernel(
-                addr(0, "m_in"), addr(0, "m_in"),
+            qwen35_vision_source::layernorm(
+                addr(0, "m_in"), addr(0, qwen35_vision_source::enabled() ? "m_norm" : "m_in"),
                 addr(0, "m_norm_g"), addr(0, "m_norm_b"),
                 len, h, merger_eps, /*has_skip=*/false, /*skip=*/0, NUM_CORES);
 
             // (3) reinterpret [len, hidden] → [m, hidden*4]（只改 M/K，字节等价）+ fc1
             //     COL 线性 (partition=1)。⚠️ fc1 必 col、fc2 必 row，两者维度对 col/row
             //     约束双满足、assert 拦不住，只能靠角色手工钉死。
-            rpu_launch_linear_spm_to_spm_acc16_kernel(
-                addr(0, "m_in"), merger_fc1_w_, addr(0, "m_fc1"),
+            qwen35_vision_source::linear(
+                addr(0, qwen35_vision_source::enabled() ? "m_norm" : "m_in"), merger_fc1_w_, addr(0, "m_fc1"),
                 /*M=*/m, /*N=*/mh, /*K=*/mh, /*partition=*/1, NUM_CORES,
                 addr(0, "m_fc1_bias"));
 
             // (4) HF nn.GELU() default: exact erf, per-core on the col shard.
-            rpu_launch_eltwise_unary_spm_kernel(
+            qwen35_vision_source::gelu(
                 addr(0, "m_fc1"), addr(0, "m_fc1"),
                 m * local_mh, ValuOpType::ADD, GeluMode::ERF, NUM_CORES);
 
             // (5) fc2 ROW 线性 (partition=0)。输入是 fc1 的 col shard（正好 = 本核的
             //     K-slice），产每核部分和。fc2 bias core-0-only（行约定，reduce 后计一次）。
-            rpu_launch_linear_spm_to_spm_acc16_kernel(
+            qwen35_vision_source::linear(
                 addr(0, "m_fc1"), merger_fc2_w_, addr(0, "m_fc2"),
                 /*M=*/m, /*N=*/oh, /*K=*/mh, /*partition=*/0, NUM_CORES,
                 addr(0, "m_fc2_bias"));
 
-            // (6) 清零 residual buffer：all_reduce_sum_residual 必须有真 residual 地址
-            //     （不能传 0），merger 无 residual → 用 graph-aware fill 灌零。
-            rpu_launch_fill_spm_kernel(
-                addr(0, "m_zero"), m * oh, c10::Half(0.0f), NUM_CORES);
+#ifdef RPU_HAS_SOURCE_VISION
+            if (qwen35_vision_source::enabled()) {
+                qwen35_vision_source::reduce(addr(0, "m_fc2"), 0, addr(0, "m_out"), m, oh, false);
+            } else
+#endif
+            {
+                // (6) 清零 residual buffer：all_reduce_sum_residual 必须有真 residual 地址
+                //     （不能传 0），merger 无 residual → 用 graph-aware fill 灌零。
+                qwen35_vision_source::fill(
+                    addr(0, "m_zero"), m * oh, c10::Half(0.0f), NUM_CORES);
 
-            // (7) Ring-reduce row-partition partials and add the zero residual.
-            //     input, residual, and output are three independent buffers.
-            rpu_launch_all_reduce_sum_residual_kernel(
-                addr(0, "m_fc2"), addr(0, "m_zero"), addr(0, "m_out"),
-                m, oh, NUM_CORES, NUM_CORES);
+                // (7) Ring-reduce row-partition partials and add the zero residual.
+                //     input, residual, and output are three independent buffers.
+                rpu_launch_all_reduce_sum_residual_kernel(
+                    addr(0, "m_fc2"), addr(0, "m_zero"), addr(0, "m_out"),
+                    m, oh, NUM_CORES, NUM_CORES);
+            }
 
             // (8) Camera-major temporal output keeps each last frame in a separate
             //     source slice. Standalone packs those slices contiguously; direct
@@ -842,22 +961,22 @@ void Qwen3_5VisionModel::emit_temporal_layer(int layer_idx) {
                 // SPM. One permute below restores frame-major spatial rows.
                 const uint32_t stage_delta =
                     (patch_off / group) * camera_rows * local_q_dim * DWIDTH;
-                rpu_launch_layernorm_spm_kernel(
+                qwen35_vision_source::layernorm(
                     temporal_hidden, temporal_hidden,
                     layer_addr(layer_idx, 0, "ln1_gamma"),
                     layer_addr(layer_idx, 0, "ln1_beta"),
                     camera_rows, h, eps_, false, 0, NUM_CORES);
-                rpu_launch_linear_spm_to_spm_acc16_kernel(
+                qwen35_vision_source::linear(
                     temporal_hidden, lw.q_w,
                     addr(0, "t_q_stage") + stage_delta,
                     camera_rows, nq * hd, h, 1, NUM_CORES,
                     layer_addr(layer_idx, 0, "q_bias"));
-                rpu_launch_linear_spm_to_spm_acc16_kernel(
+                qwen35_vision_source::linear(
                     temporal_hidden, lw.k_w,
                     addr(0, "t_k_stage") + stage_delta,
                     camera_rows, nq * hd, h, 1, NUM_CORES,
                     layer_addr(layer_idx, 0, "k_bias"));
-                rpu_launch_linear_spm_to_spm_acc16_kernel(
+                qwen35_vision_source::linear(
                     temporal_hidden, lw.v_w, addr(0, "t_v"),
                     camera_rows, nq * hd, h, 1, NUM_CORES,
                     layer_addr(layer_idx, 0, "v_bias"));
@@ -950,20 +1069,20 @@ void Qwen3_5VisionModel::emit_spatial_group(
         const uint32_t v_off = addr_offset("v").value + staged_delta;
 
         if (!use_staged_qkv) {
-            rpu_launch_layernorm_spm_kernel(
+            qwen35_vision_source::layernorm(
                 addr(0, "residual1"), addr(0, "input_norm"),
                 layer_addr(layer_idx, 0, "ln1_gamma"),
                 layer_addr(layer_idx, 0, "ln1_beta"),
                 seq_len, h, eps_, false, 0, NUM_CORES);
-            rpu_launch_linear_spm_to_spm_acc16_kernel(
+            qwen35_vision_source::linear(
                 addr(0, "input_norm"), lw.q_w, addr(0, "q"),
                 seq_len, nq * hd, h, 1, NUM_CORES,
                 layer_addr(layer_idx, 0, "q_bias"));
-            rpu_launch_linear_spm_to_spm_acc16_kernel(
+            qwen35_vision_source::linear(
                 addr(0, "input_norm"), lw.k_w, addr(0, "k"),
                 seq_len, nq * hd, h, 1, NUM_CORES,
                 layer_addr(layer_idx, 0, "k_bias"));
-            rpu_launch_linear_spm_to_spm_acc16_kernel(
+            qwen35_vision_source::linear(
                 addr(0, "input_norm"), lw.v_w, addr(0, "v"),
                 seq_len, nq * hd, h, 1, NUM_CORES,
                 layer_addr(layer_idx, 0, "v_bias"));
@@ -998,27 +1117,27 @@ void Qwen3_5VisionModel::emit_spatial_group(
             temporal_patches_per_frame_, 3,
             NUM_CORES, NUM_CORES);
 
-        rpu_launch_linear_spm_to_spm_acc16_kernel(
+        qwen35_vision_source::linear(
             addr(0, "sdpa_out"), lw.o_w, addr(0, "oproj"),
             seq_len, h, nq * hd, 0, NUM_CORES,
             layer_addr(layer_idx, 0, "o_bias"));
         rpu_launch_all_reduce_sum_residual_kernel(
             addr(0, "oproj"), addr(0, "residual1"), addr(0, "input_norm"),
             seq_len, h, NUM_CORES, NUM_CORES);
-        rpu_launch_layernorm_spm_kernel(
+        qwen35_vision_source::layernorm(
             addr(0, "input_norm"), addr(0, "oproj"),
             layer_addr(layer_idx, 0, "ln2_gamma"),
             layer_addr(layer_idx, 0, "ln2_beta"),
             seq_len, h, eps_, false, 0, NUM_CORES);
-        rpu_launch_linear_spm_to_spm_acc16_kernel(
+        qwen35_vision_source::linear(
             addr(0, "oproj"), lw.fc1_w, addr(0, "fc1"),
             seq_len, is_, h, 1, NUM_CORES,
             layer_addr(layer_idx, 0, "fc1_bias"));
-        rpu_launch_eltwise_unary_spm_kernel(
+        qwen35_vision_source::gelu(
             addr(0, "fc1"), addr(0, "fc1"),
             seq_len * local_inter, ValuOpType::ADD,
             GeluMode::TANH, NUM_CORES);
-        rpu_launch_linear_spm_to_spm_acc16_kernel(
+        qwen35_vision_source::linear(
             addr(0, "fc1"), lw.fc2_w, addr(0, "oproj"),
             seq_len, h, is_, 0, NUM_CORES,
             layer_addr(layer_idx, 0, "fc2_bias"));
@@ -1039,6 +1158,21 @@ void Qwen3_5VisionModel::emit_spatial_group(
     }
 }
 
+void Qwen3_5VisionModel::emit_debug_probe(
+    int layer_idx, Qwen3_5VisionDebugStage stage, uint32_t input,
+    const ChunkInfo& chunk, int64_t columns_per_core, int cores) {
+    if (!get_debug_export() || layer_idx != dbg_probe_layer_ ||
+        stage != dbg_probe_stage_) return;
+    TORCH_INTERNAL_ASSERT(dbg_probe_.defined() && cores == dbg_probe_cores_ &&
+                          columns_per_core == dbg_probe_columns_ &&
+                          (cores == 1 || cores == NUM_CORES));
+    c10::Half* destination = dbg_probe_.data_ptr<c10::Half>() +
+        chunk.offset * columns_per_core;
+    rpu_launch_spm_scatter_ddr_dma(
+        input, destination, chunk.len * columns_per_core,
+        current_num_patches_ * columns_per_core * DWIDTH, cores);
+}
+
 void Qwen3_5VisionModel::emit_kv_first_body(int layer_idx, const ChunkInfo& chunk) {
     if (current_temporal_num_frames_ > 1) {
         if (chunk.idx == 0) emit_temporal_layer(layer_idx);
@@ -1051,71 +1185,111 @@ void Qwen3_5VisionModel::emit_kv_first_body(int layer_idx, const ChunkInfo& chun
     int64_t nq = num_q_heads();
     int64_t hd = head_dim();
     const int64_t local_heads   = nq / NUM_CORES;
+    const int64_t local_q_dim   = local_heads * hd;
     const int64_t head_dim_pad  = hd;
 
     // Phase 1: input DMA + LN1
     if (!ctx().input_in_spm) {
         emit_layer_input_dma(layer_idx, chunk);
     }
-    rpu_launch_layernorm_spm_kernel(
+    qwen35_vision_source::layernorm(
         addr(0, "residual1"), addr(0, "input_norm"),
         layer_addr(layer_idx, 0, "ln1_gamma"), layer_addr(layer_idx, 0, "ln1_beta"),
         seq_len, h, eps_, false, 0, NUM_CORES);
 
-    // Phase 2: Q / K / V Linear (+bias)
-    rpu_launch_linear_spm_to_spm_acc16_kernel(
-        addr(0, "input_norm"), lw.q_w, addr(0, "q"),
-        seq_len, nq * hd, h, 1, NUM_CORES, layer_addr(layer_idx, 0, "q_bias"));
-    rpu_launch_linear_spm_to_spm_acc16_kernel(
-        addr(0, "input_norm"), lw.k_w, addr(0, "k"),
-        seq_len, nq * hd, h, 1, NUM_CORES, layer_addr(layer_idx, 0, "k_bias"));
-    rpu_launch_linear_spm_to_spm_acc16_kernel(
-        addr(0, "input_norm"), lw.v_w, addr(0, "v"),
-        seq_len, nq * hd, h, 1, NUM_CORES, layer_addr(layer_idx, 0, "v_bias"));
+#ifdef RPU_HAS_SOURCE_VISION
+    if (qwen35_vision_source::enabled()) {
+        namespace source = qwen35_vision_source;
+        source::launch(source::abi::vision_gemm({source::abi::Entry::VisionQkv,
+            addr_offset("q").value, addr_offset("input_norm").value,
+            source::offset(layer_addr(layer_idx, 0, "qkv_bias")),
+            static_cast<unsigned>(seq_len), source::ddr(lw.source_qkv_w),
+            addr_offset("k").value, addr_offset("v").value}));
+        for (const char* tensor : {"q", "k"})
+            source::launch(source::abi::rope({addr_offset(tensor).value, addr_offset(tensor).value,
+                addr_offset("freq_cos_spm").value, addr_offset("freq_sin_spm").value,
+                static_cast<unsigned>(seq_len), 2, 64, 64, 588, static_cast<unsigned>(cur_pos)}));
+    } else
+#endif
+    {
+        // Phase 2: Q / K / V Linear (+bias)
+        qwen35_vision_source::linear(
+            addr(0, "input_norm"), lw.q_w, addr(0, "q"),
+            seq_len, nq * hd, h, 1, NUM_CORES, layer_addr(layer_idx, 0, "q_bias"));
+        qwen35_vision_source::linear(
+            addr(0, "input_norm"), lw.k_w, addr(0, "k"),
+            seq_len, nq * hd, h, 1, NUM_CORES, layer_addr(layer_idx, 0, "k_bias"));
+        qwen35_vision_source::linear(
+            addr(0, "input_norm"), lw.v_w, addr(0, "v"),
+            seq_len, nq * hd, h, 1, NUM_CORES, layer_addr(layer_idx, 0, "v_bias"));
 
-    // Phase 2.5: 2D RoPE on Q,K — pos_offset=cur_pos, num_tokens=本 chunk 行数.
-    // SPM variant: cos/sin read from the SPM-resident tables populated by
-    // emit_preload_weights (the retained graph replays that preload), not DDR.
-    // position_idx stays in DDR. Same broadcast/addr(0,...) convention as x/y.
-    rpu_launch_rope_2d_spm_kernel(
-        addr(0, "q"), addr(0, "q"),
-        addr(0, "freq_cos_spm"), addr(0, "freq_sin_spm"),
-        position_idx_keepalive_.data_ptr<int16_t>(),
-        cur_pos, seq_len, local_heads, hd, head_dim_pad, NUM_CORES);
-    rpu_launch_rope_2d_spm_kernel(
-        addr(0, "k"), addr(0, "k"),
-        addr(0, "freq_cos_spm"), addr(0, "freq_sin_spm"),
-        position_idx_keepalive_.data_ptr<int16_t>(),
-        cur_pos, seq_len, local_heads, hd, head_dim_pad, NUM_CORES);
+        // Phase 2.5: 2D RoPE on Q,K — pos_offset=cur_pos, num_tokens=本 chunk 行数.
+        // SPM variant: cos/sin read from the SPM-resident tables populated by
+        // emit_preload_weights (the retained graph replays that preload), not DDR.
+        // position_idx stays in DDR. Same broadcast/addr(0,...) convention as x/y.
+        rpu_launch_rope_2d_spm_kernel(
+            addr(0, "q"), addr(0, "q"),
+            addr(0, "freq_cos_spm"), addr(0, "freq_sin_spm"),
+            position_idx_keepalive_.data_ptr<int16_t>(),
+            cur_pos, seq_len, local_heads, hd, head_dim_pad, NUM_CORES);
+        rpu_launch_rope_2d_spm_kernel(
+            addr(0, "k"), addr(0, "k"),
+            addr(0, "freq_cos_spm"), addr(0, "freq_sin_spm"),
+            position_idx_keepalive_.data_ptr<int16_t>(),
+            cur_pos, seq_len, local_heads, hd, head_dim_pad, NUM_CORES);
+    }
+
+    emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::KRope,
+                     addr(0, "k"), chunk, local_q_dim, NUM_CORES);
+    emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::V,
+                     addr(0, "v"), chunk, local_q_dim, NUM_CORES);
 
     // Phase 3a: KV cache insert at ABSOLUTE position (累积；单 chunk 时 cur_pos=0 等价旧行为)
     auto& k_cache = (*ctx().k_caches)[layer_idx];
     auto& v_cache = (*ctx().v_caches)[layer_idx];
-    if (!spatial_image_spans_.empty()) {
-        TORCH_CHECK(chunk.offset == 0 && seq_len == current_num_patches_,
-                    "packed spatial vision requires one shared QKV chunk");
-        const auto& spans = ctx().stage_plan.spans;
-        for (size_t image = 0; image < spans.size(); ++image) {
-            const auto& span = spans[image];
-            const int64_t bytes = span.offset * local_heads * hd * DWIDTH;
-            rpu_launch_insert_kcache_spm_unified(
-                spatial_k_caches_[layer_idx][image], 0,
-                addr_offset("k").value + bytes, span.len, nq, hd, NUM_CORES);
-            rpu_launch_insert_vcache_spm_unified(
-                spatial_v_caches_[layer_idx][image], 0,
-                addr_offset("v").value + bytes, span.len, nq, hd, NUM_CORES);
+#ifdef RPU_HAS_SOURCE_VISION
+    if (qwen35_vision_source::enabled()) {
+        namespace source = qwen35_vision_source;
+        auto insert = [&](const at::Tensor& kc, const at::Tensor& vc, unsigned offset, unsigned rows) {
+            const auto capacity = static_cast<unsigned>(kc.size(1) * 16);
+            source::launch(source::abi::cache_insert({addr_offset("k").value + offset * 256,
+                rows, 0, capacity, source::ddr(kc), false}));
+            source::launch(source::abi::cache_insert({addr_offset("v").value + offset * 256,
+                rows, 0, capacity, source::ddr(vc), true}));
+        };
+        if (spatial_image_spans_.empty()) insert(k_cache, v_cache, 0, seq_len);
+        else for (size_t image = 0; image < spatial_image_spans_.size(); ++image) {
+            const auto& span = spatial_image_spans_[image];
+            insert(spatial_k_caches_[layer_idx][image], spatial_v_caches_[layer_idx][image], span.offset, span.len);
         }
-    } else {
-        rpu_launch_insert_kcache_spm_unified(
-            k_cache, cur_pos, addr_offset("k").value, seq_len, nq, hd, NUM_CORES);
-        rpu_launch_insert_vcache_spm_unified(
-            v_cache, cur_pos, addr_offset("v").value, seq_len, nq, hd, NUM_CORES);
+    } else
+#endif
+    {
+        if (!spatial_image_spans_.empty()) {
+            TORCH_CHECK(chunk.offset == 0 && seq_len == current_num_patches_,
+                        "packed spatial vision requires one shared QKV chunk");
+            const auto& spans = ctx().stage_plan.spans;
+            for (size_t image = 0; image < spans.size(); ++image) {
+                const auto& span = spans[image];
+                const int64_t bytes = span.offset * local_heads * hd * DWIDTH;
+                rpu_launch_insert_kcache_spm_unified(
+                    spatial_k_caches_[layer_idx][image], 0,
+                    addr_offset("k").value + bytes, span.len, nq, hd, NUM_CORES);
+                rpu_launch_insert_vcache_spm_unified(
+                    spatial_v_caches_[layer_idx][image], 0,
+                    addr_offset("v").value + bytes, span.len, nq, hd, NUM_CORES);
+            }
+        } else {
+            rpu_launch_insert_kcache_spm_unified(
+                k_cache, cur_pos, addr_offset("k").value, seq_len, nq, hd, NUM_CORES);
+            rpu_launch_insert_vcache_spm_unified(
+                v_cache, cur_pos, addr_offset("v").value, seq_len, nq, hd, NUM_CORES);
+        }
     }
 
     // 存 rope 后的 Q 到 q_ddr_buf_（position-indexed，照 gemma:823-836）
     TORCH_CHECK(q_ddr_buf_.defined(),
                 "Qwen3_5VisionModel: q_ddr_buf_ not allocated in KV_FIRST mode");
-    int64_t local_q_dim         = local_heads * hd;
     int64_t q_local_elems       = seq_len * local_q_dim;
     c10::Half* q_ddr_base       = q_ddr_buf_.data_ptr<c10::Half>();
     int64_t q_elem_offset       = chunk.offset * local_q_dim;
@@ -1162,6 +1336,12 @@ void Qwen3_5VisionModel::emit_packed_spatial_attention(int layer_idx) {
 void Qwen3_5VisionModel::emit_spatial_residual_reduce(
     uint32_t input, uint32_t residual, uint32_t output, const ChunkInfo& chunk) {
     const int64_t h = hidden_size();
+#ifdef RPU_HAS_SOURCE_VISION
+    if (qwen35_vision_source::enabled()) {
+        qwen35_vision_source::reduce(input, residual, output, chunk.len, h);
+        return;
+    }
+#endif
     if (spatial_image_spans_.empty()) {
         rpu_launch_all_reduce_sum_residual_kernel(
             input, residual, output, chunk.len, h, NUM_CORES, NUM_CORES);
@@ -1211,6 +1391,24 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
         q_ddr_base + q_elem_offset, q_local_elems, q_core_stride,
         addr(0, "q_comp"), NUM_CORES);
 
+#ifdef RPU_HAS_SOURCE_VISION
+    if (qwen35_vision_source::enabled()) {
+        namespace source = qwen35_vision_source;
+        source::abi::FlashAttentionArgs args{addr_offset("sdpa_out").value,
+                                             addr_offset("q_comp").value, {}, {}};
+        auto add_image = [&](const at::Tensor& kc, const at::Tensor& vc, unsigned rows) {
+            args.lengths.push_back(rows);
+            args.caches.push_back({source::ddr(kc), source::ddr(vc), static_cast<unsigned>(kc.size(1) * 16)});
+        };
+        if (spatial_image_spans_.empty())
+            add_image((*ctx().k_caches)[layer_idx], (*ctx().v_caches)[layer_idx], seq_len);
+        else for (size_t image = 0; image < spatial_image_spans_.size(); ++image)
+            add_image(spatial_k_caches_[layer_idx][image], spatial_v_caches_[layer_idx][image],
+                      spatial_image_spans_[image].len);
+        source::launch(source::abi::flash_attention(args));
+    } else
+#endif
+    {
     // Bidirectional SDPA: packed mode restricts each call to one image.
     if (!spatial_image_spans_.empty()) {
         emit_packed_spatial_attention(layer_idx);
@@ -1228,38 +1426,57 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
             current_num_patches_, NUM_CORES, NUM_CORES);
     }
 
+    }
+
+    emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::Sdpa,
+                     addr(0, "sdpa_out"), chunk, local_q_dim, NUM_CORES);
+
     // Phase 4: O_proj (row-partition, with bias) + AllReduce + Residual.
-    rpu_launch_linear_spm_to_spm_acc16_kernel(
+    qwen35_vision_source::linear(
         addr(0, "sdpa_out"), lw.o_w, addr(0, "oproj"),
         seq_len, h, nq * hd, 0, NUM_CORES,
         layer_addr(layer_idx, 0, "o_bias"));
+    emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::OPartial,
+                     addr(0, "oproj"), chunk, h, NUM_CORES);
     emit_spatial_residual_reduce(
         addr(0, "oproj"), addr(0, "residual1"), addr(0, "input_norm"),
         chunk);
+    emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::PostAttentionReduce,
+                     addr(0, "input_norm"), chunk, h, 1);
 
     // Phase 5: LayerNorm2 + fc1+bias + GELU (gelu_pytorch_tanh per Q3.5 config).
-    rpu_launch_layernorm_spm_kernel(
+    qwen35_vision_source::layernorm(
         addr(0, "input_norm"), addr(0, "oproj"),
         layer_addr(layer_idx, 0, "ln2_gamma"), layer_addr(layer_idx, 0, "ln2_beta"),
         seq_len, h, eps_, false, 0, NUM_CORES);
-    rpu_launch_linear_spm_to_spm_acc16_kernel(
+    emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::Ln2,
+                     addr(0, "oproj"), chunk, h, 1);
+    qwen35_vision_source::linear(
         addr(0, "oproj"), lw.fc1_w, addr(0, "fc1"),
         seq_len, is_, h, 1, NUM_CORES,
         layer_addr(layer_idx, 0, "fc1_bias"));
-    rpu_launch_eltwise_unary_spm_kernel(
+    emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::Fc1PreGelu,
+                     addr(0, "fc1"), chunk, local_inter, NUM_CORES);
+    qwen35_vision_source::gelu(
         addr(0, "fc1"), addr(0, "fc1"),
         seq_len * local_inter, ValuOpType::ADD,
         GeluMode::TANH, NUM_CORES);
+    emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::Fc1PostGelu,
+                     addr(0, "fc1"), chunk, local_inter, NUM_CORES);
 
     // Phase 6: fc2 + AllReduce + Residual (writes back to residual1 in
     // SPM_RESIDENT mode so the next layer's Phase 1 LN1 reads directly).
-    rpu_launch_linear_spm_to_spm_acc16_kernel(
+    qwen35_vision_source::linear(
         addr(0, "fc1"), lw.fc2_w, addr(0, "oproj"),
         seq_len, h, is_, 0, NUM_CORES,
         layer_addr(layer_idx, 0, "fc2_bias"));
+    emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::Fc2Partial,
+                     addr(0, "oproj"), chunk, h, NUM_CORES);
     emit_spatial_residual_reduce(
         addr(0, "oproj"), addr(0, "input_norm"), addr(0, "residual1"),
         chunk);
+    emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::BlockOutput,
+                     addr(0, "residual1"), chunk, h, 1);
 
     // Output DMA (SPM_RESIDENT skips it for non-last layers; the last layer writes the caller's
     // output_tensor_). Channel 0 shares the compute stream, so queue ordering already places this
@@ -1325,6 +1542,8 @@ std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(const LayoutContext&
         }
     }
 
+    if (qwen35_vision_source::enabled()) sdpa_tmp = 256;
+
     auto dma_safe = [&](int64_t elems) -> int64_t {
         int64_t dma_elems = ((elems + 255) / 256) * 256;
         return A(dma_elems * DWIDTH);
@@ -1340,6 +1559,7 @@ std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(const LayoutContext&
     // reaches here). Fallback to max_hw_·hd/4 keeps layout well-defined if it is
     // ever probed before the tables are set.
     int64_t rope_tbl_elems = freq_cos_.defined() ? freq_cos_.numel() : max_hw_ * (hd / 4);
+    if (qwen35_vision_source::enabled()) rope_tbl_elems = 588 * (hd / 2);
     int64_t rope_tbl_sz    = dma_safe(rope_tbl_elems);
 
     int nl = static_cast<int>(num_layers());
@@ -1423,7 +1643,7 @@ std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(const LayoutContext&
             {"m_fc1",  std::max(mfc1, mfc2),          2, 2, StorageClass::Temp, 0, nullptr, OUTSIDE},
             {"m_fc2",  0,                             2, 2, StorageClass::Temp, 0, "m_in", OUTSIDE},
             {"m_zero", 0,                             2, 2, StorageClass::Temp, 0, "m_fc1", OUTSIDE},
-            {"m_out",  mfc2,                         2, 2, StorageClass::Temp, 0, nullptr, OUTSIDE},
+            {"m_out",  qwen35_vision_source::enabled() ? std::max(minput, mfc2) : mfc2,                         2, 2, StorageClass::Temp, 0, nullptr, OUTSIDE},
 
             // Persistent weight slots (populated by emit_preload_weights and
             // addressed via addr(0, name)). count 1, not per-layer.
@@ -1432,6 +1652,8 @@ std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(const LayoutContext&
             {"m_fc1_bias", dma_safe(local_mh), 0, 0, StorageClass::Persistent, 0, nullptr},
             {"m_fc2_bias", dma_safe(oh),       0, 0, StorageClass::Persistent, 0, nullptr},
         };
+        if (qwen35_vision_source::enabled())
+            merger.push_back({"m_norm", 0, 2, 2, StorageClass::Temp, 0, "m_out", OUTSIDE});
     }
 
     std::vector<BufferDecl> decls;
@@ -1520,6 +1742,9 @@ std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(const LayoutContext&
         {"freq_cos_spm", rope_tbl_sz,  0, 0, StorageClass::Persistent, 0, nullptr},
         {"freq_sin_spm", rope_tbl_sz,  0, 0, StorageClass::Persistent, 0, nullptr},
     };
+    if (qwen35_vision_source::enabled())
+        persistent.push_back({"qkv_bias", dma_safe(3 * local_q_dim), 0, 0,
+                              StorageClass::PersistentPerLayer, nl, nullptr});
     if (has_temporal_) {
         persistent.push_back(
             {"temporal_pe", dma_safe(temporal_num_frames_ * h),
@@ -1581,7 +1806,7 @@ ModelStaticConfig Qwen3_5VisionModel::static_config() {
 
 // ── dynamic_config: KV_FIRST chunk mode + AUTO inter-layer IO. ──
 ModelDynamicConfig Qwen3_5VisionModel::dynamic_config(const ChunkPlan& plan) {
-    TORCH_CHECK(spatial_image_spans_.empty() ||
+    TORCH_CHECK((spatial_image_spans_.empty() && !qwen35_vision_source::enabled()) ||
                     (plan.num_chunks == 1 && plan.chunk_size == current_num_patches_),
                 "packed spatial vision requires one shared compute chunk; "
                 "check the SPM budget and QWEN3_5_VISION_CHUNK cap");
@@ -1622,7 +1847,9 @@ bool Qwen3_5VisionModel::subclass_chunk_size_valid(int64_t cs, int64_t seq, int6
     SdpaConfig sdpa_cfg{SdpaKernelType::FLASH_ATTN_SPM,
                         head_dim(), num_q_heads(), num_q_heads(),
                         NUM_CORES, /*mask=*/0};
-    if (spatial_image_spans_.empty()) {
+    if (qwen35_vision_source::enabled()) {
+        if (seq > 588 || cs < seq) return false;
+    } else if (spatial_image_spans_.empty()) {
         if (!sdpa_is_valid_chunk_size(sdpa_cfg, cs, seq, pos)) return false;
     } else {
         if (cs < seq) return false;
@@ -1668,8 +1895,8 @@ void Qwen3_5VisionModel::emit_preload_weights() {
         // Zero the row-partition bias slots with the graph-aware `fill`, exactly
         // as build_gdn does. Zero all 8 cores so the 1-core bias load
         // below leaves cores 1..7 at 0 for the row-partition all_reduce.
-        rpu_launch_fill_spm_kernel(layer_addr(L, 0, "o_bias"),   h, c10::Half(0.0f), NUM_CORES);
-        rpu_launch_fill_spm_kernel(layer_addr(L, 0, "fc2_bias"), h, c10::Half(0.0f), NUM_CORES);
+        qwen35_vision_source::fill(layer_addr(L, 0, "o_bias"),   h, c10::Half(0.0f), NUM_CORES);
+        qwen35_vision_source::fill(layer_addr(L, 0, "fc2_bias"), h, c10::Half(0.0f), NUM_CORES);
 
         rpu_launch_ddr_broadcast_spm_dma(
             bn.ln1_w.data_ptr<c10::Half>(), h,
@@ -1684,6 +1911,10 @@ void Qwen3_5VisionModel::emit_preload_weights() {
             bn.ln2_b.data_ptr<c10::Half>(), h,
             layer_addr(L, 0, "ln2_beta"));
 
+        if (qwen35_vision_source::enabled()) {
+            rpu_launch_ddr_scatter_spm_dma(bn.source_qkv_b.data_ptr<c10::Half>(),
+                384, 384 * DWIDTH, layer_addr(L, 0, "qkv_bias"), NUM_CORES);
+        } else {
         rpu_launch_ddr_scatter_spm_dma(
             bn.q_b.data_ptr<c10::Half>(),
             local_q_dim, local_q_dim * DWIDTH,
@@ -1699,6 +1930,7 @@ void Qwen3_5VisionModel::emit_preload_weights() {
             local_q_dim, local_q_dim * DWIDTH,
             layer_addr(L, 0, "v_bias"),
             /*num_cores=*/NUM_CORES);
+        }
         rpu_launch_ddr_scatter_spm_dma(
             bn.fc1_b.data_ptr<c10::Half>(),
             local_inter, local_inter * DWIDTH,
@@ -1724,10 +1956,12 @@ void Qwen3_5VisionModel::emit_preload_weights() {
     // this preload — forward() TORCH_CHECKs has_rope_).
     TORCH_CHECK(freq_cos_.defined() && freq_sin_.defined(),
                 "emit_preload_weights: rope tables not set (call set_rope_tables first)");
+    const auto& cosine = qwen35_vision_source::enabled() ? source_rope_cos_ : freq_cos_;
+    const auto& sine = qwen35_vision_source::enabled() ? source_rope_sin_ : freq_sin_;
     rpu_launch_ddr_broadcast_spm_dma(
-        freq_cos_.data_ptr<c10::Half>(), freq_cos_.numel(), addr(0, "freq_cos_spm"));
+        cosine.data_ptr<c10::Half>(), cosine.numel(), addr(0, "freq_cos_spm"));
     rpu_launch_ddr_broadcast_spm_dma(
-        freq_sin_.data_ptr<c10::Half>(), freq_sin_.numel(), addr(0, "freq_sin_spm"));
+        sine.data_ptr<c10::Half>(), sine.numel(), addr(0, "freq_sin_spm"));
 
     if (current_temporal_num_frames_ > 1) {
         rpu_launch_ddr_broadcast_spm_dma(
@@ -1758,7 +1992,7 @@ void Qwen3_5VisionModel::emit_preload_weights() {
         // fc2 bias — ROW convention: zero all 8 cores with fill, then
         // load the real bias into core 0 ONLY. The row all_reduce sums the
         // partials, so bias must be present on exactly one core → counted once.
-        rpu_launch_fill_spm_kernel(addr(0, "m_fc2_bias"), oh, c10::Half(0.0f), NUM_CORES);
+        qwen35_vision_source::fill(addr(0, "m_fc2_bias"), oh, c10::Half(0.0f), NUM_CORES);
         rpu_launch_ddr_broadcast_spm_dma(
             merger_fc2_b_.data_ptr<c10::Half>(), oh,
             addr(0, "m_fc2_bias"), /*num_cores=*/1);
@@ -1834,6 +2068,10 @@ void Qwen3_5VisionModel::set_weights(
     check_rank(fc2_b_list, "fc2_b_list", 1);
 
     // Vision encoder is MHA (no GQA): num_kv_heads == num_q_heads.
+    if (qwen35_vision_source::enabled()) {
+        TORCH_CHECK(N == 24 && num_heads == 16 && head_dim == 64 && hidden_size == 1024 &&
+                    intermediate_size == 4096, "unsupported Vision source tower geometry");
+    }
     set_model_params(num_heads, num_heads, head_dim,
                      hidden_size, intermediate_size);
     set_num_layers(N);
@@ -1862,6 +2100,45 @@ void Qwen3_5VisionModel::set_weights(
         });
     }
 
+    if (qwen35_vision_source::enabled()) {
+        for (int64_t i = 0; i < N; ++i) {
+            auto& lw = layer_weights_[i];
+            auto& bn = layer_bias_norm_[i];
+            lw.o_w = aligned_source_weight(lw.o_w);
+            lw.fc1_w = aligned_source_weight(lw.fc1_w);
+            lw.fc2_w = aligned_source_weight(lw.fc2_w);
+            // Each input already holds [8,64,8,16,16] col-swizzled blocks.
+            // Concatenation along the outer N-block dimension yields each
+            // core's Q128/K128/V128 layout without a second weight swizzle.
+            lw.source_qkv_w = empty_256b_aligned_fp16_rpu(
+                {3 * hidden_size, hidden_size}, lw.q_w.options(), "Vision source QKV weight");
+            auto* dst = lw.source_qkv_w.data_ptr<c10::Half>();
+            int projection = 0;
+            for (const auto& w : {lw.q_w, lw.k_w, lw.v_w}) {
+                TORCH_CHECK(w.scalar_type() == at::kHalf && w.is_contiguous() &&
+                            w.device().type() == at::kPrivateUse1 && w.numel() == hidden_size * hidden_size,
+                            "invalid Vision source QKV weight");
+                std::memcpy(dst + projection++ * hidden_size * hidden_size,
+                            w.data_ptr<c10::Half>(), w.nbytes());
+            }
+            bn.source_qkv_b = empty_256b_aligned_fp16_rpu(
+                {8, 384}, bn.q_b.options(), "Vision source QKV bias");
+            auto* bias = bn.source_qkv_b.data_ptr<c10::Half>();
+            projection = 0;
+            for (const auto& b : {bn.q_b, bn.k_b, bn.v_b}) {
+                TORCH_CHECK(b.scalar_type() == at::kHalf && b.is_contiguous() &&
+                            b.device().type() == at::kPrivateUse1 && b.numel() == hidden_size,
+                            "invalid Vision source QKV bias");
+                for (int core = 0; core < 8; ++core)
+                    std::memcpy(bias + core * 384 + projection * 128,
+                                b.data_ptr<c10::Half>() + core * 128, 256);
+                ++projection;
+            }
+            rpu_ddr_flush_force_sized(dst, lw.source_qkv_w.nbytes());
+            rpu_ddr_flush_force_sized(bias, bn.source_qkv_b.nbytes());
+        }
+    }
+
     invalidate_model_state();
 }
 
@@ -1887,6 +2164,15 @@ void Qwen3_5VisionModel::set_rope_tables(const at::Tensor& freq_cos, const at::T
     freq_cos_ = freq_cos;
     freq_sin_ = freq_sin;
     max_hw_ = freq_cos.size(0);
+    if (qwen35_vision_source::enabled()) {
+        TORCH_CHECK(freq_cos.size(1) == 16, "Vision source RoPE requires [max_hw,16] tables");
+        if (!source_rope_cos_.defined()) {
+            source_rope_cos_ = empty_256b_aligned_fp16_rpu({588, 32}, freq_cos.options(), "Vision source cos");
+            source_rope_sin_ = empty_256b_aligned_fp16_rpu({588, 32}, freq_sin.options(), "Vision source sin");
+            std::memset(source_rope_cos_.data_ptr(), 0, source_rope_cos_.nbytes());
+            std::memset(source_rope_sin_.data_ptr(), 0, source_rope_sin_.nbytes());
+        }
+    }
 
     // Lazy-alloc on first call; reuse on subsequent calls (sizes never change).
     // rope_2d packs the DDR address as addr/256, while the RPU allocator only
@@ -1947,7 +2233,8 @@ void Qwen3_5VisionModel::set_patch_embed(
                 "qwen3_5_vision_set_patch_embed: patch_dim=", pd,
                 " must be divisible by 16 (fp16 col swizzle)");
 
-    pe_w_ = pe_w;
+    TORCH_CHECK(!qwen35_vision_source::enabled() || pd == 1536, "Vision source patch dimension must be 1536");
+    pe_w_ = aligned_source_weight(pe_w);
     pe_b_ = pe_b;
     patch_dim_ = pd;
 
@@ -2022,8 +2309,10 @@ void Qwen3_5VisionModel::set_merger(
                 "qwen3_5_vision_set_merger: out_hidden=", out_hidden_size,
                 " must be divisible by 16 (fc2 row swizzle N)");
 
-    merger_fc1_w_  = fc1_w;   merger_fc1_b_  = fc1_b;
-    merger_fc2_w_  = fc2_w;   merger_fc2_b_  = fc2_b;
+    TORCH_CHECK(!qwen35_vision_source::enabled() || out_hidden_size == 2048,
+                "Vision source merger output must be 2048");
+    merger_fc1_w_  = aligned_source_weight(fc1_w);   merger_fc1_b_  = fc1_b;
+    merger_fc2_w_  = aligned_source_weight(fc2_w);   merger_fc2_b_  = fc2_b;
     merger_norm_w_ = norm_w;  merger_norm_b_ = norm_b;
     out_hidden_size_ = out_hidden_size;
     merger_hidden_   = mh;
@@ -2183,11 +2472,18 @@ void rpu_qwen3_5_vision_set_chunk_size_cap(int64_t handle, int64_t cap) {
         ->set_chunk_size_cap(cap);
 }
 
-// Per-layer debug snapshots (empty tensor until a get_debug_export() forward runs).
-// dbg_hidden = [num_layers, N, hidden]; dbg_q = [num_layers, NUM_CORES, N, local_q_dim].
+// Debug snapshots (empty until a get_debug_export() forward runs).
+// dbg_step0 = [N, hidden]; dbg_hidden = [num_layers, N, hidden];
+// dbg_q = [num_layers, NUM_CORES, N, local_q_dim].
+at::Tensor rpu_qwen3_5_vision_get_dbg_step0(int64_t handle) {
+    return Qwen3_5VisionRegistry::get(handle, "rpu_qwen3_5_vision_get_dbg_step0")->dbg_step0();
+}
 at::Tensor rpu_qwen3_5_vision_get_dbg_hidden(int64_t handle) {
     return Qwen3_5VisionRegistry::get(handle, "rpu_qwen3_5_vision_get_dbg_hidden")->dbg_hidden();
 }
 at::Tensor rpu_qwen3_5_vision_get_dbg_q(int64_t handle) {
     return Qwen3_5VisionRegistry::get(handle, "rpu_qwen3_5_vision_get_dbg_q")->dbg_q();
+}
+at::Tensor rpu_qwen3_5_vision_get_dbg_probe(int64_t handle) {
+    return Qwen3_5VisionRegistry::get(handle, "rpu_qwen3_5_vision_get_dbg_probe")->dbg_probe();
 }

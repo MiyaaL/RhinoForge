@@ -48,6 +48,19 @@ LayerNorm currently excludes fused skip and requires the source library's
 documented finite input range. This experimental operator selection does not
 extend the model support profile.
 
+`RPU_SOURCE_OPS=vision` selects the complete source operator path for the bounded
+Wall Qwen3.5 FP16 tower. It requires source ABI 4, eight cores, hidden 1024,
+merger output 2048, and single-frame even image grids up to 14x14. Three images
+may share one packed call, up to 588 rows. Unsupported source calls fail before
+launch instead of mixing reference operators into the selected Vision graph.
+The adapter validates the immutable native selection before transforming
+weights. It retains aligned weights/caches and expanded RoPE tables, uses
+separate merger LayerNorm output storage, and submits all source programs
+through the usual named-kernel Graph path. The independent GELU/LayerNorm
+selectors retain their existing single-core contracts. See
+[Vision source validation](vision_source_integration.md) for reproduction and
+the distinction between integration, numerical quality and release support.
+
 ## Runtime layers
 
 ### Python API and adapters

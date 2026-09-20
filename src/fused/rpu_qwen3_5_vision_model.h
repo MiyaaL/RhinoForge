@@ -35,18 +35,34 @@
 
 namespace v3 {
 
+enum class Qwen3_5VisionDebugStage : int {
+    None = 0,
+    KRope,
+    V,
+    Sdpa,
+    OPartial,
+    PostAttentionReduce,
+    Ln2,
+    Fc1PreGelu,
+    Fc1PostGelu,
+    Fc2Partial,
+    BlockOutput,
+};
+
 class Qwen3_5VisionModel : public FusedModelBase {
 public:
     struct LayerWeights {
         // All [out, in] fp16 DDR, swizzled per partition (Python adapter handles).
         at::Tensor q_w, k_w, v_w, o_w;       // attention (col/col/col/row partition)
         at::Tensor fc1_w, fc2_w;              // MLP (col/row partition)
+        at::Tensor source_qkv_w;              // concatenated already-swizzled Q/K/V blocks
     };
 
     struct LayerBiasNorm {
         at::Tensor ln1_w, ln1_b, ln2_w, ln2_b;
         at::Tensor q_b, k_b, v_b, o_b;
         at::Tensor fc1_b, fc2_b;
+        at::Tensor source_qkv_b;              // [8,3,128], one Q/K/V row per core
     };
 
     Qwen3_5VisionModel() = default;
@@ -158,6 +174,14 @@ public:
                     "torch.rpu.set_debug_export(True) set before it.");
         return dbg_hidden_;
     }
+    at::Tensor dbg_step0() {
+        TORCH_CHECK(dbg_step0_ready_ && hidden_buf_.defined() && current_num_patches_ > 0,
+                    "qwen3_5_vision: dbg_step0 is unset — run a STEP0 forward with "
+                    "torch.rpu.set_debug_export(True) set before it.");
+        // STEP0 writes the live prefix of this stable DDR buffer and the encoder
+        // only reads it. Returning a view adds no diagnostic DMA or barrier.
+        return hidden_buf_.narrow(1, 0, current_num_patches_).squeeze(0);
+    }
     at::Tensor dbg_q() {
         TORCH_CHECK(dbg_q_.defined(),
                     "qwen3_5_vision: dbg_q is unset. It is OFF BY DEFAULT even under "
@@ -165,6 +189,14 @@ public:
                     "because it is an 8-core scatter and so injects a 7+7 barrier fence per "
                     "layer (dbg_hidden is num_cores=1 → zero barriers; see dbg_q_enabled()).");
         return dbg_q_;
+    }
+    at::Tensor dbg_probe() {
+        TORCH_CHECK(dbg_probe_stage_ != Qwen3_5VisionDebugStage::None &&
+                        dbg_probe_.defined(),
+                    "qwen3_5_vision: targeted debug probe is unset — configure "
+                    "QWEN3_5_VISION_DBG_PROBE_LAYER and "
+                    "QWEN3_5_VISION_DBG_PROBE_STAGE before a debug forward.");
+        return dbg_probe_;
     }
 
     // forward — drive the 24-block encoder. Input is fp16 RPU
@@ -202,6 +234,9 @@ protected:
     void      emit_packed_spatial_attention(int layer_idx);
     void      emit_spatial_residual_reduce(uint32_t input, uint32_t residual,
                                            uint32_t output, const ChunkInfo& chunk);
+    void      emit_debug_probe(int layer_idx, Qwen3_5VisionDebugStage stage,
+                               uint32_t input, const ChunkInfo& chunk,
+                               int64_t columns_per_core, int cores);
     ChunkPlan plan_kv_first_chunks(const ChunkPlan& compute_plan);
     void      emit_temporal_layer(int layer_idx);
     void      emit_spatial_group(int first_layer_idx, int last_layer_idx,
@@ -239,6 +274,9 @@ private:
     // 2D RoPE state
     at::Tensor freq_cos_;
     at::Tensor freq_sin_;
+    // Stable DDR ownership across every retained Graph signature. Host expands
+    // the selected (h,w) rows before each forward; preload replays the DMA.
+    at::Tensor source_rope_cos_, source_rope_sin_;
     at::Tensor position_idx_keepalive_;
     int64_t max_hw_ = 0;
     bool has_rope_ = false;
@@ -317,6 +355,14 @@ private:
     // Per-layer debug snapshots (get_debug_export() only). See dbg_hidden()/dbg_q().
     at::Tensor dbg_hidden_;  // [num_layers, N, hidden]
     at::Tensor dbg_q_;       // [num_layers, NUM_CORES, N, local_q_dim]
+    bool dbg_step0_ready_ = false;
+    // A fresh debug process may select exactly one semantic boundary in one
+    // layer. Replicated values are [N,C]; sharded values are [8,N,C].
+    at::Tensor dbg_probe_;
+    Qwen3_5VisionDebugStage dbg_probe_stage_ = Qwen3_5VisionDebugStage::None;
+    int dbg_probe_layer_ = -1;
+    int dbg_probe_cores_ = 0;
+    int64_t dbg_probe_columns_ = 0;
 
     // Model config
     double eps_ = 1e-6;
