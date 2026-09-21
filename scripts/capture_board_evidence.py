@@ -41,7 +41,16 @@ def wall_time() -> datetime:
 def dmesg_timestamp(value: datetime) -> str:
     # util-linux dmesg parses local wall time. The UTC offset and exact padded
     # interval remain recorded in the manifest for independent reconstruction.
-    return value.strftime("%Y-%m-%d %H:%M:%S.%f")
+    return value.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def dmesg_bounds(start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    since = (start - timedelta(seconds=2)).replace(microsecond=0)
+    until_unrounded = end + timedelta(seconds=2)
+    until = until_unrounded.replace(microsecond=0)
+    if until < until_unrounded:
+        until += timedelta(seconds=1)
+    return since, until
 
 
 def parse(argv: list[str]) -> argparse.Namespace:
@@ -110,8 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(args.command, ensure_ascii=False, indent=2) + "\n",
     )
 
-    dmesg_start = start - timedelta(seconds=2)
-    dmesg_end = end + timedelta(seconds=2)
+    dmesg_start, dmesg_end = dmesg_bounds(start, end)
     dmesg_argv = [
         str(args.dmesg_executable),
         "--color=never",

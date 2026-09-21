@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import stat
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,6 +12,19 @@ SPEC = importlib.util.spec_from_file_location("capture_board_evidence", MODULE_P
 capture = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(capture)
+
+
+def test_dmesg_bounds_use_supported_whole_seconds_and_cover_padded_run():
+    start = datetime(2026, 9, 21, 17, 50, 47, 365381,
+                     tzinfo=timezone(timedelta(hours=8)))
+    end = datetime(2026, 9, 21, 17, 50, 53, 1,
+                   tzinfo=timezone(timedelta(hours=8)))
+    since, until = capture.dmesg_bounds(start, end)
+    assert since <= start - timedelta(seconds=2)
+    assert until >= end + timedelta(seconds=2)
+    assert since.microsecond == 0 and until.microsecond == 0
+    assert "." not in capture.dmesg_timestamp(since)
+    assert "." not in capture.dmesg_timestamp(until)
 
 
 def test_capture_persists_raw_boot_command_and_dmesg_evidence():
