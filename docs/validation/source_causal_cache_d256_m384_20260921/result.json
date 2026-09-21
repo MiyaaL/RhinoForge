@@ -1,0 +1,74 @@
+{
+  "schema": "rhinoforge-source-causal-cache-graph-v1",
+  "date": "2026-09-21",
+  "verdict": "PASS",
+  "profile": {
+    "dtype": "fp16",
+    "rows": 384,
+    "position": 0,
+    "num_kv_heads": 8,
+    "head_dim": 256,
+    "cores": 8,
+    "physical_cache_shape": [1, 49, 1, 16, 8, 16, 16]
+  },
+  "source": {
+    "rhinoforge_commit": "765a8deb8bf7859892aef8c929b9086f40e139fe",
+    "rpu_ops_commit": "d3ae7fd26b6d9c318c352b00ce4bf5625966a4e3",
+    "rpu_ops_integration_base": "dd5c707b133cd53bcfa183a00348c2388d2c39a7",
+    "rpu_llama_kvcache_cpp_sha256": "7a759ce67952b4796c86c8a9f7189274925723796452124a5ac6a25dd2a15712",
+    "rpu_source_ops_h_sha256": "99cf0296674558cc99ba529b53f74237ed52ce0a81b679334d7fb286b66b95c7",
+    "graph_register_census_cpp_sha256": "542ffbca99e43c392c508bd26ade7fb2a4ffe4c7ef12198ecc56e4532a383307",
+    "hook_sha256": "e7c388c29e1dc10d499cd2f7fa9f57cd559c260b8d3811bc46881439d9bc7ce3"
+  },
+  "runtime": {
+    "rpu_api": "2026-03-27 06:33:52, EA_R1SDK_2026_03C-cf33df86",
+    "launch_sha256": "10910756d373171c74ce80ecfe590324c9e2db32788a6367034a310b771772a6",
+    "operator_asset_sha256": "538f49e256814d104c98aa8df4b6d3af3d89b2d636a1fe22b0731df3ce39ac99",
+    "rpu_ops_library_sha256": "1d2589db865e5b51290a2935f25b0e860562ff86cd70e4b65345c9c4f4c613b4",
+    "native_extension_sha256": "3947756738bcf22890ee66bfe55387175a12a5dcf4323c9b38df8a1bdd681846",
+    "python": "3.12.13",
+    "torch": "2.10.0+cpu",
+    "compiler": "c++ 11.4.0",
+    "hxcc": "1.0+0a6ba7e4"
+  },
+  "lifecycle": {
+    "invocations": 21,
+    "builds": 1,
+    "replays": 20,
+    "cache_entries": 1,
+    "recaptures": 0,
+    "segments": 1,
+    "kernels": 2,
+    "cache_invariant_ok": true,
+    "retained_kernel_names": [
+      "kcache_insert_d256_f16",
+      "vcache_insert_d256_f16"
+    ]
+  },
+  "correctness": {
+    "oracle": "independent bit-exact causal_attention::cache_insert",
+    "full_cache_elements_checked": 67436544,
+    "max_bit_mismatches": 0,
+    "unwritten_tail_checked": true,
+    "ddr_guards_checked": true,
+    "spm_inputs_and_guards_checked": true,
+    "fixed_owner_and_address_checked": true,
+    "aba_changed_values_checked": true,
+    "aba_repeatability_checked": true
+  },
+  "board": {
+    "lease_id": "e735357c-d105-4998-8ce2-1fe572c3ac70",
+    "lease_start_record_sha256": "c8781ca2b9c461b7870b7081e48061c90ffdece29e99c0428f4bc08e23d8bcee",
+    "lease_finish_record_sha256": "f323079dd4d8c470b567db8512d4e43e7e7dd32b9405d1b4efcddb06368645be",
+    "exit_code": 0,
+    "boot_id_before": "74da0af6-6bb1-4546-a9ec-952282fdac65",
+    "boot_id_after": "74da0af6-6bb1-4546-a9ec-952282fdac65",
+    "post_run_driver_log_lines": 0
+  },
+  "board_free": {
+    "native_build": "PASS",
+    "source_ops_pytest": "29 passed, 1 skipped",
+    "git_diff_check": "PASS"
+  },
+  "packaging_note": "The validation SDK has host ABI 4 but legacy SONAME 1 metadata. Merge into rpu_ops/main must retain main's ABI-4 SONAME and identity package."
+}
