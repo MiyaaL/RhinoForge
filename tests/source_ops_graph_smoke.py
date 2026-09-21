@@ -13,11 +13,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--rmsnorm", action="store_true", help="Run the eight-core RMSNorm lifecycle hook")
+    parser.add_argument("--causal-cache", action="store_true", help="Run the D256/M384 K/V cache lifecycle hook")
     args = parser.parse_args()
     import torch  # Load the extension's Torch dependencies before dlopen.
 
     native = ctypes.CDLL(str(args.native.resolve(strict=True)), mode=ctypes.RTLD_GLOBAL)
-    hook = native.rpu_test_source_rmsnorm_graph if args.rmsnorm else native.rpu_test_source_ops_graph
+    if args.rmsnorm and args.causal_cache:
+        parser.error("select at most one hook")
+    hook = (native.rpu_test_source_rmsnorm_graph if args.rmsnorm else
+            native.rpu_test_source_causal_cache_graph if args.causal_cache else
+            native.rpu_test_source_ops_graph)
     hook.argtypes = []
     hook.restype = ctypes.c_int
     return hook()

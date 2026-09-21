@@ -358,11 +358,12 @@ void KernelCache::initialize() {
     const auto& source = rpu_source_ops::configuration();
 #ifndef RPU_HAS_SOURCE_OPS
     TORCH_CHECK(!source.gelu && !source.layernorm && !source.rmsnorm &&
-                    !source.vision && !source.action_prefix,
+                    !source.vision && !source.action_prefix &&
+                    !source.causal_cache,
                 "RPU_SOURCE_OPS requires a RhinoForge build linked with rpu_ops; configure rpu_ops_DIR");
 #else
     if (source.gelu || source.layernorm || source.rmsnorm || source.vision ||
-        source.action_prefix) {
+        source.action_prefix || source.causal_cache) {
         TORCH_CHECK(rpu_ops::library_abi_version() == rpu_ops::abi::version,
                     "rpu_ops host library/header ABI mismatch");
     }
@@ -377,6 +378,10 @@ void KernelCache::initialize() {
 #ifndef RPU_HAS_SOURCE_ACTION_PREFIX
     TORCH_CHECK(!source.action_prefix,
                 "RPU_SOURCE_OPS=action_prefix requires the Action Prefix ABI 4 SDK and a rebuilt RhinoForge");
+#endif
+#ifndef RPU_HAS_SOURCE_CAUSAL_CACHE
+    TORCH_CHECK(!source.causal_cache,
+                "RPU_SOURCE_OPS=causal_cache requires the causal D256 ABI 4 SDK and a rebuilt RhinoForge");
 #endif
 #endif
 
@@ -471,8 +476,9 @@ void KernelCache::initialize() {
 #ifdef RPU_HAS_SOURCE_OPS
     // Distinct source names preserve the existing reference cache and ABI.
     // Graph capture obtains these Programs through its existing named-kernel path.
-    TORCH_CHECK(!source.vision || rpu_ops::library_abi_version() == 4,
-                "RPU_SOURCE_OPS=vision requires rpu_ops ABI 4 and a rebuilt RhinoForge");
+    TORCH_CHECK(!(source.vision || source.causal_cache) ||
+                    rpu_ops::library_abi_version() == 4,
+                "RPU_SOURCE_OPS=vision/causal_cache requires rpu_ops ABI 4 and a rebuilt RhinoForge");
     for (const auto& item : {std::make_pair("gelu_f16", source.gelu || source.vision),
                              std::make_pair("layernorm_f16", source.layernorm || source.vision),
                              std::make_pair("rmsnorm_f16", source.rmsnorm),
@@ -491,6 +497,10 @@ void KernelCache::initialize() {
                              std::make_pair("fill_f16", source.vision),
                              std::make_pair("all_gather_f16", source.vision),
                              std::make_pair("all_reduce_residual", source.vision),
+                             std::make_pair("kcache_insert_d256_f16",
+                                            source.causal_cache),
+                             std::make_pair("vcache_insert_d256_f16",
+                                            source.causal_cache),
                              std::make_pair("copy_physical_prefix_f16",
                                             source.action_prefix)}) {
         if (!item.second) continue;

@@ -364,6 +364,7 @@ def load_cpp_extension(
             if not name.startswith("_") or name in {
                 "_source_vision_enabled",
                 "_source_action_prefix_enabled",
+                "_source_causal_cache_enabled",
             }:
                 setattr(cpp_ext, name, getattr(extension, name))
     if source_ops_identity is not None:
