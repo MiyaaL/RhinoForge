@@ -65,6 +65,24 @@
     "boot_id_after": "74da0af6-6bb1-4546-a9ec-952282fdac65",
     "post_run_driver_log_lines": 0
   },
+  "promotion_health_rerun": {
+    "verdict": "PASS",
+    "evidence_directory": "board-health-rerun-20260921",
+    "capture_manifest": "board-health-rerun-20260921/capture-manifest.json",
+    "capture_manifest_sha256": "985c7ba7b909896a7fe7de583ef8f948a5b517121fb3e1281aa12cd489c34275",
+    "lease_id": "8b665cf1-02be-479c-a656-2f4d259f165f",
+    "command_exit_code": 0,
+    "dmesg_exit_code": 0,
+    "boot_id_before": "74da0af6-6bb1-4546-a9ec-952282fdac65",
+    "boot_id_after": "74da0af6-6bb1-4546-a9ec-952282fdac65",
+    "boot_id_unchanged": true,
+    "dmesg_since_local": "2026-09-21 17:56:21",
+    "dmesg_until_local": "2026-09-21 17:56:32",
+    "driver_filtered_lines": 1,
+    "driver_fault_markers": 0,
+    "lifecycle_reproduced": true,
+    "full_aba_bit_exact_reproduced": true
+  },
   "board_free": {
     "native_build": "PASS",
     "source_ops_pytest": "29 passed, 1 skipped",

@@ -17,10 +17,23 @@ not only the standalone `rpu_ops` kernel.
   invocations 3 through 21 restored input A and reproduced output A exactly.
 - TensorImpl, StorageImpl, host pointer, RPU device address, SPM allocator
   generation, and SPM addresses stayed fixed for the full BUILD/REPLAY lifetime.
-- The boot ID was unchanged and the post-run kernel-log window was empty.
+- The boot ID was unchanged and the original post-run kernel-log window was
+  empty.
 
-The board lease records `exit_code=0`. See `result.json` for immutable source,
-runtime, binary, asset, lease, and test identities. The linked SDK was built from
+The promotion health rerun is preserved under
+[`board-health-rerun-20260921`](board-health-rerun-20260921/capture-manifest.json).
+Its capture manifest records the exact payload and `dmesg` argv, both exit
+codes, raw boot IDs before and after the payload, the conservatively padded
+whole-second kernel-log window, unfiltered and driver-filtered kernel logs, and
+SHA-256 for every captured artifact. The payload and `dmesg` both exited zero,
+the boot ID remained `74da0af6-6bb1-4546-a9ec-952282fdac65`, and the only
+driver-filtered line was the normal `rpu_open` line at process startup; there
+were no fault markers. The rerun reproduced BUILD=1, REPLAY=20, one cache
+entry, zero recaptures, a true cache invariant, and full A/B/A bit-exactness.
+
+Both board leases record `exit_code=0`. See `result.json` for immutable source,
+runtime, binary, asset, lease, test, and promotion-health evidence identities.
+The linked SDK was built from
 the language integration candidate before its ABI-4 SONAME metadata merge; the
 host header/library ABI reported by the test is still ABI 4. Final packaging
 must use the ABI-4 CMake/SONAME state already present on `rpu_ops/main`.
