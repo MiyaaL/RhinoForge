@@ -18,6 +18,7 @@
 //   SETUP            set_weights() (store swizzled weights)
 //   C-API (bottom)   rpu_qwen3_5_* free funcs — Python handle ↔ object bridges
 #include "rpu_qwen3_5_model.h"
+#include "rpu_qwen3_5_lang_source.h"
 
 #include "model_handle_registry.h"
 #include "rpu_ops.h"
@@ -736,9 +737,10 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
         apply_adaptive_norm(
             input_residual, addr(0, "input_norm"), chunk);
     } else {
-        rpu_launch_rmsnorm_spm_kernel(
+        qwen35_lang_source::rmsnorm(
             input_residual, addr(0, "input_norm"),
-            layer_addr(layer_idx, 0, "norm_w"), chunk.len, h, eps_);
+            layer_addr(layer_idx, 0, "norm_w"), chunk.len, h, eps_,
+            action_mode_);
     }
     // ③ token mixer (reads "input_norm"; ends with an all_reduce that adds the h_in residual).
     if (wall_action_mode_ && !wall_action_full_mask_[layer_idx]) {
@@ -773,6 +775,11 @@ void Qwen3_5Model::launch_linear(
             partition == 0 ? k / num_cores : k);
         if (env_tile != 0) tile_override_n = env_tile;
     }
+    if (qwen35_lang_source::linear(
+            weight, input, output, m, n, k, partition, num_cores,
+            bias_spm_addr, action_mode_)) {
+        return;
+    }
     rpu_launch_linear_spm_to_spm_acc16_kernel(
         input, weight, output, m, n, k, partition, num_cores,
         bias_spm_addr, /*scale=*/{},
@@ -799,9 +806,9 @@ void Qwen3_5Model::apply_adaptive_norm(
     const int64_t h = hidden_size();
     const uint32_t modulation = addr(0, "adaptive_mod");
     const uint32_t shift = modulation + static_cast<uint32_t>(h * DWIDTH);
-    rpu_launch_rmsnorm_spm_kernel(
+    qwen35_lang_source::rmsnorm(
         input, output, modulation, chunk.len, h,
-        wall_action_mode_ ? action_residual_eps_ : eps_);
+        wall_action_mode_ ? action_residual_eps_ : eps_, action_mode_);
     rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(
         shift, output, output, chunk.len, h,
         c10::Half(1.0), ValuOpType::ADD, /*is_bopa=*/false);
@@ -1066,16 +1073,16 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         // Q: norm + partial RoPE stay in-place because the partial kernels write
         // only the rotary span. The legacy full-RoPE path remains out-of-place.
         if (has_mrope_) {
-            rpu_launch_rmsnorm_spm_kernel(
+            qwen35_lang_source::rmsnorm(
                 addr(0, "q"), addr(0, "q"),
                 layer_addr(layer_idx, 0, "q_norm_w"),
-                seq_len * local_q_heads, hd, eps_);
+                seq_len * local_q_heads, hd, eps_, action_mode_);
             emit_partial_rope(addr(0, "q"), local_q_heads);
         } else {
-            rpu_launch_rmsnorm_spm_kernel(
+            qwen35_lang_source::rmsnorm(
                 addr(0, "q"), addr(0, "output"),
                 layer_addr(layer_idx, 0, "q_norm_w"),
-                seq_len * local_q_heads, hd, eps_);
+                seq_len * local_q_heads, hd, eps_, action_mode_);
             rpu_launch_rope_spm_kernel(
                 addr(0, "output"), addr(0, "q"), cos_ptr, sin_ptr,
                 seq_len, local_q_heads, hd, cos_sin_start);
@@ -1086,16 +1093,16 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         // The >0 guard is belt-and-suspenders for any nkv % tp != 0 edge case.
         if (local_kv_heads > 0) {
             if (has_mrope_) {
-                rpu_launch_rmsnorm_spm_kernel(
+                qwen35_lang_source::rmsnorm(
                     addr(0, "k"), addr(0, "k"),
                     layer_addr(layer_idx, 0, "k_norm_w"),
-                    seq_len * local_kv_heads, hd, eps_);
+                    seq_len * local_kv_heads, hd, eps_, action_mode_);
                 emit_partial_rope(addr(0, "k"), local_kv_heads);
             } else {
-                rpu_launch_rmsnorm_spm_kernel(
+                qwen35_lang_source::rmsnorm(
                     addr(0, "k"), addr(0, "input_norm"),
                     layer_addr(layer_idx, 0, "k_norm_w"),
-                    seq_len * local_kv_heads, hd, eps_);
+                    seq_len * local_kv_heads, hd, eps_, action_mode_);
                 rpu_launch_rope_spm_kernel(
                     addr(0, "input_norm"), addr(0, "k"), cos_ptr, sin_ptr,
                     seq_len, local_kv_heads, hd, cos_sin_start);
@@ -1171,12 +1178,12 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
             seq_len, h, c10::Half(1.0), ValuOpType::MUL,
             /*is_bopa=*/false);
     }
-    rpu_launch_all_reduce_sum_residual_kernel(
+    qwen35_lang_source::all_reduce(
         addr(0, "oproj"),
         (wall_action_mode_ && !wall_prereduce_gate)
             ? addr(0, "zero_resid") : addr(0, "residual1"),
         addr(0, "residual2"), seq_len, h,
-        tp, NUM_CORES);
+        tp, NUM_CORES, action_mode_);
     if (wall_action_mode_ && !wall_prereduce_gate) {
         apply_wall_residual_gate(
             addr(0, "residual2"), addr(0, "residual1"), chunk);
@@ -1237,10 +1244,12 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     }
     rpu_launch_ddr_scatter_spm_dma(lw.gdn_dt_bias.data_ptr<c10::Half>(), 8, 16, D("gdn_dt"), nc);
     if (initial_prefill_chunk) {
-        rpu_launch_fill_spm_kernel(
-            D("gdn_state"), Hc * Dk * Dv, c10::Half(0.0f), nc);
-        rpu_launch_fill_spm_kernel(
-            D("gdn_cs"), Kc * lconv, c10::Half(0.0f), nc);
+        qwen35_lang_source::fill(
+            D("gdn_state"), Hc * Dk * Dv, c10::Half(0.0f), nc,
+            /*prefill=*/!decode, action_mode_);
+        qwen35_lang_source::fill(
+            D("gdn_cs"), Kc * lconv, c10::Half(0.0f), nc,
+            /*prefill=*/!decode, action_mode_);
     } else {
         rpu_launch_ddr_scatter_spm_dma_mutable(
             &gdn_state_live_addr_[layer_idx], 0, Hc * Dk * Dv,
@@ -1272,9 +1281,15 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         const uint32_t cs_q = D("gdn_cs");
         const uint32_t cs_k = D("gdn_cs") + (uint32_t)(Kc * lkey * 2);
         const uint32_t cs_v = D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2);
-        rpu_launch_fla_conv1d_spm_kernel(cs_q, D("gdn_q"), lw.gdn_conv_q_w.data_ptr<c10::Half>(), 1, lkey, Kc, nc);
-        rpu_launch_fla_conv1d_spm_kernel(cs_k, D("gdn_k"), lw.gdn_conv_k_w.data_ptr<c10::Half>(), 1, lkey, Kc, nc);
-        rpu_launch_fla_conv1d_spm_kernel(cs_v, D("gdn_v"), lw.gdn_conv_v_w.data_ptr<c10::Half>(), 1, lval, Kc, nc);
+        qwen35_lang_source::conv_step(
+            cs_q, D("gdn_q"), lw.gdn_conv_q_w, 1, lkey, Kc, nc,
+            action_mode_);
+        qwen35_lang_source::conv_step(
+            cs_k, D("gdn_k"), lw.gdn_conv_k_w, 1, lkey, Kc, nc,
+            action_mode_);
+        qwen35_lang_source::conv_step(
+            cs_v, D("gdn_v"), lw.gdn_conv_v_w, 1, lval, Kc, nc,
+            action_mode_);
         rpu_launch_eltwise_unary_spm_kernel(cs_q + (uint32_t)((Kc - 1) * lkey * 2), D("gdn_qa"), lkey, ValuOpType::SILU, false, nc);
         rpu_launch_eltwise_unary_spm_kernel(cs_k + (uint32_t)((Kc - 1) * lkey * 2), D("gdn_ka"), lkey, ValuOpType::SILU, false, nc);
         rpu_launch_eltwise_unary_spm_kernel(cs_v + (uint32_t)((Kc - 1) * lval * 2), D("gdn_va"), lval, ValuOpType::SILU, false, nc);
@@ -1335,9 +1350,15 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         const uint32_t cs_q = D("gdn_cs");
         const uint32_t cs_k = D("gdn_cs") + (uint32_t)(Kc * lkey * 2);
         const uint32_t cs_v = D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2);
-        rpu_launch_fla_conv1d_spm_kernel(cs_q, D("gdn_c_q_pad") + qx, lw.gdn_conv_q_w.data_ptr<c10::Half>(), 1, lkey, Kc, nc);
-        rpu_launch_fla_conv1d_spm_kernel(cs_k, D("gdn_c_k_pad") + qx, lw.gdn_conv_k_w.data_ptr<c10::Half>(), 1, lkey, Kc, nc);
-        rpu_launch_fla_conv1d_spm_kernel(cs_v, D("gdn_c_v_pad") + vx, lw.gdn_conv_v_w.data_ptr<c10::Half>(), 1, lval, Kc, nc);
+        qwen35_lang_source::conv_step(
+            cs_q, D("gdn_c_q_pad") + qx, lw.gdn_conv_q_w,
+            1, lkey, Kc, nc, action_mode_);
+        qwen35_lang_source::conv_step(
+            cs_k, D("gdn_c_k_pad") + qx, lw.gdn_conv_k_w,
+            1, lkey, Kc, nc, action_mode_);
+        qwen35_lang_source::conv_step(
+            cs_v, D("gdn_c_v_pad") + vx, lw.gdn_conv_v_w,
+            1, lval, Kc, nc, action_mode_);
         rpu_launch_eltwise_unary_spm_kernel(cs_q + (uint32_t)((Kc - 1) * lkey * 2), D("gdn_c_query"), lkey, ValuOpType::SILU, false, nc);
         rpu_launch_eltwise_unary_spm_kernel(cs_k + (uint32_t)((Kc - 1) * lkey * 2), D("gdn_c_key"),   lkey, ValuOpType::SILU, false, nc);
         rpu_launch_eltwise_unary_spm_kernel(cs_v + (uint32_t)((Kc - 1) * lval * 2), D("gdn_c_value"), lval, ValuOpType::SILU, false, nc);
@@ -1382,9 +1403,19 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         // cso (new conv carry = last hist inputs; only the top segment stores it) is written
         // straight into gdn_cs at the same path-major offsets decode uses → the shared tail's
         // gdn_cs→cache scatter carries it to the next chunk / decode step.
-        rpu_launch_fla_conv1d_prefill_spm_kernel(D("gdn_c_q_pad"), D("gdn_cs"),                               D("gdn_c_q_halo"), lw.gdn_conv_q_w.data_ptr<c10::Half>(), 1, lkey, Kc, Lv, nc);
-        rpu_launch_fla_conv1d_prefill_spm_kernel(D("gdn_c_k_pad"), D("gdn_cs") + (uint32_t)(Kc * lkey * 2),     D("gdn_c_k_halo"), lw.gdn_conv_k_w.data_ptr<c10::Half>(), 1, lkey, Kc, Lv, nc);
-        rpu_launch_fla_conv1d_prefill_spm_kernel(D("gdn_c_v_pad"), D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2), D("gdn_c_v_halo"), lw.gdn_conv_v_w.data_ptr<c10::Half>(), 1, lval, Kc, Lv, nc);
+        qwen35_lang_source::conv_prefill(
+            D("gdn_c_q_pad"), D("gdn_cs"), D("gdn_c_q_halo"),
+            lw.gdn_conv_q_w, 1, lkey, Kc, Lv, nc, action_mode_);
+        qwen35_lang_source::conv_prefill(
+            D("gdn_c_k_pad"),
+            D("gdn_cs") + (uint32_t)(Kc * lkey * 2),
+            D("gdn_c_k_halo"), lw.gdn_conv_k_w, 1, lkey, Kc, Lv, nc,
+            action_mode_);
+        qwen35_lang_source::conv_prefill(
+            D("gdn_c_v_pad"),
+            D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2),
+            D("gdn_c_v_halo"), lw.gdn_conv_v_w, 1, lval, Kc, Lv, nc,
+            action_mode_);
         rpu_launch_eltwise_unary_spm_kernel(D("gdn_c_q_pad") + qx, D("gdn_c_query"), L * lkey, ValuOpType::SILU, false, nc);
         rpu_launch_eltwise_unary_spm_kernel(D("gdn_c_k_pad") + qx, D("gdn_c_key"),   L * lkey, ValuOpType::SILU, false, nc);
         rpu_launch_eltwise_unary_spm_kernel(D("gdn_c_v_pad") + vx, D("gdn_c_value"), L * lval, ValuOpType::SILU, false, nc);
@@ -1441,21 +1472,21 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         const int64_t np = std::min(L - 1, kGdnPrefillPaddingCap);
         TORCH_CHECK(L - Lv <= np,
                     "GDN prefill padding exceeds its declared guard rows");
-        rpu_launch_fill_spm_kernel(
+        qwen35_lang_source::fill(
             rq + (uint32_t)(Lv * Hc * Dk * 2),
-            np * Hc * Dk, c10::Half(0.0f), nc);
-        rpu_launch_fill_spm_kernel(
+            np * Hc * Dk, c10::Half(0.0f), nc, true, action_mode_);
+        qwen35_lang_source::fill(
             rk + (uint32_t)(Lv * Hc * Dk * 2),
-            np * Hc * Dk, c10::Half(0.0f), nc);
-        rpu_launch_fill_spm_kernel(
+            np * Hc * Dk, c10::Half(0.0f), nc, true, action_mode_);
+        qwen35_lang_source::fill(
             a_v + (uint32_t)(Lv * lval * 2),
-            np * lval, c10::Half(0.0f), nc);
-        rpu_launch_fill_spm_kernel(
+            np * lval, c10::Half(0.0f), nc, true, action_mode_);
+        qwen35_lang_source::fill(
             D("gdn_c_beta") + (uint32_t)(Lv * vg_c * 2),
-            np * vg_c, c10::Half(0.0f), nc);
-        rpu_launch_fill_spm_kernel(
+            np * vg_c, c10::Half(0.0f), nc, true, action_mode_);
+        qwen35_lang_source::fill(
             D("gdn_c_g") + (uint32_t)(Lv * vg_c * 2),
-            np * vg_c, c10::Half(0.0f), nc);
+            np * vg_c, c10::Half(0.0f), nc, true, action_mode_);
     }
 
     // ===== Phase 4: CHUNK CORE (M-gen) — N-major [N,Hc,C,*] =====
@@ -1481,22 +1512,33 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     rpu_launch_eltwise_binary_scalar_spm_kernel(D("gdn_c_q_h"), c10::Half(qk_scale), D("gdn_c_q_h"), HL * Dk, ValuOpType::MUL);
     rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(D("gdn_c_beta_h"), D("gdn_c_k_h"), D("gdn_c_kbeta"), HL, Dk, c10::Half(1.0f), ValuOpType::MUL, false);
     rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(D("gdn_c_beta_h"), D("gdn_c_v_h"), D("gdn_c_vbeta"), HL, Dv, c10::Half(1.0f), ValuOpType::MUL, false);
-    rpu_launch_cumsum_spm_kernel(D("gdn_c_g_h"), D("gdn_c_gcumsum"), D("gdn_c_ws"), HN, C, nc);
-    rpu_launch_fill_spm_kernel(D("gdn_c_decay"), HN * CC, c10::Half(0.0f), nc);
+    qwen35_lang_source::cumsum(
+        D("gdn_c_g_h"), D("gdn_c_gcumsum"), D("gdn_c_ws"), HN, C,
+        nc, action_mode_);
+    qwen35_lang_source::fill(
+        D("gdn_c_decay"), HN * CC, c10::Half(0.0f), nc, true,
+        action_mode_);
     rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(D("gdn_c_gcumsum"), D("gdn_c_decay"), D("gdn_c_decay"), HN * C, C, c10::Half(1.0f), ValuOpType::ADD, false);
     rpu_launch_eltwise_binary_Bx1xC_BxNxC_spm_kernel(D("gdn_c_gcumsum"), D("gdn_c_decay"), D("gdn_c_decay"), HN, C, C, c10::Half(1.0f), ValuOpType::SUB, true);
     rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(D("gdn_c_tril"), D("gdn_c_decay"), D("gdn_c_decay"), HN, CC, c10::Half(1.0f), ValuOpType::MUL, false);
     rpu_launch_eltwise_unary_spm_kernel(D("gdn_c_decay"), D("gdn_c_decay"), HN * CC, ValuOpType::EXP, false, nc);
     rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(D("gdn_c_tril"), D("gdn_c_decay"), D("gdn_c_decay"), HN, CC, c10::Half(1.0f), ValuOpType::MUL, false);
-    rpu_launch_bmm_spm_kernel(D("gdn_c_kbeta"), D("gdn_c_k_h"), D("gdn_c_attn"), C, C, Dk, HN, nc, BmmMode::RowByRow);
+    qwen35_lang_source::bmm(
+        D("gdn_c_kbeta"), D("gdn_c_k_h"), D("gdn_c_attn"), C, C,
+        Dk, HN, nc, BmmMode::RowByRow, action_mode_);
     rpu_launch_eltwise_binary_scalar_spm_kernel(D("gdn_c_attn"), c10::Half(-1.0f), D("gdn_c_attn"), HN * CC, ValuOpType::MUL);
     rpu_launch_eltwise_binary_spm_kernel(D("gdn_c_attn"), D("gdn_c_decay"), D("gdn_c_attn"), HN * CC, ValuOpType::MUL, c10::Half(1.0f), nc);
     rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(D("gdn_c_strict"), D("gdn_c_attn"), D("gdn_c_attn"), HN, CC, c10::Half(1.0f), ValuOpType::MUL, false);
-    rpu_launch_unit_tril_inv_spm_kernel(D("gdn_c_attn"), D("gdn_c_attn"), HN, nc);
-    rpu_launch_bmm_spm_kernel(D("gdn_c_attn"), D("gdn_c_vbeta"), D("gdn_c_vnew"), C, Dv, C, HN, nc);
+    qwen35_lang_source::unit_tril(
+        D("gdn_c_attn"), D("gdn_c_attn"), HN, nc, action_mode_);
+    qwen35_lang_source::bmm(
+        D("gdn_c_attn"), D("gdn_c_vbeta"), D("gdn_c_vnew"), C, Dv,
+        C, HN, nc, BmmMode::RowByCol, action_mode_);
     rpu_launch_eltwise_unary_spm_kernel(D("gdn_c_gcumsum"), D("gdn_c_gexp"), HL, ValuOpType::EXP, false, nc);
     rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(D("gdn_c_gexp"), D("gdn_c_kbeta"), D("gdn_c_kbeta"), HL, Dk, c10::Half(1.0f), ValuOpType::MUL, false);
-    rpu_launch_bmm_spm_kernel(D("gdn_c_attn"), D("gdn_c_kbeta"), D("gdn_c_kcd"), C, Dk, C, HN, nc);
+    qwen35_lang_source::bmm(
+        D("gdn_c_attn"), D("gdn_c_kbeta"), D("gdn_c_kcd"), C, Dk,
+        C, HN, nc, BmmMode::RowByCol, action_mode_);
 
     // ===== Phase 5: per-chunk recurrent loop. gdn_state [Hc,Dk,Dv] carried across i. =====
     // N-major layout ([N,Hc,C,*]) makes each sub-chunk i a CONTIGUOUS [Hc,C,*] block, so the
@@ -1515,13 +1557,21 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         const uint32_t a_gc    = D("gdn_c_gcumsum") + (uint32_t)(i * Hc * C * 2);
         const uint32_t a_gexpc = D("gdn_c_gexp")    + (uint32_t)(i * Hc * C * 2);
         const uint32_t a_outc  = D("gdn_c_coreout") + (uint32_t)(i * Hc * C * Dv * 2);
-        rpu_launch_bmm_spm_kernel(a_qc, a_kc, D("gdn_c_attnc"), C, C, Dk, Hc, nc, BmmMode::RowByRow);
+        qwen35_lang_source::bmm(
+            a_qc, a_kc, D("gdn_c_attnc"), C, C, Dk, Hc, nc,
+            BmmMode::RowByRow, action_mode_);
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_c_attnc"), a_decc, D("gdn_c_attnc"), Hc * C * C, ValuOpType::MUL, c10::Half(1.0f), nc);
-        rpu_launch_bmm_spm_kernel(a_kcdc, D("gdn_state"), a_outc, C, Dv, Dk, Hc, nc);
+        qwen35_lang_source::bmm(
+            a_kcdc, D("gdn_state"), a_outc, C, Dv, Dk, Hc, nc,
+            BmmMode::RowByCol, action_mode_);
         rpu_launch_eltwise_binary_spm_kernel(a_vc, a_outc, a_vc, Hc * C * Dv, ValuOpType::SUB, c10::Half(1.0f), nc);
         rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(a_gexpc, a_qc, a_qc, Hc * C, Dk, c10::Half(1.0f), ValuOpType::MUL, false);
-        rpu_launch_bmm_spm_kernel(a_qc, D("gdn_state"), a_outc, C, Dv, Dk, Hc, nc);
-        rpu_launch_bmm_spm_kernel(D("gdn_c_attnc"), a_vc, D("gdn_c_recout"), C, Dv, C, Hc, nc);
+        qwen35_lang_source::bmm(
+            a_qc, D("gdn_state"), a_outc, C, Dv, Dk, Hc, nc,
+            BmmMode::RowByCol, action_mode_);
+        qwen35_lang_source::bmm(
+            D("gdn_c_attnc"), a_vc, D("gdn_c_recout"), C, Dv, C,
+            Hc, nc, BmmMode::RowByCol, action_mode_);
         rpu_launch_eltwise_binary_spm_kernel(a_outc, D("gdn_c_recout"), a_outc, Hc * C * Dv, ValuOpType::ADD, c10::Half(1.0f), nc);
         slice_pc(a_gexpc, D("gdn_c_glast"), sh_gl, sl_gl, bC);
         rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(D("gdn_c_glast"), D("gdn_state"), D("gdn_state"), Hc, Dk * Dv, c10::Half(1.0f), ValuOpType::MUL, false);
@@ -1529,7 +1579,9 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(D("gdn_c_glast"), a_gc, a_gexpc, Hc, C, c10::Half(1.0f), ValuOpType::SUB, false);
         rpu_launch_eltwise_unary_spm_kernel(a_gexpc, a_gexpc, Hc * C, ValuOpType::EXP, false, nc);
         rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(a_gexpc, a_kc, a_kc, Hc * C, Dk, c10::Half(1.0f), ValuOpType::MUL, false);
-        rpu_launch_bmm_spm_kernel(a_kc, a_vc, D("gdn_c_recstate"), Dk, Dv, C, Hc, nc, BmmMode::ColByCol);
+        qwen35_lang_source::bmm(
+            a_kc, a_vc, D("gdn_c_recstate"), Dk, Dv, C, Hc, nc,
+            BmmMode::ColByCol, action_mode_);
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_state"), D("gdn_c_recstate"), D("gdn_state"), Hc * Dk * Dv, ValuOpType::ADD, c10::Half(1.0f), nc);
         // a_outc == gdn_c_coreout[i] (written in place above) — no insert needed.
     }
@@ -1553,12 +1605,21 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     const uint32_t gated_buf = decode ? D("gdn_gated") : D("gdn_c_gated");
     const uint32_t z_buf     = decode ? D("gdn_z")     : D("gdn_c_z");
     const uint32_t m_buf     = decode ? D("gdn_m")     : D("gdn_c_m");
-    rpu_launch_rmsnorm_spm_kernel(out_buf, gated_buf, D("gdn_normw"), L * Hc, Dv, 1e-6);
+    qwen35_lang_source::rmsnorm(
+        out_buf, gated_buf, D("gdn_normw"), L * Hc, Dv, 1e-6,
+        action_mode_);
     // gate = silu(z) · normed as TWO SEPARATE ops (EltwiseUnary silu(z) in place
     // followed by EltwiseBinary mul). The fused llama_silu_mul operator applies
     // SILU to the other operand and therefore does not implement this contract.
-    rpu_launch_eltwise_unary_spm_kernel(z_buf, z_buf, L * lval, ValuOpType::SILU, false, nc);
-    rpu_launch_eltwise_binary_spm_kernel(z_buf, gated_buf, gated_buf, L * lval, ValuOpType::MUL, c10::Half(1.0f), nc);
+    if (!qwen35_lang_source::silu_mul(
+            z_buf, gated_buf, gated_buf, L * lval, L, nc,
+            action_mode_)) {
+        rpu_launch_eltwise_unary_spm_kernel(
+            z_buf, z_buf, L * lval, ValuOpType::SILU, false, nc);
+        rpu_launch_eltwise_binary_spm_kernel(
+            z_buf, gated_buf, gated_buf, L * lval, ValuOpType::MUL,
+            c10::Half(1.0f), nc);
+    }
     // out_proj (row-parallel): gated [L,value_dim] @ gdn_out_w → per-core partial m [L,hidden].
     // FULL K = value_dim (launcher splits local_k = value_dim/tp). See [[emitter-local-vs-graphop-full-dims]].
     launch_linear(gated_buf, lw.gdn_out_w, m_buf, L, hidden, value_dim, 0, nc);
@@ -1568,9 +1629,9 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     rpu_launch_spm_scatter_ddr_dma_mutable(D("gdn_state"), &gdn_state_live_addr_[layer_idx], 0, Hc * Dk * Dv, Hc * Dk * Dv * 2, nc);
     rpu_launch_spm_scatter_ddr_dma_mutable(D("gdn_cs"),    &conv_state_live_addr_[layer_idx], 0, Kc * lconv,    Kc * lconv * 2,    nc);
     // AllReduce the out_proj partials + h_in residual → post-mixer stream (== HF `mixer_out`).
-    rpu_launch_all_reduce_sum_residual_kernel(
+    qwen35_lang_source::all_reduce(
         m_buf, addr(0, "residual1"),
-        D("residual2"), L, hidden);
+        D("residual2"), L, hidden, nc, NUM_CORES, action_mode_);
     return;
 }
 
@@ -1585,6 +1646,49 @@ at::Tensor* Qwen3_5Model::conv_state_for_layer(int layer_idx) {
     if (!conv_states_ || layer_idx < 0 ||
         layer_idx >= static_cast<int>(conv_states_->size())) return nullptr;
     return &(*conv_states_)[layer_idx];
+}
+
+void Qwen3_5Model::emit_lang_mlp_pipeline(
+    const at::Tensor& gate_w, const at::Tensor& up_w,
+    const at::Tensor& down_w, int64_t seq_len) {
+    const int64_t h = hidden_size();
+    const int64_t intermediate = intermediate_size();
+    const int64_t local_elements =
+        seq_len * (intermediate / NUM_CORES);
+    const bool source_silu = use_silu_ &&
+        qwen35_lang_source::silu_selected(seq_len, action_mode_);
+
+    // Gate/up remain on the established unpacked GEMMs in this stage. The
+    // source GateUp entry has a packed output and is intentionally excluded.
+    launch_linear(
+        addr(0, "residual1"), gate_w, addr(0, "gate"),
+        seq_len, intermediate, h, /*partition=*/1, NUM_CORES);
+    if (use_silu_ && !source_silu) {
+        rpu_launch_eltwise_unary_spm_kernel(
+            addr(0, "gate"), addr(0, "gate"), local_elements,
+            ValuOpType::SILU);
+    }
+    launch_linear(
+        addr(0, "residual1"), up_w, addr(0, "up"),
+        seq_len, intermediate, h, /*partition=*/1, NUM_CORES);
+    if (source_silu) {
+        TORCH_CHECK(qwen35_lang_source::silu_mul(
+                        addr(0, "gate"), addr(0, "up"), addr(0, "gate"),
+                        local_elements, seq_len, NUM_CORES, action_mode_),
+                    "selected Wall language SiLU-mul profile did not dispatch");
+    } else {
+        rpu_launch_eltwise_binary_spm_kernel(
+            addr(0, "gate"), addr(0, "up"), addr(0, "gate"),
+            local_elements, ValuOpType::MUL, c10::Half(1.0));
+    }
+
+    // launch_linear selects only the layout-compatible LangDown entry here.
+    launch_linear(
+        addr(0, "gate"), down_w, addr(0, "down"),
+        seq_len, h, intermediate, /*partition=*/0, NUM_CORES);
+    qwen35_lang_source::all_reduce(
+        addr(0, "down"), addr(0, "residual2"), addr(0, "residual1"),
+        seq_len, h, NUM_CORES, NUM_CORES, action_mode_);
 }
 
 // Post-mixer layer tail, shared by full-attn and GDN (HF: residual add is fused into
@@ -1602,13 +1706,17 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
         apply_adaptive_norm(
             addr(0, "input_norm"), addr(0, "residual1"), chunk);
     } else {
-        rpu_launch_rmsnorm_spm_kernel(
+        qwen35_lang_source::rmsnorm(
             addr(0, "input_norm"), addr(0, "residual1"),
-            layer_addr(layer_idx, 0, "post_norm_w"), seq_len, h, eps_);
+            layer_addr(layer_idx, 0, "post_norm_w"), seq_len, h, eps_,
+            action_mode_);
     }
     // MLP (SwiGLU) + reduce + residual → residual1.
     if (wall_action_mode_) {
         emit_wall_mlp_pipeline(lw.gate_w, lw.up_w, lw.down_w, chunk);
+    } else if (qwen35_lang_source::base_enabled(action_mode_) &&
+               qwen35_lang_source::prefill_rows(seq_len)) {
+        emit_lang_mlp_pipeline(lw.gate_w, lw.up_w, lw.down_w, seq_len);
     } else {
         emit_mlp_pipeline(lw.gate_w, lw.up_w, lw.down_w, seq_len,
                           use_silu_ ? ActivationKind::SILU : ActivationKind::NONE,
@@ -1641,9 +1749,9 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
             apply_adaptive_norm(
                 addr(0, "residual1"), addr(0, "residual1"), chunk);
         } else {
-            rpu_launch_rmsnorm_spm_kernel(
+            qwen35_lang_source::rmsnorm(
                 addr(0, "residual1"), addr(0, "residual1"),
-                addr(0, "final_norm_w"), seq_len, h, eps_);
+                addr(0, "final_norm_w"), seq_len, h, eps_, action_mode_);
         }
     }
     // Export the post-layer residual stream at physical prefill length. For

@@ -1,0 +1,368 @@
+#pragma once
+
+// Model-local source dispatch for the bounded Wall Qwen3.5 language prefill.
+//
+// This seam deliberately contains only operators whose source ABI consumes the
+// buffers and weight layouts already owned by Qwen3_5Model.  Packed projection,
+// RoPE-table, KV-cache, and Attention candidates belong to later integration
+// stages and must not be added here without their storage/lifecycle bridges.
+#include "rpu_source_ops.h"
+#include "rpu_ops.h"
+#include "rpu_eltwise.h"
+
+#ifdef RPU_HAS_SOURCE_LANG
+#include <rpu_ops/conv_abi.hpp>
+#include <rpu_ops/kernel_abi.hpp>
+#include <rpu_ops/vision_aux_abi.hpp>
+#endif
+
+#include <array>
+#include <cstdint>
+#include <string>
+
+namespace qwen35_lang_source {
+
+inline bool base_enabled(bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    return !action_mode && rpu_source_ops::configuration().lang;
+#else
+    (void)action_mode;
+    return false;
+#endif
+}
+
+inline bool prefill_rows(int64_t rows) {
+    return rows >= 64 && rows <= 384 && rows % 64 == 0;
+}
+
+#ifdef RPU_HAS_SOURCE_LANG
+inline bool selected(rpu_source_ops::LangOp op, bool action_mode) {
+    const auto& source = rpu_source_ops::configuration();
+    return !action_mode && source.lang && source.lang_ops.selected(op);
+}
+#endif
+
+#ifdef RPU_HAS_SOURCE_LANG
+namespace abi = rpu_ops::abi;
+
+inline std::uint32_t offset(std::uint32_t address) {
+    return abi::local_spm_offset(address);
+}
+
+inline std::uint64_t ddr(const at::Tensor& tensor, const char* operation) {
+    TORCH_CHECK(tensor.defined() &&
+                    tensor.device().type() == at::kPrivateUse1 &&
+                    tensor.scalar_type() == at::kHalf &&
+                    tensor.is_contiguous(),
+                "Wall language source ", operation,
+                " requires a contiguous FP16 RPU weight");
+    const auto address =
+        ::rhino_lkn::RpuGetDevAddr(tensor.data_ptr<c10::Half>());
+    TORCH_CHECK(address != 0 && address % 256 == 0,
+                "Wall language source ", operation,
+                " requires a nonzero 256-byte-aligned DDR weight");
+    return address;
+}
+
+inline void launch(abi::LaunchPlan plan, const char* operation) {
+    TORCH_CHECK(abi::version == 7,
+                "Wall language source integration requires rpu_ops ABI 7");
+    TORCH_CHECK(plan.cores == 8,
+                "Wall language source ", operation,
+                " requires an eight-core launch plan");
+    const std::string kernel_name = abi::name(plan.entry);
+    auto* kernel = GET_KERNEL(kernel_name);
+    TORCH_CHECK(kernel != nullptr,
+                "Wall language source program is unavailable for ",
+                operation, ": ", kernel_name);
+    TORCH_CHECK(abi::apply(*kernel, plan) == 0,
+                "Wall language source parameter binding failed for ",
+                operation);
+    auto* queue = GET_QUEUE(8);
+    queue->set_broadcast_mode(true);
+    queue->enqueu_kernel(
+        *kernel, {plan.grid[0], plan.grid[1], plan.grid[2]},
+        {0, 1, 2, 3, 4, 5, 6, 7});
+}
+#endif
+
+// Return true only when this exact linear was emitted through the source ABI.
+// Gate/up and every packed projection intentionally fall through.
+inline bool linear(const at::Tensor& weight, std::uint32_t input,
+                   std::uint32_t output, int64_t rows, int64_t n, int64_t k,
+                   int partition, int cores, std::uint32_t bias,
+                   bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    if (!base_enabled(action_mode) || !prefill_rows(rows)) {
+        return false;
+    }
+    abi::Entry entry;
+    std::uint64_t expected_elements = 0;
+    const char* operation = nullptr;
+    if (selected(rpu_source_ops::LangOp::O, action_mode) &&
+        partition == 0 && n == 2048 && k == 2048) {
+        entry = abi::Entry::LangO;
+        expected_elements = 2048ULL * 2048ULL;
+        operation = "O projection";
+    } else if (selected(rpu_source_ops::LangOp::Down, action_mode) &&
+               partition == 0 && n == 2048 && k == 6144) {
+        entry = abi::Entry::LangDown;
+        expected_elements = 2048ULL * 6144ULL;
+        operation = "down projection";
+    } else {
+        return false;
+    }
+    TORCH_CHECK(cores == 8 && bias == 0,
+                "selected Wall language ", operation,
+                " requires eight cores and no bias");
+    TORCH_CHECK(static_cast<std::uint64_t>(weight.numel()) == expected_elements,
+                "Wall language source ", operation,
+                " weight element count mismatch: expected ",
+                expected_elements, ", got ", weight.numel());
+    launch(abi::lang_gemm({
+               entry,
+               std::array<std::uint32_t, 6>{offset(output), 0, 0, 0, 0, 0},
+               offset(input), static_cast<std::uint32_t>(rows),
+               ddr(weight, operation)}),
+           operation);
+    return true;
+#else
+    (void)weight; (void)input; (void)output; (void)rows; (void)n; (void)k;
+    (void)partition; (void)cores; (void)bias; (void)action_mode;
+    return false;
+#endif
+}
+
+inline void rmsnorm(std::uint32_t input, std::uint32_t output,
+                    std::uint32_t weight, int64_t rows, int64_t cols,
+                    double epsilon, bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    const bool exact_shape =
+        (cols == 2048 && prefill_rows(rows)) ||
+        (cols == 256 && prefill_rows(rows)) ||
+        (cols == 128 && rows >= 128 && rows <= 768 && rows % 128 == 0);
+    if (selected(rpu_source_ops::LangOp::RmsNorm, action_mode) && exact_shape) {
+        launch(abi::rmsnorm_f16({
+                   offset(output), offset(input), offset(weight),
+                   static_cast<std::uint32_t>(rows),
+                   static_cast<std::uint32_t>(cols),
+                   static_cast<float>(epsilon)}),
+               "RMSNorm");
+        return;
+    }
+#endif
+    rpu_launch_rmsnorm_spm_kernel(
+        input, output, weight, rows, cols, epsilon);
+}
+
+inline void all_reduce(std::uint32_t input, std::uint32_t residual,
+                       std::uint32_t output, int64_t rows, int64_t cols,
+                       int input_cores, int output_cores, bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    if (selected(rpu_source_ops::LangOp::AllReduce, action_mode) &&
+        prefill_rows(rows) && cols == 2048) {
+        TORCH_CHECK(input_cores == 8 && output_cores == 8,
+                    "selected Wall language all-reduce requires TP8 input "
+                    "and output");
+        launch(abi::all_reduce_residual({
+                   offset(output), offset(input), offset(residual),
+                   static_cast<std::uint32_t>(rows), 0,
+                   static_cast<unsigned>(cols), true}),
+               "all-reduce residual");
+        return;
+    }
+#endif
+    rpu_launch_all_reduce_sum_residual_kernel(
+        input, residual, output, rows, cols, input_cores, output_cores);
+}
+
+inline void conv_prefill(std::uint32_t pad, std::uint32_t carry,
+                         std::uint32_t halo, const at::Tensor& weight,
+                         int64_t batch, int64_t local_dim,
+                         int64_t kernel_size, int64_t rows, int cores,
+                         bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    // Convolution consumes the real-token length (Lv), not the padded physical
+    // prefix bucket. Lv may be any value in this interval; Lv==1 uses step.
+    const bool exact_shape = batch == 1 && local_dim == 256 &&
+        kernel_size == 4 && rows >= 2 && rows <= 384;
+    if (selected(rpu_source_ops::LangOp::Conv, action_mode) && exact_shape) {
+        TORCH_CHECK(cores == 8,
+                    "selected Wall language prefill convolution requires TP8");
+        TORCH_CHECK(weight.numel() == 8 * 4 * 256,
+                    "Wall language source prefill convolution weight shape "
+                    "must contain 8*4*256 elements");
+        launch(abi::causal_depthwise_conv1d_prefill({
+                   offset(pad), offset(carry), offset(halo),
+                   ddr(weight, "causal depthwise prefill"),
+                   static_cast<unsigned>(rows)}),
+               "causal depthwise prefill");
+        return;
+    }
+#endif
+    rpu_launch_fla_conv1d_prefill_spm_kernel(
+        pad, carry, halo, weight.data_ptr<c10::Half>(), batch, local_dim,
+        kernel_size, rows, cores);
+}
+
+inline void conv_step(std::uint32_t state, std::uint32_t input,
+                      const at::Tensor& weight, int64_t batch,
+                      int64_t local_dim, int64_t kernel_size, int cores,
+                      bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    const bool exact_shape = batch == 1 && local_dim == 256 &&
+        kernel_size == 4;
+    if (selected(rpu_source_ops::LangOp::Conv, action_mode) && exact_shape) {
+        TORCH_CHECK(cores == 8,
+                    "selected Wall language step convolution requires TP8");
+        TORCH_CHECK(weight.numel() == 8 * 4 * 256,
+                    "Wall language source step convolution weight shape "
+                    "must contain 8*4*256 elements");
+        launch(abi::causal_depthwise_conv1d_step({
+                   offset(state), offset(input),
+                   ddr(weight, "causal depthwise step")}),
+               "causal depthwise step");
+        return;
+    }
+#endif
+    rpu_launch_fla_conv1d_spm_kernel(
+        state, input, weight.data_ptr<c10::Half>(), batch, local_dim,
+        kernel_size, cores);
+}
+
+inline void cumsum(std::uint32_t input, std::uint32_t output,
+                   std::uint32_t workspace, int64_t rows, int64_t cols,
+                   int cores, bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    const bool exact_shape = rows >= 2 && rows <= 12 && rows % 2 == 0 &&
+        cols == 64;
+    if (selected(rpu_source_ops::LangOp::Scan, action_mode) && exact_shape) {
+        TORCH_CHECK(cores == 8,
+                    "selected Wall language prefix scan requires TP8");
+        launch(abi::cumsum_fp16({offset(output), offset(input),
+                                 static_cast<std::uint32_t>(rows)}),
+               "GDN prefix scan");
+        return;
+    }
+#endif
+    rpu_launch_cumsum_spm_kernel(
+        input, output, workspace, rows, cols, cores);
+}
+
+inline void unit_tril(std::uint32_t input, std::uint32_t output,
+                      int64_t blocks, int cores, bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    const bool exact_shape = blocks >= 2 && blocks <= 12 &&
+        blocks % 2 == 0;
+    if (selected(rpu_source_ops::LangOp::Tril, action_mode) && exact_shape) {
+        TORCH_CHECK(cores == 8,
+                    "selected Wall language triangular inverse requires TP8");
+        launch(abi::unit_tril_inv_fp16({
+                   offset(output), offset(input),
+                   static_cast<std::uint32_t>(blocks)}),
+               "GDN unit triangular inverse");
+        return;
+    }
+#endif
+    rpu_launch_unit_tril_inv_spm_kernel(input, output, blocks, cores);
+}
+
+inline void bmm(std::uint32_t a, std::uint32_t b, std::uint32_t output,
+                int64_t m, int64_t n, int64_t k, int64_t batch,
+                int cores, BmmMode mode, bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    if (selected(rpu_source_ops::LangOp::Bmm, action_mode) &&
+        batch >= 2 && batch <= 12 && batch % 2 == 0) {
+        const auto orientation =
+            static_cast<abi::BmmOrientation>(static_cast<unsigned>(mode));
+        abi::BmmArgs args{
+            offset(output), offset(a), offset(b),
+            static_cast<std::uint32_t>(m), static_cast<std::uint32_t>(n),
+            static_cast<std::uint32_t>(k),
+            static_cast<std::uint32_t>(batch), orientation};
+        if (m == 64 && n == 64 && k == 128 &&
+            mode == BmmMode::RowByRow) {
+            TORCH_CHECK(cores == 8,
+                        "selected Wall language fixed BMM requires TP8");
+            launch(abi::bmm_fp16_spm_rowrow64(args), "GDN BMM row/row");
+            return;
+        }
+        if (m == 64 && n == 128 && k == 64 &&
+            mode == BmmMode::RowByCol) {
+            TORCH_CHECK(cores == 8,
+                        "selected Wall language fixed BMM requires TP8");
+            launch(abi::bmm_fp16_spm_rowcol64k64(args),
+                   "GDN BMM row/column K64");
+            return;
+        }
+        if (m == 64 && n == 128 && k == 128 && batch == 2 &&
+            mode == BmmMode::RowByCol) {
+            TORCH_CHECK(cores == 8,
+                        "selected Wall language fixed BMM requires TP8");
+            launch(abi::bmm_fp16_spm_rowcol64k128(args),
+                   "GDN BMM row/column K128");
+            return;
+        }
+        if (m == 128 && n == 128 && k == 64 && batch == 2 &&
+            mode == BmmMode::ColByCol) {
+            TORCH_CHECK(cores == 8,
+                        "selected Wall language fixed BMM requires TP8");
+            launch(abi::bmm_fp16_spm_colcol128(args),
+                   "GDN BMM column/column");
+            return;
+        }
+    }
+#endif
+    rpu_launch_bmm_spm_kernel(
+        a, b, output, m, n, k, batch, cores, mode);
+}
+
+inline bool silu_selected(int64_t rows, bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    return selected(rpu_source_ops::LangOp::Silu, action_mode) &&
+        prefill_rows(rows);
+#else
+    (void)rows; (void)action_mode;
+    return false;
+#endif
+}
+
+inline bool silu_mul(std::uint32_t x, std::uint32_t y,
+                     std::uint32_t output, int64_t elements,
+                     int64_t rows, int cores, bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    if (silu_selected(rows, action_mode)) {
+        TORCH_CHECK(elements > 0 && elements <= UINT32_MAX &&
+                        elements % 256 == 0 && cores == 8,
+                    "selected Wall language SiLU-mul requires TP8 and a "
+                    "positive 256-aligned element count");
+        launch(abi::silu_mul({
+                   offset(output), offset(x), offset(y),
+                   static_cast<std::uint32_t>(elements),
+                   static_cast<unsigned>(cores)}),
+               "SiLU multiply");
+        return true;
+    }
+#endif
+    (void)x; (void)y; (void)output; (void)elements; (void)rows;
+    (void)cores; (void)action_mode;
+    return false;
+}
+
+inline void fill(std::uint32_t output, int64_t elements, c10::Half value,
+                 int cores, bool prefill, bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    if (selected(rpu_source_ops::LangOp::Fill, action_mode) && prefill) {
+        TORCH_CHECK(cores == 8 && elements > 0 && elements <= UINT32_MAX,
+                    "selected Wall language fill requires TP8 and a positive "
+                    "32-bit element count");
+        launch(abi::fill({offset(output),
+                          static_cast<std::uint32_t>(elements), value.x}),
+               "GDN fill");
+        return;
+    }
+#endif
+    rpu_launch_fill_spm_kernel(output, elements, value, cores);
+}
+
+}  // namespace qwen35_lang_source

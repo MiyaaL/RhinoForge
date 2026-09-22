@@ -32,7 +32,7 @@ def test_native_gdn_declares_guarded_targets_and_full_workspace():
     assert "TORCH_CHECK(L - Lv <= np" in cpp
     fill = cpp.split("const int64_t np = std::min(L - 1, kGdnPrefillPaddingCap);", 1)[1].split(
         "// ===== Phase 4", 1)[0]
-    assert fill.count("rpu_launch_fill_spm_kernel(") == 5
+    assert fill.count("qwen35_lang_source::fill(") == 5
     assert 'D("gdn_c_decay")' not in fill
     assert ", nc, 0," not in fill
 
