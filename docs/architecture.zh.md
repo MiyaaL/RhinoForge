@@ -31,18 +31,19 @@ kernel 名称。
 
 ## Runtime 分层
 
-构建时可通过 `rpu_ops_DIR` 可选链接外部 `librpu_ops.so`。当前接入契约为 ABI 6；
-打包的 extension 会记录并在加载时校验 SDK 的 ABI、SONAME、文件哈希以及实际映射的
-动态库身份。进程启动前可用 `RPU_SOURCE_OPS` 从 `gelu`、`layernorm`、`rmsnorm`、
-`vision`、`action_prefix`、`embedding` 中显式选择源码实现，未选择时默认仍使用
+构建时可通过 `rpu_ops_DIR` 可选链接外部 `librpu_ops.so`。CMake 会分别编译所需 host
+接口的 feature probe；打包的 extension 会记录并在加载时校验 SDK 的 ABI、SONAME、
+文件哈希以及实际映射的动态库身份，因此 ABI 升级只有在接口仍匹配时才会通过。
+进程启动前可用 `RPU_SOURCE_OPS` 从 `gelu`、`layernorm`、`rmsnorm`、`vision`、
+`action_prefix`、`embedding`、`causal_cache`、`lang` 中显式选择源码实现，未选择时默认仍使用
 reference，完整 reference 资产及 manifest 始终必需。源码 Program 使用独立缓存名称，
 并沿用框架原有 Graph 记录、持有、克隆和重放路径；库不拥有队列、张量或模型状态。
 选择在进程内固定，切换实现后应使用新进程。
 
 `gelu`、`layernorm` 只替换符合约束的单核 FP16 SPM 调用；LayerNorm 不含 fused skip，
 且输入数值须符合算子库约定。`rmsnorm` 是仅供诊断的八核候选，不支持的调用直接报错，
-避免稳定性测试静默混用 reference。`vision`、`action_prefix`、`embedding` 也要求 ABI 6；
-其中不支持的 source profile 会在 launch 前失败。所有这些 opt-in 都不扩展模型支持范围，
+避免稳定性测试静默混用 reference。`vision`、`action_prefix`、`embedding`、`causal_cache`
+分别要求对应 feature probe 成功；其中不支持的 source profile 会在 launch 前失败。所有这些 opt-in 都不扩展模型支持范围，
 精度、生命周期和性能门槛通过前也不会改变默认选择。
 
 `RPU_SOURCE_OPS=vision` 选择有界 Wall Qwen3.5 FP16 Vision tower 的完整源码路径：
@@ -56,7 +57,7 @@ compute。Adapter 在 weight 转换前校验不可变选择，并持有对齐后
 table 和独立 merger LayerNorm output。复现方法及 release 边界见
 [Vision source 验证](vision_source_integration.md)。
 
-`RPU_SOURCE_OPS=action_prefix` 只替换 Wall Action 的请求前缀准备：ABI 6
+`RPU_SOURCE_OPS=action_prefix` 只替换 Wall Action 的请求前缀准备：
 `copy_physical_prefix_f16` 用一次同步八核 launch 搬运六层 K/V physical cache，并将
 64-row bucket 尾部写零；该操作在 retained Action Graph 之外执行。Action denoise/decoder
 仍由现有 `qwen3_5_wall_action_loop`、`qwen3_5_action_forward` 路径管理 Graph、RoPE、
@@ -67,9 +68,16 @@ Wall 私有 prefill assembly 在 Graph capture 外调用
 `rpu::gather_embedding_padded(vocab, ids, valid_rows, output_rows)`。它只接受准确的
 FP16 `[256277,2048]` vocab、经 CPU 校验的 int32 ID，以及最多 384 行输出。默认路径用
 release `llama_gather_embedding` 搬运有效行并在 SPM 写 bitwise 正零尾部；
-`RPU_SOURCE_OPS=embedding` 则加载独立 ABI 6 `gather_embedding_f16`，在同一源码程序中
+`RPU_SOURCE_OPS=embedding` 则加载 feature-probed `gather_embedding_f16`，在同一源码程序中
 完成 gather 和 padding。两条路径均在同步 kernel/DMA 前后重置 temporary SPM。
 源码程序和本地验证记录仅用于诊断，不能替代资产负责人准入并签名的合并 operator asset。
+
+`RPU_SOURCE_OPS=lang` 建立进程启动时固定的 Wall Qwen3.5 language 候选集合。
+`RPU_QWEN35_LANG_SOURCE_OPS` 必须非空并接受严格解析，只加载明确选择的具名 Program；
+空、未知、重复 token，以及同时启用 ordinary QKV 与 compact QKV 都会 fail closed。
+`all` 选择 ordinary-QKV 集合，compact QKV 必须在新的进程中显式启用。native module
+提供冻结 bitmask 和按名称查询。该边界目前只负责加载，不会改写 Qwen3.5 模型 dispatch；
+dispatch 与支持准入仍需独立的精确 profile 修改和 E2E 证据。
 
 ### Python API 与 adapter
 

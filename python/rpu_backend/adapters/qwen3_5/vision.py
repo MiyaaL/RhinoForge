@@ -728,7 +728,7 @@ def _install_qwen3_5_vision_for_rpu_impl(
     )
     if source_vision and (native_selection is None or not native_selection()):
         raise RuntimeError(
-            "Vision source operators require an ABI 6 native build and "
+            "Vision source operators require a feature-compatible native build and "
             "RPU_SOURCE_OPS=vision before import"
         )
     if not source_vision and native_selection is not None and native_selection():

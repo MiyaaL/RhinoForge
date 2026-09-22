@@ -166,10 +166,14 @@ def source_ops_runtime_identity(root, backend):
     required = {'schema', 'abi_version', 'soname', 'sha256', 'path'}
     if set(loaded) != required:
         raise RuntimeError('loader-verified rpu_ops identity has unexpected fields')
+    abi_version = loaded['abi_version']
     if (loaded['schema'] != 'rhinoforge-rpu-ops-identity-v1'
-            or loaded['abi_version'] != 6
-            or loaded['soname'] != 'librpu_ops.so.6'):
-        raise RuntimeError('loader-verified rpu_ops identity is not Vision ABI 6')
+            or not isinstance(abi_version, int)
+            or isinstance(abi_version, bool)
+            or abi_version <= 0
+            or loaded['soname'] != f'librpu_ops.so.{abi_version}'):
+        raise RuntimeError(
+            'loader-verified rpu_ops identity has an invalid ABI/SONAME pair')
     library = Path(loaded['path']).resolve(strict=True)
     if sha256(library) != loaded['sha256']:
         raise RuntimeError('loaded rpu_ops library changed after verified preload')

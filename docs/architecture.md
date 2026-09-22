@@ -34,8 +34,10 @@ kernel names only.
 
 An optional `rpu_ops` SDK supplies source implementations through a host shared
 library, alongside the complete reference asset. Builds locate it with
-`rpu_ops_DIR`; `RPU_SOURCE_OPS` selects the first single-core SPM GELU and
-LayerNorm wrappers explicitly. The default remains reference. Shape, aliasing,
+`rpu_ops_DIR`; `RPU_SOURCE_OPS` explicitly selects source families after CMake
+has compiled a feature probe for each required host interface. The packaged
+identity binds the extension to the matching library ABI, SONAME and hash
+without hard-coding one ABI number. The default remains reference. Shape, aliasing,
 address and core-count guards run before selection; unsupported calls retain
 their existing reference ABI. The separate `rmsnorm` selector is a diagnostic
 eight-core candidate: it requires a capable SDK and rejects unsupported calls,
@@ -49,7 +51,7 @@ documented finite input range. This experimental operator selection does not
 extend the model support profile.
 
 `RPU_SOURCE_OPS=vision` selects the complete source operator path for the bounded
-Wall Qwen3.5 FP16 tower. It requires source ABI 6, eight cores, hidden 1024,
+Wall Qwen3.5 FP16 tower. It requires the probed Vision interfaces, eight cores, hidden 1024,
 merger output 2048, and single-frame even image grids up to 14x14. Three images
 may share one packed call, up to 588 rows. Unsupported source calls fail before
 launch instead of mixing reference operators into the selected Vision graph.
@@ -67,10 +69,20 @@ Graph capture. It accepts only the exact FP16 `[256277,2048]` vocabulary,
 CPU-validated int32 IDs and at most 384 output rows. The default path gathers
 the valid rows with the release `llama_gather_embedding` program and writes
 bitwise positive-zero padding in SPM; `RPU_SOURCE_OPS=embedding` instead loads
-the distinct ABI 6 `gather_embedding_f16` source program, which performs both
+the feature-probed `gather_embedding_f16` source program, which performs both
 operations. Both paths reset temporary SPM before and after the synchronous
 kernel/DMA sequence. The source program and local receipts are diagnostic and
 do not replace a release-owner-admitted combined operator asset.
+
+`RPU_SOURCE_OPS=lang` establishes a process-cold Wall Qwen3.5 language
+candidate set. `RPU_QWEN35_LANG_SOURCE_OPS` is mandatory and strictly parsed;
+it controls the exact named Programs loaded from `rpu_ops`. Empty, unknown and
+duplicate selectors fail closed, as do simultaneous ordinary and compact QKV
+layouts. The `all` shorthand selects the ordinary-QKV set and leaves compact
+QKV for an explicit fresh-process run. The native module exposes the frozen
+selection as a bit mask and per-name query. This loading boundary does not
+reroute Qwen3.5 model execution; dispatch and support admission require their
+own exact-profile changes and E2E evidence.
 
 ## Runtime layers
 

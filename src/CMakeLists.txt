@@ -162,51 +162,80 @@ if(TARGET rpu_ops::rpu_ops)
     cmake_push_check_state(RESET)
     set(CMAKE_REQUIRED_LIBRARIES rpu_ops::rpu_ops)
     # Recheck when reconfiguring against another installed SDK prefix.
-    unset(RPU_OPS_HAS_VISION_ABI6 CACHE)
-    unset(RPU_OPS_HAS_ACTION_PREFIX_ABI6 CACHE)
-    unset(RPU_OPS_HAS_EMBEDDING_ABI6 CACHE)
-    unset(RPU_OPS_HAS_CAUSAL_CACHE_ABI6 CACHE)
+    unset(RPU_OPS_HAS_VISION_FEATURES CACHE)
+    unset(RPU_OPS_HAS_ACTION_PREFIX_FEATURES CACHE)
+    unset(RPU_OPS_HAS_EMBEDDING_FEATURES CACHE)
+    unset(RPU_OPS_HAS_CAUSAL_CACHE_FEATURES CACHE)
+    unset(RPU_OPS_HAS_LANG_FEATURES CACHE)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/attention_abi.hpp>
 #include <rpu_ops/vision_projection.hpp>
 #include <rpu_ops/vision_aux_abi.hpp>
-static_assert(rpu_ops::abi::version == 6);
-int main() { return 0; }" RPU_OPS_HAS_VISION_ABI6)
+int main() {
+  auto gemm = &rpu_ops::abi::vision_gemm;
+  auto projection = &rpu_ops::abi::vision_projection;
+  auto add = &rpu_ops::abi::vision_add;
+  auto cache = &rpu_ops::abi::cache_insert;
+  return gemm && projection && add && cache ? 0 : 1;
+}" RPU_OPS_HAS_VISION_FEATURES)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
-static_assert(rpu_ops::abi::version == 6);
 int main() {
   rpu_ops::abi::CopyPhysicalPrefixF16Args args{};
   return args.layers.size() == rpu_ops::abi::wall_action_full_attention_layers &&
          rpu_ops::abi::Entry::CopyPhysicalPrefixF16 ==
              rpu_ops::abi::Entry::CopyPhysicalPrefixF16 ? 0 : 1;
-}" RPU_OPS_HAS_ACTION_PREFIX_ABI6)
+}" RPU_OPS_HAS_ACTION_PREFIX_FEATURES)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
-static_assert(rpu_ops::abi::version == 6);
 int main() {
   rpu_ops::abi::GatherEmbeddingF16Args args{};
   auto plan = rpu_ops::abi::gather_embedding_f16(args);
   return plan.entry == rpu_ops::abi::Entry::GatherEmbeddingF16 ? 0 : 1;
-}" RPU_OPS_HAS_EMBEDDING_ABI6)
+}" RPU_OPS_HAS_EMBEDDING_FEATURES)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/causal_attention_abi.hpp>
-static_assert(rpu_ops::abi::version == 6);
 int main() {
   const auto plan = rpu_ops::abi::causal_cache_insert(
       {0, 384, 0, 0x100000, false});
   return plan.register_count == 6 && plan.cores == 8 ? 0 : 1;
-}" RPU_OPS_HAS_CAUSAL_CACHE_ABI6)
+}" RPU_OPS_HAS_CAUSAL_CACHE_FEATURES)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+#include <rpu_ops/causal_attention_abi.hpp>
+#include <rpu_ops/conv_abi.hpp>
+int main() {
+  using rpu_ops::abi::Entry;
+  const Entry entries[] = {
+      Entry::RMSNormF16, Entry::LangQkv, Entry::LangQkvZba,
+      Entry::TpQkvCompactF16, Entry::QkvExpandKvF16, Entry::LangGateUp,
+      Entry::LangO, Entry::LangDown, Entry::CausalDepthwiseConvPrefill,
+      Entry::CausalDepthwiseConvStep, Entry::CumsumFp16,
+      Entry::UnitTrilInvFp16, Entry::BmmFp16Spm,
+      Entry::BmmFp16SpmColCol128, Entry::BmmFp16SpmRowRow64,
+      Entry::BmmFp16SpmRowCol64K64, Entry::BmmFp16SpmRowCol64K128,
+      Entry::AllReduceResidual, Entry::Fill, Entry::Rope,
+      Entry::KcacheInsertD256, Entry::VcacheInsertD256,
+      Entry::CausalSdpaD256, Entry::CausalSdpaPrefixSpmD256,
+      Entry::VcacheInsertStagedD256, Entry::SiluMulFp16};
+  auto conv = &rpu_ops::abi::causal_depthwise_conv1d_prefill;
+  auto cache = &rpu_ops::abi::causal_cache_insert;
+  auto resident = &rpu_ops::abi::causal_sdpa_prefix_spm;
+  return rpu_ops::abi::name(entries[0]) && conv && cache && resident ? 0 : 1;
+}" RPU_OPS_HAS_LANG_FEATURES)
     cmake_pop_check_state()
-    if(RPU_OPS_HAS_VISION_ABI6)
+    if(RPU_OPS_HAS_VISION_FEATURES)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_VISION=1)
     endif()
-    if(RPU_OPS_HAS_ACTION_PREFIX_ABI6)
+    if(RPU_OPS_HAS_ACTION_PREFIX_FEATURES)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_ACTION_PREFIX=1)
     endif()
-    if(RPU_OPS_HAS_EMBEDDING_ABI6)
+    if(RPU_OPS_HAS_EMBEDDING_FEATURES)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_EMBEDDING=1)
     endif()
-    if(RPU_OPS_HAS_CAUSAL_CACHE_ABI6)
+    if(RPU_OPS_HAS_CAUSAL_CACHE_FEATURES)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_CAUSAL_CACHE=1)
+    endif()
+    if(RPU_OPS_HAS_LANG_FEATURES)
+        target_compile_definitions(rpu_backend PRIVATE
+            RPU_HAS_SOURCE_LANG=1 RPU_OPS_HAS_RMSNORM=1)
     endif()
 endif()
 option(RPU_BUILD_SOURCE_OPS_GRAPH_TEST "Include the board-only source-library Graph test hook" OFF)

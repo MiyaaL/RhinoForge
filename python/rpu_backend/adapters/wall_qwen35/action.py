@@ -1018,7 +1018,7 @@ def _source_action_prefix_selected() -> bool:
         if selected:
             raise RuntimeError(
                 "RPU_SOURCE_OPS=action_prefix requires a rebuilt RhinoForge "
-                "linked with the Action Prefix ABI 6 rpu_ops SDK"
+                "linked with an Action Prefix-capable rpu_ops SDK"
             )
         return False
     native_selected = bool(query())

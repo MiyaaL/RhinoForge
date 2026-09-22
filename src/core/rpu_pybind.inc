@@ -21,6 +21,19 @@ PYBIND11_MODULE(rpu_backend, m) {
   m.def("_source_causal_cache_enabled", []() {
     return rpu_source_ops::configuration().causal_cache;
   });
+  m.def("_source_lang_enabled", []() {
+    return rpu_source_ops::configuration().lang;
+  });
+  m.def("_source_lang_selection", []() {
+    return rpu_source_ops::configuration().lang_ops.mask;
+  });
+  m.def("_source_lang_selection_mask", []() {
+    return rpu_source_ops::configuration().lang_ops.mask;
+  });
+  m.def("_source_lang_selected", [](const std::string& selector) {
+    return rpu_source_ops::lang_selected(
+        rpu_source_ops::configuration().lang_ops, selector);
+  });
   m.def("rpu_runtime_is_available", &rpu_runtime_is_available,
         "Return whether the initialized backend can access required device nodes");
 

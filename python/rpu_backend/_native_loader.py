@@ -366,6 +366,10 @@ def load_cpp_extension(
                 "_source_action_prefix_enabled",
                 "_source_embedding_enabled",
                 "_source_causal_cache_enabled",
+                "_source_lang_enabled",
+                "_source_lang_selection",
+                "_source_lang_selection_mask",
+                "_source_lang_selected",
             }:
                 setattr(cpp_ext, name, getattr(extension, name))
     if source_ops_identity is not None:

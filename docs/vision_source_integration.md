@@ -105,9 +105,9 @@ cmake -S . -B /tmp/rhinoforge-build -G Ninja \
 cmake --build /tmp/rhinoforge-build -j16
 ```
 
-The built `librpu_ops.so` must advertise `librpu_ops.so.6`. The installed CMake
-package exports `rpu_ops_ABI_VERSION=6`, which RhinoForge uses to generate its
-package identity sidecar.
+The built `librpu_ops.so` must advertise the SONAME selected by the installed
+CMake package's `rpu_ops_ABI_VERSION`. RhinoForge feature-probes the required
+Vision entries and uses that ABI value to generate its package identity sidecar.
 
 ## Reproduce component validation
 
@@ -119,17 +119,18 @@ RPU_SOURCE_OPS= python tests/vision_source_integration_validation.py gold \
 ```
 
 Run source validation and layer capture in separate fresh processes with the
-ABI 6 SDK and exact selector:
+same feature-compatible SDK used to build RhinoForge and the exact selector.
+Replace `<abi>` with the installed package's `rpu_ops_ABI_VERSION`:
 
 ```bash
 RPU_SOURCE_OPS=vision \
-RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.6 \
+RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.<abi> \
 python tests/vision_source_integration_validation.py validate \
   --gold /private/path/vision-gold --threads 8 \
   --output /private/path/vision-validate
 
 RPU_SOURCE_OPS=vision \
-RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.6 \
+RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.<abi> \
 python tests/vision_source_integration_validation.py layers \
   --gold /private/path/vision-gold --threads 8 \
   --output /private/path/vision-layers
