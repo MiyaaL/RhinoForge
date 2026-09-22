@@ -41,6 +41,13 @@ PYBIND11_MODULE(rpu_backend, m) {
     return false;
 #endif
   });
+  m.def("_source_lang_compact_qkv_available", []() {
+#ifdef RPU_HAS_SOURCE_LANG_COMPACT_QKV
+    return true;
+#else
+    return false;
+#endif
+  });
   m.def("rpu_runtime_is_available", &rpu_runtime_is_available,
         "Return whether the initialized backend can access required device nodes");
 

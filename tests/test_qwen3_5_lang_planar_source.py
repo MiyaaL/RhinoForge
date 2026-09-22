@@ -3,9 +3,11 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from rpu_backend.adapters.qwen3_5 import text
+from rpu_backend.runtime.weights import transform_linear_weight
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +24,32 @@ PYTHON = (
 
 def _linear(weight):
     return SimpleNamespace(weight=torch.nn.Parameter(weight, requires_grad=False))
+
+
+def test_compact_selection_requires_native_feature_and_remains_qkv_exclusive(
+    monkeypatch,
+):
+    monkeypatch.setenv("RPU_SOURCE_OPS", "lang")
+
+    def backend(selected, *, compact_available=True):
+        return SimpleNamespace(_cpp_ext=SimpleNamespace(
+            _source_lang_enabled=lambda: True,
+            _source_lang_selected=lambda name: name in selected,
+            _source_lang_planar_available=lambda: True,
+            _source_lang_compact_qkv_available=lambda: compact_available,
+        ))
+
+    assert text._selected_planar_lang_source_ops(
+        backend({"compact_qkv"})
+    ) == frozenset({"compact_qkv"})
+    with pytest.raises(RuntimeError, match="compact QKV and expansion SDK"):
+        text._selected_planar_lang_source_ops(
+            backend({"compact_qkv"}, compact_available=False)
+        )
+    with pytest.raises(RuntimeError, match="mutually exclusive"):
+        text._selected_planar_lang_source_ops(
+            backend({"qkv", "compact_qkv"})
+        )
 
 
 def test_corewise_packing_interleaves_semantic_parts_per_core():
@@ -54,6 +82,78 @@ def test_full_qkv_packing_is_q_qgate_replicated_k_v_per_core():
         assert torch.equal(packed[core, 256:512], gate.view(8, 256, hidden)[core])
         assert torch.equal(packed[core, 512:768], replicated_k[core])
         assert torch.equal(packed[core, 768:1024], replicated_v[core])
+
+
+def test_compact_qkv_packing_maps_each_kv_head_slice_to_its_owner_core():
+    hidden = 1
+    qgate = (torch.arange(4096, dtype=torch.int32) % 997).to(
+        torch.float16
+    ).reshape(4096, hidden)
+    key = (1000 + torch.arange(512, dtype=torch.int32)).to(
+        torch.float16
+    ).reshape(512, hidden)
+    value = (-1000 + torch.arange(512, dtype=torch.int32)).to(
+        torch.float16
+    ).reshape(512, hidden)
+    layer = SimpleNamespace(self_attn=SimpleNamespace(
+        q_proj=_linear(qgate), k_proj=_linear(key), v_proj=_linear(value)
+    ))
+
+    packed = text._assemble_wall_compact_qkv_weight(layer).view(
+        8, 640, hidden
+    )
+    query, gate = text.split_q_gate(qgate, 8, 256)
+    for core in range(8):
+        assert torch.equal(packed[core, :256], query.view(8, 256, hidden)[core])
+        assert torch.equal(packed[core, 256:512], gate.view(8, 256, hidden)[core])
+        assert torch.equal(packed[core, 512:576], key.view(8, 64, hidden)[core])
+        assert torch.equal(packed[core, 576:640], value.view(8, 64, hidden)[core])
+
+        group = range((core // 4) * 4, (core // 4 + 1) * 4)
+        expanded_key = torch.cat([packed[owner, 512:576] for owner in group])
+        expanded_value = torch.cat([packed[owner, 576:640] for owner in group])
+        assert torch.equal(
+            expanded_key, key.view(2, 256, hidden)[core // 4]
+        )
+        assert torch.equal(
+            expanded_value, value.view(2, 256, hidden)[core // 4]
+        )
+
+
+def test_compact_qkv_col_swizzle_matches_abi_core_block_order():
+    hidden = 16
+    qgate = (torch.arange(4096 * hidden, dtype=torch.int32) % 997).to(
+        torch.float16
+    ).view(4096, hidden)
+    key = (torch.arange(512 * hidden, dtype=torch.int32) % 509).to(
+        torch.float16
+    ).view(512, hidden)
+    value = -(1 + torch.arange(512 * hidden, dtype=torch.int32) % 503).to(
+        torch.float16
+    ).view(512, hidden)
+    layer = SimpleNamespace(self_attn=SimpleNamespace(
+        q_proj=_linear(qgate), k_proj=_linear(key), v_proj=_linear(value)
+    ))
+
+    logical = text._assemble_wall_compact_qkv_weight(layer)
+    physical = transform_linear_weight(logical, partition=1, num_cores=8)
+
+    expected = logical.view(8, 640 // 16, 16, hidden // 16, 16).permute(
+        1, 3, 0, 2, 4
+    ).reshape_as(logical)
+    assert torch.equal(physical, expected)
+
+
+def test_expanded_qkv_row_major_layout_needs_four_last_dimension_slices():
+    expanded = torch.arange(2 * 1024, dtype=torch.int32).view(2, 1024)
+    planes = tuple(expanded[:, start:start + 256].contiguous()
+                   for start in (0, 256, 512, 768))
+
+    assert torch.equal(torch.cat(planes, dim=1), expanded)
+    # A simple base offset is contiguous only for row 0 and would consume the
+    # next semantic plane instead of row 1's same plane.
+    flat_offset_q = expanded.reshape(-1)[:2 * 256].view(2, 256)
+    assert not torch.equal(flat_offset_q, planes[0])
 
 
 def test_qkv_zba_packing_keeps_b_a_semantics_and_zeroes_padding_lanes():
@@ -124,7 +224,7 @@ def test_native_setter_and_dispatch_are_strict_and_planar():
     for contract in (
         "must run before first forward",
         "may only be called once",
-        "8 * 1024, 2048",
+        "8 * (want_compact_qkv ? 640 : 1024), 2048",
         "8 * 1056, 2048",
         "8 * 1536, 2048",
         "contiguous FP16 RPU tensor",
@@ -202,3 +302,56 @@ def test_cmake_requires_abi7_planar_lang_gemm_feature():
         ROOT / "src/fused/rpu_qwen3_5_lang_packed_source.h"
     ).read_text(encoding="utf-8")
     assert "abi::version == 7" in source_bridge
+
+
+def test_compact_qkv_expands_then_slices_row_major_output_to_planar_buffers():
+    attention = CPP[
+        CPP.index("void Qwen3_5Model::build_full_attention("):
+        CPP.index("void Qwen3_5Model::build_gdn(")
+    ]
+    gemm = attention.index("abi::Entry::TpQkvCompactF16")
+    expand = attention.index("expand_compact_qkv(")
+    planar_slice = attention.index("rpu_launch_slice_spm_kernel(")
+    phase3 = attention.index("// Phase 3:")
+    assert gemm < expand < planar_slice < phase3
+    assert "expanded_shape{seq_len, 1024}" in attention
+    assert "planar_shape{seq_len, 256}" in attention
+    for destination, column in (
+        ("q", 0), ("attn_gate", 256), ("k", 512), ("v", 768)
+    ):
+        assert f'{{"{destination}", {column}}}' in attention
+    assert "for (int core = 0; core < tp; ++core)" in attention
+    assert 'addr(core, "compact_qkv_expanded")' in attention
+    assert "{0, output.second}, /*num_cores=*/1" in attention
+    assert "!action_mode_ && seq_len > 1" in attention
+
+    bridge = (
+        ROOT / "src/fused/rpu_qwen3_5_lang_packed_source.h"
+    ).read_text(encoding="utf-8")
+    apply = bridge.index("abi::apply(*kernel, plan)")
+    counter = bridge.index("kernel->set_regs(128, std::uint32_t{0})")
+    enqueue = bridge.index("queue->enqueu_kernel")
+    assert apply < counter < enqueue
+    assert "abi::qkv_expand_kv(" in bridge
+    assert "set_warp_num" not in bridge
+
+
+def test_compact_qkv_intermediates_overlap_phase_two_and_sdk_is_feature_gated():
+    buffers = CPP[
+        CPP.index("std::vector<BufferDecl> Qwen3_5Model::declare_buffers("):
+        CPP.index("int64_t Qwen3_5Model::subclass_layout_hash() const")
+    ]
+    assert '"compact_qkv", A(cs * 640 * DWIDTH), 2, 2' in buffers
+    assert '"compact_qkv_expanded", A(cs * 1024 * DWIDTH), 2, 2' in buffers
+    assert "!action_mode_ && cs >= 64" in buffers
+
+    setter = CPP[
+        CPP.index("void Qwen3_5Model::set_source_lang_weights("):
+        CPP.index("// ── set_weights:")
+    ]
+    assert "want_qkv && want_compact_qkv" in setter
+    assert "8 * (want_compact_qkv ? 640 : 1024), 2048" in setter
+    assert "RPU_HAS_SOURCE_LANG_COMPACT_QKV" in setter
+    assert "RPU_OPS_HAS_LANG_COMPACT_QKV" in CMAKE
+    assert "abi::qkv_expand_kv" in CMAKE
+    assert "RPU_HAS_SOURCE_LANG_COMPACT_QKV=1" in CMAKE

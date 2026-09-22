@@ -5,7 +5,8 @@
 #include "rpu_source_ops.h"
 #include "rpu_ops.h"
 
-#ifdef RPU_HAS_SOURCE_LANG_PLANAR
+#if defined(RPU_HAS_SOURCE_LANG_PLANAR) || \
+    defined(RPU_HAS_SOURCE_LANG_COMPACT_QKV)
 #include <rpu_ops/kernel_abi.hpp>
 #endif
 
@@ -19,7 +20,8 @@ inline bool selected(rpu_source_ops::LangOp op) {
     return rpu_source_ops::configuration().lang_ops.selected(op);
 }
 
-#ifdef RPU_HAS_SOURCE_LANG_PLANAR
+#if defined(RPU_HAS_SOURCE_LANG_PLANAR) || \
+    defined(RPU_HAS_SOURCE_LANG_COMPACT_QKV)
 namespace abi = rpu_ops::abi;
 
 inline std::uint32_t offset(std::uint32_t address) {
@@ -39,15 +41,20 @@ inline std::uint64_t ddr(const at::Tensor& tensor) {
     return address;
 }
 
-inline void launch(abi::LaunchPlan plan) {
+inline void launch(abi::LaunchPlan plan, bool initialize_core_counter = false) {
     TORCH_CHECK(abi::version == 7,
-                "Wall planar language source GEMM requires rpu_ops ABI 7");
+                "Wall packed language source GEMM requires rpu_ops ABI 7");
     auto* kernel = GET_KERNEL(std::string(abi::name(plan.entry)));
     TORCH_CHECK(kernel, "Wall language source program is unavailable: ",
                 abi::name(plan.entry));
     TORCH_CHECK(abi::apply(*kernel, plan) == 0,
                 "Wall language source parameter binding failed: ",
                 abi::name(plan.entry));
+    if (initialize_core_counter) {
+        TORCH_CHECK(kernel->set_regs(128, std::uint32_t{0}) == 0,
+                    "Wall compact QKV expansion failed to initialize "
+                    "launch register 128");
+    }
     auto* queue = GET_QUEUE(8);
     queue->set_broadcast_mode(true);
     queue->enqueu_kernel(*kernel, {plan.grid[0], plan.grid[1], plan.grid[2]},
@@ -63,6 +70,17 @@ inline void gemm(abi::Entry entry, std::uint32_t input,
         local_outputs[i] = offset(outputs[i]);
     launch(abi::lang_gemm(
         {entry, local_outputs, offset(input), rows, ddr(weight)}));
+}
+
+inline void expand_compact_qkv(std::uint32_t compact,
+                               std::uint32_t expanded,
+                               std::uint32_t rows) {
+    // qkv_expand_kv_f16 performs remote-SPM stores and fences them before the
+    // kernel completes. The following slices are recorded on the same Graph
+    // compute stream; repeated device replay remains a separate admission gate.
+    launch(abi::qkv_expand_kv(
+               {offset(expanded), offset(compact), rows}),
+           /*initialize_core_counter=*/true);
 }
 #endif
 

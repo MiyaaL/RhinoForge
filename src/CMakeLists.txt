@@ -168,6 +168,7 @@ if(TARGET rpu_ops::rpu_ops)
     unset(RPU_OPS_HAS_CAUSAL_CACHE_FEATURES CACHE)
     unset(RPU_OPS_HAS_LANG_FEATURES CACHE)
     unset(RPU_OPS_HAS_LANG_PLANAR_GEMM CACHE)
+    unset(RPU_OPS_HAS_LANG_COMPACT_QKV CACHE)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/attention_abi.hpp>
 #include <rpu_ops/vision_projection.hpp>
@@ -236,6 +237,17 @@ int main() {
   const auto plan = rpu_ops::abi::lang_gemm(args);
   return plan.register_count == 13 && plan.cores == 8 ? 0 : 1;
 }" RPU_OPS_HAS_LANG_PLANAR_GEMM)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+int main() {
+  const auto compact = rpu_ops::abi::lang_gemm({
+      rpu_ops::abi::Entry::TpQkvCompactF16,
+      {0x200000, 0, 0, 0, 0, 0}, 0, 64, 0x100000});
+  const auto expanded = rpu_ops::abi::qkv_expand_kv(
+      {0x300000, 0x200000, 64});
+  return compact.cores == 8 && compact.grid[0] == 20 &&
+                 expanded.cores == 8 && expanded.grid[0] == 4
+             ? 0 : 1;
+}" RPU_OPS_HAS_LANG_COMPACT_QKV)
     cmake_pop_check_state()
     if(RPU_OPS_HAS_VISION_FEATURES)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_VISION=1)
@@ -256,6 +268,10 @@ int main() {
     if(RPU_OPS_HAS_LANG_PLANAR_GEMM)
         target_compile_definitions(rpu_backend PRIVATE
             RPU_HAS_SOURCE_LANG_PLANAR=1)
+    endif()
+    if(RPU_OPS_HAS_LANG_COMPACT_QKV)
+        target_compile_definitions(rpu_backend PRIVATE
+            RPU_HAS_SOURCE_LANG_COMPACT_QKV=1)
     endif()
 endif()
 option(RPU_BUILD_SOURCE_OPS_GRAPH_TEST "Include the board-only source-library Graph test hook" OFF)

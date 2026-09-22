@@ -332,7 +332,7 @@ def _replicate_kv_heads(w, nkv, head_dim, rep):
              .contiguous())
 
 
-_PLANAR_LANG_SOURCE_OPS = ("qkv", "qkv_zba", "gateup")
+_PLANAR_LANG_SOURCE_OPS = ("qkv", "qkv_zba", "compact_qkv", "gateup")
 
 
 def _selected_planar_lang_source_ops(rpu_backend):
@@ -356,13 +356,24 @@ def _selected_planar_lang_source_ops(rpu_backend):
     selected = frozenset(
         name for name in _PLANAR_LANG_SOURCE_OPS if bool(selected_query(name))
     )
-    if selected:
+    if selected.intersection({"qkv", "qkv_zba", "gateup"}):
         planar_query = getattr(extension, "_source_lang_planar_available", None)
         if not callable(planar_query) or not bool(planar_query()):
             raise RuntimeError(
                 "qkv,qkv_zba,gateup source selection requires a RhinoForge "
                 "build linked with the ABI-7 planar language GEMM SDK"
             )
+    if "compact_qkv" in selected:
+        compact_query = getattr(
+            extension, "_source_lang_compact_qkv_available", None
+        )
+        if not callable(compact_query) or not bool(compact_query()):
+            raise RuntimeError(
+                "compact_qkv source selection requires a RhinoForge build "
+                "linked with the ABI-7 compact QKV and expansion SDK"
+            )
+    if "qkv" in selected and "compact_qkv" in selected:
+        raise RuntimeError("qkv and compact_qkv source selection are mutually exclusive")
     return selected
 
 
@@ -424,6 +435,20 @@ def _assemble_wall_full_qkv_weight(layer, *, nq=8, nkv=2, head_dim=256):
         (query, gate, key, value), (256, 256, 256, 256))
 
 
+def _assemble_wall_compact_qkv_weight(layer, *, nq=8, nkv=2, head_dim=256):
+    """Pack Q/Qgate and one 64-column K/V shard for each physical core."""
+    if nq != 8 or nkv != 2 or head_dim != 256:
+        raise ValueError("Wall compact QKV requires Q8/KV2/D256")
+    query, gate = split_q_gate(layer.self_attn.q_proj.weight.data, nq, head_dim)
+    # Checkpoint K/V rows are [head0(4x64), head1(4x64)]. Reshaping the
+    # untouched [2*256,H] tensor as [8,64,H] therefore maps core c to
+    # head=c//4 and slice=c%4, exactly as qkv_expand_kv_f16 expects.
+    key = layer.self_attn.k_proj.weight.data
+    value = layer.self_attn.v_proj.weight.data
+    return _assemble_corewise_source_weight(
+        (query, gate, key, value), (256, 256, 64, 64))
+
+
 def _assemble_wall_gdn_qkv_zba_weight(layer):
     import torch
 
@@ -469,8 +494,12 @@ def _prepare_wall_planar_lang_source_weights(
     source_qkv, source_qkv_zba, source_gateup = [], [], []
     for index, layer in enumerate(inner.layers):
         empty = torch.empty(0, dtype=torch.float16, device="cpu")
-        if "qkv" in selected and is_full[index]:
-            packed = _assemble_wall_full_qkv_weight(layer)
+        if ("qkv" in selected or "compact_qkv" in selected) and is_full[index]:
+            packed = (
+                _assemble_wall_compact_qkv_weight(layer)
+                if "compact_qkv" in selected
+                else _assemble_wall_full_qkv_weight(layer)
+            )
             source_qkv.append(
                 transform_linear_weight(packed, 1, num_cores=8))
         else:

@@ -31,11 +31,13 @@
 
 #include <c10/util/Half.h>
 #include <algorithm>
+#include <array>
 #include <cmath>     // std::sqrt (GDN qk_scale)
 #include <cstdio>    // std::sscanf (diagnostic tile-search spec)
 #include <cstdlib>   // std::getenv (diagnostic Wall decode fusion toggle)
 #include <cstring>   // std::strcmp
 #include <limits>
+#include <utility>
 
 using namespace at;
 using namespace ::rhino_lkn;
@@ -628,6 +630,7 @@ at::Tensor Qwen3_5Model::forward_impl(
     const bool packed_source_selected =
         lang_ops.selected(rpu_source_ops::LangOp::Qkv)
         || lang_ops.selected(rpu_source_ops::LangOp::QkvZba)
+        || lang_ops.selected(rpu_source_ops::LangOp::CompactQkv)
         || lang_ops.selected(rpu_source_ops::LangOp::GateUp);
     if (!action_mode_ && seq_len > 1 && packed_source_selected) {
         TORCH_CHECK(source_lang_weights_set_,
@@ -1040,7 +1043,47 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     const bool source_qkv =
         qwen35_lang_packed_source::selected(rpu_source_ops::LangOp::Qkv)
         && !action_mode_ && seq_len > 1;
-    if (source_qkv) {
+    const bool source_compact_qkv =
+        qwen35_lang_packed_source::selected(
+            rpu_source_ops::LangOp::CompactQkv)
+        && !action_mode_ && seq_len > 1;
+    TORCH_CHECK(!(source_qkv && source_compact_qkv),
+                "qkv and compact_qkv source paths are mutually exclusive");
+    if (source_compact_qkv) {
+        require_source_lang_prefill_profile("compact_qkv", seq_len,
+                                            /*require_gdn=*/false);
+        TORCH_CHECK(source_lang_weights_set_ && lw.source_qkv_w.defined(),
+                    "compact_qkv selected but source weights were not installed");
+#ifdef RPU_HAS_SOURCE_LANG_COMPACT_QKV
+        qwen35_lang_packed_source::gemm(
+            qwen35_lang_packed_source::abi::Entry::TpQkvCompactF16,
+            addr(0, "input_norm"),
+            {addr(0, "compact_qkv"), 0, 0, 0, 0, 0},
+            static_cast<std::uint32_t>(seq_len), lw.source_qkv_w);
+        qwen35_lang_packed_source::expand_compact_qkv(
+            addr(0, "compact_qkv"), addr(0, "compact_qkv_expanded"),
+            static_cast<std::uint32_t>(seq_len));
+        const std::vector<int64_t> expanded_shape{seq_len, 1024};
+        const std::vector<int64_t> planar_shape{seq_len, 256};
+        for (const auto& output :
+             std::array<std::pair<const char*, int64_t>, 4>{{
+                 {"q", 0}, {"attn_gate", 256}, {"k", 512}, {"v", 768}}}) {
+            // slice_spm encodes an explicit global SPM address; broadcasting
+            // core 0's address would leave cores 1..7 unwritten. Emit one
+            // single-core node for each physical address, as the GDN halo
+            // slicing path does for the same ABI contract.
+            for (int core = 0; core < tp; ++core) {
+                rpu_launch_slice_spm_kernel(
+                    addr(core, "compact_qkv_expanded"),
+                    addr(core, output.first), expanded_shape, planar_shape,
+                    {0, output.second}, /*num_cores=*/1);
+            }
+        }
+#else
+        TORCH_CHECK(false,
+                    "compact_qkv requires the ABI-7 compact QKV and expansion build");
+#endif
+    } else if (source_qkv) {
         require_source_lang_prefill_profile("lang_qkv", seq_len,
                                             /*require_gdn=*/false);
         TORCH_CHECK(source_lang_weights_set_ && lw.source_qkv_w.defined(),
@@ -2028,6 +2071,21 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
             "resident_v", kv, 4, 5, StorageClass::Temp, 0, nullptr});
     }
     decls.push_back({"attn_gate",  q,    2, 5, StorageClass::Temp, 0, nullptr});
+    const bool compact_qkv =
+        !action_mode_ && cs >= 64
+        && qwen35_lang_packed_source::selected(
+            rpu_source_ops::LangOp::CompactQkv);
+    if (compact_qkv) {
+        // The compact GEMM and cross-core expansion require disjoint row-major
+        // intermediates. Both overlap phase 2 with all four planar outputs so
+        // the allocator cannot alias any producer/consumer interval.
+        decls.push_back({
+            "compact_qkv", A(cs * 640 * DWIDTH), 2, 2,
+            StorageClass::Temp, 0, nullptr});
+        decls.push_back({
+            "compact_qkv_expanded", A(cs * 1024 * DWIDTH), 2, 2,
+            StorageClass::Temp, 0, nullptr});
+    }
     decls.push_back({"oproj",      res,  5, 5, StorageClass::Temp, 0, nullptr});
     decls.push_back({"sdpa_tmp",   tmp,  5, 5, StorageClass::Temp, 0, nullptr});
     if (action_prefix_mask_.defined()) {
@@ -2451,16 +2509,29 @@ void Qwen3_5Model::set_source_lang_weights(
 
     const bool want_qkv = qwen35_lang_packed_source::selected(
         rpu_source_ops::LangOp::Qkv);
+    const bool want_compact_qkv = qwen35_lang_packed_source::selected(
+        rpu_source_ops::LangOp::CompactQkv);
     const bool want_zba = qwen35_lang_packed_source::selected(
         rpu_source_ops::LangOp::QkvZba);
     const bool want_gateup = qwen35_lang_packed_source::selected(
         rpu_source_ops::LangOp::GateUp);
-    TORCH_CHECK(want_qkv || want_zba || want_gateup,
-                "qwen3_5_set_source_lang_weights called without a planar "
+    TORCH_CHECK(!(want_qkv && want_compact_qkv),
+                "qkv and compact_qkv source paths are mutually exclusive");
+    TORCH_CHECK(want_qkv || want_compact_qkv || want_zba || want_gateup,
+                "qwen3_5_set_source_lang_weights called without a packed "
                 "language source selection");
-#ifndef RPU_HAS_SOURCE_LANG_PLANAR
+#if !defined(RPU_HAS_SOURCE_LANG_PLANAR) && \
+    !defined(RPU_HAS_SOURCE_LANG_COMPACT_QKV)
     TORCH_CHECK(false,
-                "planar language source weights require an ABI-7 rpu_ops build");
+                "packed language source weights require an ABI-7 rpu_ops build");
+#endif
+#ifndef RPU_HAS_SOURCE_LANG_PLANAR
+    TORCH_CHECK(!want_qkv && !want_zba && !want_gateup,
+                "qkv,qkv_zba,gateup require the ABI-7 planar language GEMM build");
+#endif
+#ifndef RPU_HAS_SOURCE_LANG_COMPACT_QKV
+    TORCH_CHECK(!want_compact_qkv,
+                "compact_qkv requires the ABI-7 compact QKV and expansion build");
 #endif
 
     require_source_lang_prefill_profile(
@@ -2500,9 +2571,9 @@ void Qwen3_5Model::set_source_lang_weights(
 
     for (int64_t i = 0; i < N; ++i) {
         auto& lw = layer_weights_[i];
-        if (want_qkv && layer_is_full_[i]) {
+        if ((want_qkv || want_compact_qkv) && layer_is_full_[i]) {
             lw.source_qkv_w = store(source_qkv_list[i], "source_qkv", i,
-                                    8 * 1024, 2048);
+                                    8 * (want_compact_qkv ? 640 : 1024), 2048);
         } else {
             require_empty(source_qkv_list[i], "source_qkv", i);
         }

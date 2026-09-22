@@ -403,6 +403,11 @@ void KernelCache::initialize() {
                 "qkv,qkv_zba,gateup source selection requires the ABI-7 "
                 "planar language GEMM SDK and a rebuilt RhinoForge");
 #endif
+#ifndef RPU_HAS_SOURCE_LANG_COMPACT_QKV
+    TORCH_CHECK(!lang_selected(rpu_source_ops::LangOp::CompactQkv),
+                "compact_qkv source selection requires the ABI-7 compact "
+                "QKV and expansion SDK and a rebuilt RhinoForge");
+#endif
 #endif
 
     const auto& available = kernel_manifest_names(KERNEL_LIB_PATH());

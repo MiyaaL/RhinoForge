@@ -50,6 +50,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     extension._source_lang_selection_mask = lambda: 5
     extension._source_lang_selected = lambda name: name in {"rmsnorm", "qkv_zba"}
     extension._source_lang_planar_available = lambda: True
+    extension._source_lang_compact_qkv_available = lambda: True
     extension._unrelated_private = object()
     monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
     monkeypatch.setitem(sys.modules, package.__name__, package)
@@ -69,6 +70,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     assert native._source_lang_selection_mask() == 5
     assert native._source_lang_selected("qkv_zba")
     assert native._source_lang_planar_available()
+    assert native._source_lang_compact_qkv_available()
     assert not hasattr(native, "_unrelated_private")
     assert not hasattr(package, "_source_vision_enabled")
 
