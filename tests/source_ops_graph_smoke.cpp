@@ -1,15 +1,60 @@
 // Test-only native hook, built only with RPU_BUILD_SOURCE_OPS_GRAPH_TEST=ON.
 // Exercise real source/reference wrappers and the normal retained Graph cache.
 #include "rpu_ops.h"
+#include "rpu_spm_allocator.h"
 #include "rpu_source_ops.h"
 #include "rpu_eltwise.h"
 #include <rpu_ops/elementwise_reference.hpp>
 #include <rpu_ops/layernorm_reference.hpp>
+#include <c10/util/ScopeExit.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+
+extern "C" __attribute__((visibility("default"))) int
+rpu_test_embedding_graph_guard() {
+  try {
+    const bool initialized_before = SPM_ALLOC.is_initialized();
+    const auto temporary_before = SPM_ALLOC.temporary_used();
+    const auto generation_before = SPM_ALLOC.generation();
+    RpuKernelGraph graph;
+    graph.begin();
+    auto abort_graph = c10::make_scope_exit([&] {
+      if (RpuKernelGraph::has_active() &&
+          &RpuKernelGraph::active() == &graph) {
+        graph.abort();
+      }
+    });
+
+    bool rejected = false;
+    try {
+      (void)rpu_gather_embedding_padded(
+          at::Tensor{}, at::Tensor{}, /*valid_rows=*/1,
+          /*output_rows=*/64);
+    } catch (const c10::Error& error) {
+      rejected = std::string(error.what()).find(
+          "gather_embedding_padded must run outside Graph capture") !=
+          std::string::npos;
+    }
+    TORCH_CHECK(rejected,
+                "embedding Graph guard did not reject at native entry");
+    TORCH_CHECK(graph.graph_size() == 0,
+                "embedding Graph guard recorded a kernel or DMA node");
+    TORCH_CHECK(SPM_ALLOC.is_initialized() == initialized_before &&
+                    SPM_ALLOC.temporary_used() == temporary_before &&
+                    SPM_ALLOC.generation() == generation_before,
+                "embedding Graph guard mutated the SPM allocator");
+    graph.abort();
+    abort_graph.release();
+    std::cout << "PASS: embedding active-Graph guard has zero SPM/kernel side effects\n";
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
 
 extern "C" __attribute__((visibility("default"))) int rpu_test_source_ops_graph() {
   try {

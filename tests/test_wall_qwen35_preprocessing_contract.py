@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bisect
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -193,6 +194,33 @@ def _prepare_with_prefix(prefix_length: int):
         agent_pos_mask=torch.tensor([1] * 20 + [0] * 6),
         dof_mask=torch.tensor([1] * 20 + [0] * 6),
     )
+
+
+def test_preprocess_profile_scopes_have_stable_semantic_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = []
+
+    @contextlib.contextmanager
+    def scope(name):
+        events.append(("enter", name))
+        try:
+            yield
+        finally:
+            events.append(("exit", name))
+
+    monkeypatch.setattr(wall_preprocessing, "_profile_scope", scope)
+    _prepare_with_prefix(64)
+
+    names = [name for event, name in events if event == "enter"]
+    assert names == [
+        "wall_qwen35_preprocess_state_preparation",
+        "wall_qwen35_preprocess_resize",
+        "wall_qwen35_preprocess_fp16_normalize_patch_pack",
+        "wall_qwen35_preprocess_tokenizer",
+        "wall_qwen35_preprocess_mrope",
+    ]
+    assert [name for event, name in events if event == "exit"] == names
 
 
 def test_prepare_accepts_prefix_384_and_preserves_padded_aux_masks() -> None:

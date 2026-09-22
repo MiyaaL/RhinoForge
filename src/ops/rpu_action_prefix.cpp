@@ -117,7 +117,7 @@ void rpu_qwen3_5_copy_physical_prefix(
   (void)prefix_len;
   (void)bucket_len;
   TORCH_CHECK(false,
-              "qwen3_5_copy_physical_prefix requires the Action Prefix ABI 4 "
+              "qwen3_5_copy_physical_prefix requires the Action Prefix ABI 6 "
               "rpu_ops SDK and a rebuilt RhinoForge");
 #endif
 }

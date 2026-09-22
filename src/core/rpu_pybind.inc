@@ -15,6 +15,9 @@ PYBIND11_MODULE(rpu_backend, m) {
   m.def("_source_action_prefix_enabled", []() {
     return rpu_source_ops::configuration().action_prefix;
   });
+  m.def("_source_embedding_enabled", []() {
+    return rpu_source_ops::configuration().embedding;
+  });
   m.def("rpu_runtime_is_available", &rpu_runtime_is_available,
         "Return whether the initialized backend can access required device nodes");
 

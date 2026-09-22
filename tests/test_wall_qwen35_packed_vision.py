@@ -346,7 +346,7 @@ def test_source_install_rejects_unavailable_native_before_swizzle(monkeypatch):
     monkeypatch.setenv("RPU_SOURCE_OPS", "vision")
     monkeypatch.setattr(vision.rpu_backend, "_cpp_ext", SimpleNamespace())
     before = vars(tower).copy()
-    with pytest.raises(RuntimeError, match="ABI 4 native build"):
+    with pytest.raises(RuntimeError, match="ABI 6 native build"):
         vision.install_qwen3_5_vision_for_rpu(tower)
     assert vars(tower) == before
 

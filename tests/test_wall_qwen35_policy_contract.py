@@ -484,6 +484,7 @@ def test_runtime_graph_labels_pass_real_install_attribute_validation(monkeypatch
     model.model.language_model = torch.nn.Module()
     monkeypatch.setattr(wall_runtime, "_load_processor", lambda *a, **kw: object())
     monkeypatch.setattr(wall_runtime, "_load_base_model", lambda *a, **kw: model)
+    monkeypatch.setattr(wall_runtime, "_configure_padded_embedding", lambda *a: None)
     installs = []
 
     class Adapter:

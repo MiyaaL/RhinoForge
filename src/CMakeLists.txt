@@ -162,28 +162,39 @@ if(TARGET rpu_ops::rpu_ops)
     cmake_push_check_state(RESET)
     set(CMAKE_REQUIRED_LIBRARIES rpu_ops::rpu_ops)
     # Recheck when reconfiguring against another installed SDK prefix.
-    unset(RPU_OPS_HAS_VISION_ABI4 CACHE)
-    unset(RPU_OPS_HAS_ACTION_PREFIX_ABI4 CACHE)
+    unset(RPU_OPS_HAS_VISION_ABI6 CACHE)
+    unset(RPU_OPS_HAS_ACTION_PREFIX_ABI6 CACHE)
+    unset(RPU_OPS_HAS_EMBEDDING_ABI6 CACHE)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/attention_abi.hpp>
 #include <rpu_ops/vision_projection.hpp>
 #include <rpu_ops/vision_aux_abi.hpp>
-static_assert(rpu_ops::abi::version == 4);
-int main() { return 0; }" RPU_OPS_HAS_VISION_ABI4)
+static_assert(rpu_ops::abi::version == 6);
+int main() { return 0; }" RPU_OPS_HAS_VISION_ABI6)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
-static_assert(rpu_ops::abi::version == 4);
+static_assert(rpu_ops::abi::version == 6);
 int main() {
   rpu_ops::abi::CopyPhysicalPrefixF16Args args{};
   return args.layers.size() == rpu_ops::abi::wall_action_full_attention_layers &&
          rpu_ops::abi::Entry::CopyPhysicalPrefixF16 ==
              rpu_ops::abi::Entry::CopyPhysicalPrefixF16 ? 0 : 1;
-}" RPU_OPS_HAS_ACTION_PREFIX_ABI4)
+}" RPU_OPS_HAS_ACTION_PREFIX_ABI6)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+static_assert(rpu_ops::abi::version == 6);
+int main() {
+  rpu_ops::abi::GatherEmbeddingF16Args args{};
+  auto plan = rpu_ops::abi::gather_embedding_f16(args);
+  return plan.entry == rpu_ops::abi::Entry::GatherEmbeddingF16 ? 0 : 1;
+}" RPU_OPS_HAS_EMBEDDING_ABI6)
     cmake_pop_check_state()
-    if(RPU_OPS_HAS_VISION_ABI4)
+    if(RPU_OPS_HAS_VISION_ABI6)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_VISION=1)
     endif()
-    if(RPU_OPS_HAS_ACTION_PREFIX_ABI4)
+    if(RPU_OPS_HAS_ACTION_PREFIX_ABI6)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_ACTION_PREFIX=1)
+    endif()
+    if(RPU_OPS_HAS_EMBEDDING_ABI6)
+        target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_EMBEDDING=1)
     endif()
 endif()
 option(RPU_BUILD_SOURCE_OPS_GRAPH_TEST "Include the board-only source-library Graph test hook" OFF)

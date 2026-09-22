@@ -7,7 +7,7 @@
 namespace rpu_source_ops {
 struct Configuration {
     bool gelu = false, layernorm = false, rmsnorm = false, vision = false;
-    bool action_prefix = false;
+    bool action_prefix = false, embedding = false;
 };
 inline Configuration parse(const char* value) {
     Configuration config;
@@ -22,8 +22,9 @@ inline Configuration parse(const char* value) {
         else if (token == "rmsnorm") config.rmsnorm = true;
         else if (token == "vision") config.vision = true;
         else if (token == "action_prefix") config.action_prefix = true;
+        else if (token == "embedding") config.embedding = true;
         else throw std::invalid_argument(
-            "RPU_SOURCE_OPS accepts only gelu,layernorm,rmsnorm,vision,action_prefix or an empty value");
+            "RPU_SOURCE_OPS accepts only gelu,layernorm,rmsnorm,vision,action_prefix,embedding or an empty value");
         if (comma == std::string::npos) break;
         start = comma + 1;
     }
@@ -84,6 +85,21 @@ inline std::optional<rpu_ops::abi::LaunchPlan> rmsnorm_plan(
             rpu_ops::abi::local_spm_offset(input), rpu_ops::abi::local_spm_offset(weight),
             static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(cols),
             static_cast<float>(epsilon)});
+    } catch (const std::invalid_argument&) { return {}; }
+}
+#endif
+#ifdef RPU_HAS_SOURCE_EMBEDDING
+inline std::optional<rpu_ops::abi::LaunchPlan> embedding_plan(
+    bool enabled, std::uint64_t ids_ddr_bytes,
+    std::uint64_t vocab_ddr_bytes, std::uint32_t dst_spm_address,
+    std::uint32_t vocab_rows, std::uint32_t valid_rows,
+    std::uint32_t output_rows) {
+    if (!enabled) return {};
+    try {
+        return rpu_ops::abi::gather_embedding_f16({
+            ids_ddr_bytes, vocab_ddr_bytes,
+            rpu_ops::abi::local_spm_offset(dst_spm_address), vocab_rows,
+            valid_rows, output_rows});
     } catch (const std::invalid_argument&) { return {}; }
 }
 #endif

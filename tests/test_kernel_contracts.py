@@ -283,6 +283,7 @@ def test_qwen3_5_vision_runtime_requires_matching_graph_capacity() -> None:
     ]
     vision = SimpleNamespace(
         blocks=blocks,
+        _rpu_vision_source=False,
         _rpu_vision_handle=1,
         _rpu_vision_handle_finalizer=SimpleNamespace(alive=True),
         _rpu_vision_freq_cos=object(),

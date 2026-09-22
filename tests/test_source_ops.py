@@ -13,7 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _write_identity(package_dir: Path, library: Path, *, abi_version: int = 4):
+def _write_identity(package_dir: Path, library: Path, *, abi_version: int = 6):
     identity = {
         "schema": "rhinoforge-rpu-ops-identity-v1",
         "abi_version": abi_version,
@@ -43,6 +43,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     extension = types.ModuleType("vision_native_test")
     extension._source_vision_enabled = lambda: True
     extension._source_action_prefix_enabled = lambda: True
+    extension._source_embedding_enabled = lambda: True
     extension._unrelated_private = object()
     monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
     monkeypatch.setitem(sys.modules, package.__name__, package)
@@ -55,6 +56,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
 
     assert loaded and native._source_vision_enabled()
     assert native._source_action_prefix_enabled()
+    assert native._source_embedding_enabled()
     assert not hasattr(native, "_unrelated_private")
     assert not hasattr(package, "_source_vision_enabled")
 
@@ -62,7 +64,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
 def test_native_loader_accepts_valid_source_ops_identity(tmp_path):
     from rpu_backend import _native_loader as loader
 
-    library = tmp_path / "librpu_ops.so.4"
+    library = tmp_path / "librpu_ops.so.6"
     library.write_bytes(b"exact source operator build")
     package = tmp_path / "package"
     identity = _write_identity(package, library)
@@ -85,7 +87,7 @@ def test_native_loader_rejects_invalid_source_ops_identity(
 ):
     from rpu_backend import _native_loader as loader
 
-    library = tmp_path / "librpu_ops.so.4"
+    library = tmp_path / "librpu_ops.so.6"
     library.write_bytes(b"pinned build")
     package = tmp_path / "package"
     identity = _write_identity(package, library)
@@ -104,6 +106,7 @@ def test_native_loader_rejects_invalid_source_ops_identity(
         (",,", True),
         (" \t,  ,", True),
         ("vision", True),
+        ("embedding", True),
         (" vision , rmsnorm ", True),
         (",rmsnorm,", True),
     ],
@@ -122,12 +125,12 @@ def test_native_loader_normalizes_source_ops_request(monkeypatch, raw, requested
 def test_native_loader_rejects_hash_mismatch_before_cdll(tmp_path, monkeypatch):
     from rpu_backend import _native_loader as loader
 
-    pinned = tmp_path / "pinned" / "librpu_ops.so.4"
+    pinned = tmp_path / "pinned" / "librpu_ops.so.6"
     pinned.parent.mkdir()
     pinned.write_bytes(b"pinned source operator build")
     package = tmp_path / "package"
     _write_identity(package, pinned)
-    candidate = tmp_path / "selected" / "librpu_ops.so.4"
+    candidate = tmp_path / "selected" / "librpu_ops.so.6"
     candidate.parent.mkdir()
     candidate.write_bytes(b"different source operator build")
     maps = tmp_path / "maps"
@@ -155,8 +158,8 @@ def test_native_loader_preloads_matching_candidate_and_checks_mapped_inode(
     right_dir = tmp_path / "right"
     wrong_dir.mkdir()
     right_dir.mkdir()
-    wrong = wrong_dir / "librpu_ops.so.4"
-    right = right_dir / "librpu_ops.so.4"
+    wrong = wrong_dir / "librpu_ops.so.6"
+    right = right_dir / "librpu_ops.so.6"
     wrong.write_bytes(b"same ABI, wrong build")
     right.write_bytes(b"pinned source operator build")
     package = tmp_path / "package"
@@ -194,7 +197,7 @@ def test_native_loader_preloads_matching_candidate_and_checks_mapped_inode(
 
 @pytest.mark.parametrize(
     ("actual_soname", "expect_success"),
-    [("librpu_ops.so.4", True), ("librpu_ops.so.99", False)],
+    [("librpu_ops.so.6", True), ("librpu_ops.so.99", False)],
 )
 def test_native_loader_checks_actual_soname(
     tmp_path, actual_soname, expect_success
@@ -204,7 +207,7 @@ def test_native_loader_checks_actual_soname(
         pytest.skip("C compiler unavailable")
     source = tmp_path / "dummy_soname.c"
     source.write_text("int rpu_ops_test_symbol(void) { return 0; }\n")
-    library = tmp_path / "librpu_ops.so.4"
+    library = tmp_path / "librpu_ops.so.6"
     subprocess.run(
         [
             compiler,
@@ -251,12 +254,12 @@ else:
 def test_native_loader_rejects_preexisting_wrong_library(tmp_path):
     from rpu_backend import _native_loader as loader
 
-    pinned = tmp_path / "pinned" / "librpu_ops.so.4"
+    pinned = tmp_path / "pinned" / "librpu_ops.so.6"
     pinned.parent.mkdir()
     pinned.write_bytes(b"pinned source operator build")
     package = tmp_path / "package"
     _write_identity(package, pinned)
-    loaded = tmp_path / "loaded" / "librpu_ops.so.4"
+    loaded = tmp_path / "loaded" / "librpu_ops.so.6"
     loaded.parent.mkdir()
     loaded.write_bytes(b"different build with the same ABI")
     maps = tmp_path / "maps"
@@ -269,7 +272,7 @@ def test_native_loader_rejects_preexisting_wrong_library(tmp_path):
 def test_native_loader_rejects_preexisting_stale_path_inode(tmp_path):
     from rpu_backend import _native_loader as loader
 
-    loaded = tmp_path / "librpu_ops.so.4"
+    loaded = tmp_path / "librpu_ops.so.6"
     loaded.write_bytes(b"pinned source operator build")
     mapped_info = loaded.stat()
     package = tmp_path / "package"
@@ -295,10 +298,10 @@ def test_native_loader_retains_preloaded_identity_binding(monkeypatch, selector)
     extension = types.ModuleType("source_identity_native_test")
     identity = {
         "schema": "rhinoforge-rpu-ops-identity-v1",
-        "abi_version": 4,
-        "soname": "librpu_ops.so.4",
+        "abi_version": 6,
+        "soname": "librpu_ops.so.6",
         "sha256": "0" * 64,
-        "path": "/verified/librpu_ops.so.4",
+        "path": "/verified/librpu_ops.so.6",
     }
     order = []
     monkeypatch.setenv("RPU_SOURCE_OPS", selector)
@@ -340,13 +343,13 @@ def test_native_loader_rejects_second_source_ops_inode_after_extension(monkeypat
     extension = types.ModuleType("source_double_load_native_test")
     identity = {
         "schema": "rhinoforge-rpu-ops-identity-v1",
-        "abi_version": 4,
-        "soname": "librpu_ops.so.4",
+        "abi_version": 6,
+        "soname": "librpu_ops.so.6",
         "sha256": "0" * 64,
-        "path": "/verified/librpu_ops.so.4",
+        "path": "/verified/librpu_ops.so.6",
     }
-    first = (0x103, 0x15, 12345, Path("/verified/librpu_ops.so.4"))
-    second = (0x103, 0x15, 67890, Path("/other/librpu_ops.so.4"))
+    first = (0x103, 0x15, 12345, Path("/verified/librpu_ops.so.6"))
+    second = (0x103, 0x15, 67890, Path("/other/librpu_ops.so.6"))
     mapping_snapshots = iter(((first,), (first, second)))
     extension_loaded = []
     monkeypatch.setenv("RPU_SOURCE_OPS", "vision")
@@ -378,6 +381,7 @@ def test_native_source_preflight_bindings_match_frozen_configuration():
     for symbol, field in (
         ("_source_vision_enabled", "vision"),
         ("_source_action_prefix_enabled", "action_prefix"),
+        ("_source_embedding_enabled", "embedding"),
     ):
         expected = (
             f'm.def("{symbol}", []() {{\n'
@@ -387,7 +391,7 @@ def test_native_source_preflight_bindings_match_frozen_configuration():
         assert expected in bindings
 
 
-def compile_and_run(tmp_path, source, sdk=False):
+def compile_and_run(tmp_path, source, sdk=False, defines=()):
     compiler = shutil.which("c++")
     if not compiler: pytest.skip("C++ compiler unavailable")
     args = [compiler, "-std=c++17", "-I", str(ROOT / "src/core")]
@@ -396,6 +400,7 @@ def compile_and_run(tmp_path, source, sdk=False):
         if not (include / "rpu_ops/kernel_abi.hpp").is_file():
             pytest.skip("rpu_ops headers unavailable; set RPU_OPS_INCLUDE_DIR")
         args += ["-DRPU_HAS_SOURCE_OPS=1", "-I", str(include)]
+    args += [f"-D{define}" for define in defines]
     cpp = tmp_path / "test.cpp"; cpp.write_text(source)
     exe = tmp_path / "test"
     subprocess.run([*args, str(cpp), "-o", str(exe)], check=True, capture_output=True, text=True)
@@ -417,6 +422,8 @@ int main() {
   assert(parse("vision").vision && !parse("vision").gelu && !parse("vision").layernorm);
   assert(parse("vision,rmsnorm").vision && parse("vision,rmsnorm").rmsnorm);
   assert(parse("action_prefix").action_prefix && !parse("action_prefix").vision);
+  assert(parse("embedding").embedding && !parse("embedding").vision);
+  assert(parse("vision,embedding").vision && parse("vision,embedding").embedding);
   for (auto value : {"all", "rope", "GELU", "gelu,", ",gelu", "gelu,unknown",
                      "vision,action_prefix", "action_prefix,vision"}) {
     bool rejected = false;
@@ -437,7 +444,7 @@ def test_action_prefix_native_contract_is_gated_and_graph_safe():
     dispatch = (ROOT / "src/core/rpu_dispatch_registrations.inc").read_text()
     body = source.split("void rpu_qwen3_5_copy_physical_prefix(", 1)[1]
 
-    assert "static_assert(rpu_ops::abi::version == 4)" in cmake
+    assert "static_assert(rpu_ops::abi::version == 6)" in cmake
     assert "RPU_HAS_SOURCE_ACTION_PREFIX=1" in cmake
     assert body.index("check_direct_immediate_dma_allowed") < body.index(
         "device_address(source_k[layer])"
@@ -450,6 +457,62 @@ def test_action_prefix_native_contract_is_gated_and_graph_safe():
     assert "bucket_len + 32" in body
     assert "Tensor(a!)[] destination_k" in dispatch
     assert "Tensor(b!)[] destination_v" in dispatch
+
+
+def test_embedding_native_contract_is_gated_and_zero_padded():
+    cmake = (ROOT / "src/CMakeLists.txt").read_text()
+    source = (ROOT / "src/ops/rpu_embedding.cpp").read_text()
+    board_hook = (ROOT / "tests/source_ops_graph_smoke.cpp").read_text()
+    cache = (ROOT / "src/core/rpu_kernel_cache.inc").read_text()
+    dispatch = (ROOT / "src/core/rpu_dispatch_registrations.inc").read_text()
+    body = source.split("at::Tensor rpu_gather_embedding_padded(", 1)[1]
+
+    assert "RPU_HAS_SOURCE_EMBEDDING=1" in cmake
+    assert 'std::make_pair("gather_embedding_f16",' in cache
+    assert body.index("!RpuKernelGraph::has_active()") < body.index(
+        'RECORD_FUNCTION("rpu::gather_embedding_padded"'
+    )
+    assert body.index("!RpuKernelGraph::has_active()") < body.index(
+        "SPM_ALLOC.init()"
+    )
+    assert body.index("!RpuKernelGraph::has_active()") < body.index(
+        "at::empty("
+    )
+    assert "vocab.size(0) == kWallVocabRows" in body
+    assert "ids.size(0) == valid_rows" in body
+    assert "output_rows <= kWallMaxRows" in body
+    assert "rpu_launch_source_gather_embedding_kernel" in body
+    assert "rpu_launch_gather_embedding_kernel" in body
+    assert "rpu_launch_fill_spm_kernel" in body
+    assert "c10::Half(0x0000, c10::Half::from_bits())" in body
+    assert body.index("SPM_ALLOC.reset_temporary()") < body.index(
+        "alloc_temporary_aliased"
+    )
+    assert "gather_embedding_padded(Tensor vocab, Tensor ids, int valid_rows, int output_rows) -> Tensor" in dispatch
+    assert "rpu_test_embedding_graph_guard" in board_hook
+    assert "graph.graph_size() == 0" in board_hook
+    assert "SPM_ALLOC.generation() == generation_before" in board_hook
+    assert "at::Tensor{}, at::Tensor{}" in board_hook
+
+
+def test_embedding_board_differential_harness_contract():
+    harness = (
+        ROOT / "tests/embedding_source_integration_validation.py"
+    ).read_text()
+    for case in (
+        "(1, 1)", "(15, 15)", "(16, 16)", "(17, 17)",
+        "(31, 31)", "(32, 32)", "(33, 33)",
+        "(63, 63)", "(64, 64)", "(65, 65)",
+        "(299, 320)", "(320, 320)", "(383, 384)", "(384, 384)",
+    ):
+        assert case in harness
+    assert 'expected_selector = "embedding" if args.arm == "source" else ""' in harness
+    assert "_validate_ids_cpu(invalid)" in harness
+    assert "same staging address ignored changed ID contents" in harness
+    assert "equal IDs at a different address changed output" in harness
+    assert "padding tail is not bitwise positive zero" in harness
+    assert '"release_eligible": False' in harness
+    assert "source and release receipts differ" in harness
 
 
 def test_source_plan_and_reference_fallback(tmp_path):
@@ -475,6 +538,36 @@ int main() {
   assert(!layernorm_plan(true, 0, 0x100000, 0x200000, 0x201000, 392, 1024, 0, false, 1));
 }
 ''', sdk=True)
+
+
+def test_embedding_source_plan(tmp_path):
+    include = Path(os.environ.get("RPU_OPS_INCLUDE_DIR", ROOT.parent / "rpu_ops/include"))
+    abi = include / "rpu_ops/kernel_abi.hpp"
+    if not abi.is_file() or "GatherEmbeddingF16Args" not in abi.read_text():
+        pytest.skip("Embedding ABI 6 source SDK not selected")
+    compile_and_run(tmp_path, r'''
+#include "rpu_source_ops.h"
+#include <cassert>
+int main() {
+  using namespace rpu_source_ops;
+  auto p = embedding_plan(true, 0x123400, 0x567800, 0x40002000,
+                          256277, 299, 320);
+  assert(p && p->entry == rpu_ops::abi::Entry::GatherEmbeddingF16);
+  assert(p->register_count == 10 && p->cores == 1 && p->grid[0] == 10);
+  assert(p->regs[0] == 0x1234 && p->regs[1] == 0);
+  assert(p->regs[2] == 0x5678 && p->regs[3] == 0);
+  assert(p->regs[4] == 0x2000 && p->regs[5] == 0);
+  assert(p->regs[8] == 299 && p->regs[9] == 320);
+  assert(!embedding_plan(false, 0x123400, 0x567800, 0x40002000,
+                         256277, 299, 320));
+  assert(!embedding_plan(true, 0x123401, 0x567800, 0x40002000,
+                         256277, 299, 320));
+  assert(!embedding_plan(true, 0x123400, 0x567800, 0x40002000,
+                         256277, 321, 320));
+  assert(!embedding_plan(true, 0x123400, 0x567800, 0x40002000,
+                         256277, 299, 385));
+}
+''', sdk=True, defines=("RPU_HAS_SOURCE_EMBEDDING=1",))
 
 
 def test_rmsnorm_source_plan(tmp_path):

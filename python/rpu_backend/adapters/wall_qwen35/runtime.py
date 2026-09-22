@@ -59,6 +59,41 @@ def _configure_prefill_chunks(text_state, *, optimized: bool) -> None:
     torch.ops.rpu.qwen3_5_set_prefill_chunk_size(handle, maximum)
 
 
+def _configure_padded_embedding(text_owner, text_state) -> None:
+    """Bind the exact Wall vocabulary and stable per-request ID staging."""
+
+    try:
+        op = torch.ops.rpu.gather_embedding_padded
+    except AttributeError as exc:
+        raise RuntimeError(
+            "Wall Qwen3.5 requires native gather_embedding_padded support; "
+            "rebuild RhinoForge against the ABI-6 rpu_ops package"
+        ) from exc
+    if not callable(op):
+        raise RuntimeError(
+            "Wall Qwen3.5 native gather_embedding_padded entry is not callable"
+        )
+    embed = getattr(text_owner, "embed_tokens", None)
+    vocab = getattr(embed, "weight", None)
+    if (
+        not isinstance(vocab, torch.Tensor)
+        or vocab.device.type != "rpu"
+        or vocab.dtype != torch.float16
+        or tuple(vocab.shape) != (CHECKPOINT_VOCAB_SIZE, 2048)
+        or not vocab.is_contiguous()
+        or vocab.storage_offset() != 0
+    ):
+        raise RuntimeError(
+            "Wall Qwen3.5 requires a contiguous RPU FP16 embedding vocabulary "
+            f"[{CHECKPOINT_VOCAB_SIZE},2048] after text installation"
+        )
+    text_state.wall_embedding_vocab = vocab
+    text_state.wall_embedding_ids = torch.empty(
+        max(WALL_PREFIX_BUCKETS), dtype=torch.int32, device="rpu"
+    )
+    text_state.wall_embedding_buckets = WALL_PREFIX_BUCKETS
+
+
 def _profile_scope(name: str):
     """Return a stable model-stage range for Torch profiler attribution.
 
@@ -334,6 +369,7 @@ class WallQwen35Runtime:
                 raise RuntimeError(
                     "Wall Qwen3.5 base install did not publish text runtime state"
                 )
+            _configure_padded_embedding(text_owner, text_state)
             _configure_prefill_chunks(text_state, optimized=self.wall_qwen35_opt)
             # A bucket's final GDN chunk has three possible native node/grid
             # envelopes (1, 2..31, or 32+ valid rows). Capacity covers the

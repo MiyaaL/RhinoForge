@@ -31,14 +31,45 @@ kernel 名称。
 
 ## Runtime 分层
 
-构建时可通过 `rpu_ops_DIR` 可选链接外部 `librpu_ops.so`。进程启动前设置
-`RPU_SOURCE_OPS=gelu,layernorm`，仅对符合条件的单核 FP16 SPM 调用启用源码实现；
-LayerNorm 不含 fused skip，且输入数值须符合算子库的约定范围。默认仍使用 reference，
-完整 reference 资产及 manifest 始终必需。源码 Program 使用独立缓存名称，并沿用
-框架原有 Graph 记录、持有、克隆和重放路径；库不拥有队列、张量或模型状态。
-选择在进程内固定，切换实现后应使用新进程。这是实验性算子接入，不扩展模型支持范围。
-另有仅供诊断的 `rmsnorm` 八核候选，需要带该能力的 SDK；不支持的调用直接报错，
-避免稳定性测试静默混用旧实现。精度与性能门槛均通过前，不改变默认选择。
+构建时可通过 `rpu_ops_DIR` 可选链接外部 `librpu_ops.so`。当前接入契约为 ABI 6；
+打包的 extension 会记录并在加载时校验 SDK 的 ABI、SONAME、文件哈希以及实际映射的
+动态库身份。进程启动前可用 `RPU_SOURCE_OPS` 从 `gelu`、`layernorm`、`rmsnorm`、
+`vision`、`action_prefix`、`embedding` 中显式选择源码实现，未选择时默认仍使用
+reference，完整 reference 资产及 manifest 始终必需。源码 Program 使用独立缓存名称，
+并沿用框架原有 Graph 记录、持有、克隆和重放路径；库不拥有队列、张量或模型状态。
+选择在进程内固定，切换实现后应使用新进程。
+
+`gelu`、`layernorm` 只替换符合约束的单核 FP16 SPM 调用；LayerNorm 不含 fused skip，
+且输入数值须符合算子库约定。`rmsnorm` 是仅供诊断的八核候选，不支持的调用直接报错，
+避免稳定性测试静默混用 reference。`vision`、`action_prefix`、`embedding` 也要求 ABI 6；
+其中不支持的 source profile 会在 launch 前失败。所有这些 opt-in 都不扩展模型支持范围，
+精度、生命周期和性能门槛通过前也不会改变默认选择。
+
+`RPU_SOURCE_OPS=vision` 选择有界 Wall Qwen3.5 FP16 Vision tower 的完整源码路径：
+八核、hidden 1024、merger 输出 2048，单帧偶数图像网格不超过 14x14，三个图像可在
+一次 packed 调用中合计处理最多 588 行。当前 retained Vision Graph 覆盖
+`patch_embedding`、`all_gather_f16`、`vision_add_f16`、`layernorm_f16`、`rope_f16`、
+`vision_qkv`、K/V cache insert、`flash_attention_varlen_f16`、`vision_o`、
+`vision_up/down`、`gelu_f16`、`merger_fc1/fc2`、`fill_f16` 和
+`all_reduce_residual`；不允许在一个已选择 source 的 Vision Graph 中混入 reference
+compute。Adapter 在 weight 转换前校验不可变选择，并持有对齐后的 weight、cache、RoPE
+table 和独立 merger LayerNorm output。复现方法及 release 边界见
+[Vision source 验证](vision_source_integration.md)。
+
+`RPU_SOURCE_OPS=action_prefix` 只替换 Wall Action 的请求前缀准备：ABI 6
+`copy_physical_prefix_f16` 用一次同步八核 launch 搬运六层 K/V physical cache，并将
+64-row bucket 尾部写零；该操作在 retained Action Graph 之外执行。Action denoise/decoder
+仍由现有 `qwen3_5_wall_action_loop`、`qwen3_5_action_forward` 路径管理 Graph、RoPE、
+cache 和 FP16 Euler 流程。当前联合 profile 尚未准入，因此同一进程不能同时选择
+`vision` 与 `action_prefix`。
+
+Wall 私有 prefill assembly 在 Graph capture 外调用
+`rpu::gather_embedding_padded(vocab, ids, valid_rows, output_rows)`。它只接受准确的
+FP16 `[256277,2048]` vocab、经 CPU 校验的 int32 ID，以及最多 384 行输出。默认路径用
+release `llama_gather_embedding` 搬运有效行并在 SPM 写 bitwise 正零尾部；
+`RPU_SOURCE_OPS=embedding` 则加载独立 ABI 6 `gather_embedding_f16`，在同一源码程序中
+完成 gather 和 padding。两条路径均在同步 kernel/DMA 前后重置 temporary SPM。
+源码程序和本地验证记录仅用于诊断，不能替代资产负责人准入并签名的合并 operator asset。
 
 ### Python API 与 adapter
 

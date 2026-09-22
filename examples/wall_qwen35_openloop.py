@@ -558,7 +558,9 @@ def _source_operator_selection() -> dict[str, Any]:
 
     raw = os.environ.get("RPU_SOURCE_OPS", "")
     tokens = [] if raw == "" else raw.split(",")
-    allowed = {"gelu", "layernorm", "rmsnorm", "vision", "action_prefix"}
+    allowed = {
+        "gelu", "layernorm", "rmsnorm", "vision", "action_prefix", "embedding"
+    }
     if any(not token or token not in allowed for token in tokens):
         raise RuntimeError(
             "native initialization accepted an invalid RPU_SOURCE_OPS value"
@@ -598,12 +600,31 @@ def _source_operator_selection() -> dict[str, Any]:
         raise RuntimeError(
             "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
         )
+    embedding_query = getattr(
+        getattr(rpu_backend, "_cpp_ext", None),
+        "_source_embedding_enabled",
+        None,
+    )
+    if not callable(embedding_query):
+        if "embedding" in normalized:
+            raise RuntimeError(
+                "RPU_SOURCE_OPS=embedding requires a rebuilt RhinoForge package "
+                "that can report the effective Embedding selection"
+            )
+        embedding_enabled = False
+    else:
+        embedding_enabled = bool(embedding_query())
+    if embedding_enabled != ("embedding" in normalized):
+        raise RuntimeError(
+            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+        )
     return {
         "normalized": normalized,
         "vision_implementation": "source" if vision_enabled else "reference",
         "action_prefix_implementation": (
             "source" if action_prefix_enabled else "reference"
         ),
+        "embedding_implementation": "source" if embedding_enabled else "reference",
     }
 
 

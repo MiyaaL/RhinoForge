@@ -10,6 +10,8 @@ TORCH_LIBRARY(rpu, m) {
   // Wall-OSS on-device embed/cast ops.
   m.def("gather_embedding(Tensor vocab, Tensor ids) -> Tensor",
         TORCH_FN(rpu_gather_embedding));
+  m.def("gather_embedding_padded(Tensor vocab, Tensor ids, int valid_rows, int output_rows) -> Tensor",
+        TORCH_FN(rpu_gather_embedding_padded));
   m.def("assemble_inputs_embeds(Tensor vocab, Tensor ids, Tensor merged, int img_start) -> Tensor",
         TORCH_FN(rpu_assemble_inputs_embeds));
   m.def("assemble_inputs_embeds_rev(Tensor vocab, Tensor ids, Tensor merged_window, Tensor rev_idx, Tensor runs) -> Tensor",

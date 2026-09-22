@@ -62,6 +62,12 @@ SPECIAL_TOKENS = (
 )
 
 
+def _profile_scope(name: str):
+    """Create one stable nested range inside ``wall_qwen35_preprocess``."""
+
+    return torch.profiler.record_function(name)
+
+
 @dataclass(frozen=True)
 class WallQwen35PreparedInput:
     """A single, unpadded Wall Qwen3.5 request and its action suffix."""
@@ -436,9 +442,11 @@ def _pack_image_array(image, dtype, output=None):
 
 
 def _resize_and_pack(image, size, box, dtype, output=None):
-    resized = (_resize_camera(image) if box is None else
-               image.resize(size, Image.Resampling.BICUBIC, box))
-    return _pack_image_array(resized, dtype, output)
+    with _profile_scope("wall_qwen35_preprocess_resize"):
+        resized = (_resize_camera(image) if box is None else
+                   image.resize(size, Image.Resampling.BICUBIC, box))
+    with _profile_scope("wall_qwen35_preprocess_fp16_normalize_patch_pack"):
+        return _pack_image_array(resized, dtype, output)
 
 
 def _submit_image_patches(values, sizes, executor, dtype, output=None):
@@ -672,6 +680,85 @@ def _numpy_image_inputs(image_processor, images, *, dtype=torch.float32, executo
     }
 
 
+def _tokenize_wall_prompt(
+    processor,
+    *,
+    prefix: str,
+    expanded_prefix: str,
+    postfix: str,
+    grids: torch.Tensor,
+    merge_length: int,
+):
+    """Tokenize the live prompt while preserving the admitted fast scaffold."""
+
+    tokenizer = processor.tokenizer
+    tensor_type = None if getattr(tokenizer, "is_fast", False) else "pt"
+    plan = getattr(processor, "_wall_prefix_plan", None)
+    if (
+        tensor_type is None
+        and plan is not None
+        and prefix.startswith(plan[0])
+        and tokenizer.backend_tokenizer.padding is None
+        and tokenizer.backend_tokenizer.truncation is None
+    ):
+        # The split is immediately after an admitted atomic vision-end token.
+        # Its no-strip metadata and backend guards preserve BPE boundaries.
+        # Instruction/state and all following text stay live.
+        encoded = tokenizer.backend_tokenizer.encode_batch(
+            [prefix[len(plan[0]):] + postfix], add_special_tokens=False
+        )[0]
+        leading = []
+        for chunk, (grid_t, grid_h, grid_w) in zip(plan[1], grids.tolist()):
+            leading.extend(chunk)
+            leading.extend(
+                [plan[2]] * (grid_t * grid_h * grid_w // merge_length)
+            )
+        leading.extend(plan[1][-1])
+        full = SimpleNamespace(
+            input_ids=[leading + encoded.ids],
+            attention_mask=[[1] * len(leading) + encoded.attention_mask],
+        )
+    else:
+        full = tokenizer(
+            [expanded_prefix + postfix],
+            return_tensors=tensor_type,
+            padding=True,
+            padding_side="right",
+            truncation=False,
+        )
+    atomic_id = getattr(processor, "_wall_atomic_action_id", None)
+    if (
+        tensor_type is None
+        and atomic_id is not None
+        and full.input_ids[0][-ACTION_HORIZON:] == [atomic_id] * ACTION_HORIZON
+    ):
+        # Cold admission proves the suffix tokens cannot consume prefix
+        # whitespace or merge across the boundary. Check all 32 IDs live.
+        prefix_length = len(full.input_ids[0]) - ACTION_HORIZON
+    else:
+        prefix_tokens = tokenizer(
+            [expanded_prefix],
+            return_tensors=tensor_type,
+            padding=False,
+            truncation=False,
+        )
+        prefix_length = (
+            len(prefix_tokens.input_ids[0])
+            if tensor_type is None
+            else int(prefix_tokens.input_ids.shape[1])
+        )
+    if tensor_type is None:
+        # Materialize known batch-one int64 arrays without recursive Python
+        # flatten/dispatch in HF's generic conversion.
+        full = SimpleNamespace(
+            input_ids=torch.from_numpy(np.asarray(full.input_ids, dtype=np.int64)),
+            attention_mask=torch.from_numpy(
+                np.asarray(full.attention_mask, dtype=np.int64)
+            ),
+        )
+    return full, prefix_length
+
+
 def prepare_wall_qwen35_input(
     processor,
     model,
@@ -697,14 +784,15 @@ def prepare_wall_qwen35_input(
             "initial Wall Qwen3.5 profile requires dataset_key='x2_normal'"
         )
 
-    apos_mask = _mask26(agent_pos_mask, name="agent_pos_mask")
-    action_mask = _mask26(dof_mask, name="dof_mask")
-    normalized = normalize_vector(state, state_min, state_delta, name="state")
-    state_string = digitize_state(normalized, apos_mask)
-    prefix, postfix = build_prompt(
-        instruction, camera_names, state_string=state_string,
-        dataset_key=dataset_key, robot_id=robot_id,
-    )
+    with _profile_scope("wall_qwen35_preprocess_state_preparation"):
+        apos_mask = _mask26(agent_pos_mask, name="agent_pos_mask")
+        action_mask = _mask26(dof_mask, name="dof_mask")
+        normalized = normalize_vector(state, state_min, state_delta, name="state")
+        state_string = digitize_state(normalized, apos_mask)
+        prefix, postfix = build_prompt(
+            instruction, camera_names, state_string=state_string,
+            dataset_key=dataset_key, robot_id=robot_id,
+        )
 
     values = []
     for name in camera_names:
@@ -741,9 +829,15 @@ def prepare_wall_qwen35_input(
         image_futures = _submit_image_patches(
             values, sizes, image_executor, pixel_dtype, pixel_tensor.numpy())
     else:
-        ordered_images = [_resize_camera(value) for value in values]
-        image_inputs = _numpy_image_inputs(
-                image_processor, ordered_images, dtype=pixel_dtype, executor=image_executor)
+        with _profile_scope("wall_qwen35_preprocess_resize"):
+            ordered_images = [_resize_camera(value) for value in values]
+        with _profile_scope("wall_qwen35_preprocess_fp16_normalize_patch_pack"):
+            image_inputs = _numpy_image_inputs(
+                image_processor,
+                ordered_images,
+                dtype=pixel_dtype,
+                executor=image_executor,
+            )
         grids = image_inputs["image_grid_thw"]
     try:
         if prefix.count("<|image_pad|>") != len(grids):
@@ -761,49 +855,15 @@ def prepare_wall_qwen35_input(
         expanded_prefix = expanded_prefix.replace(
             "<|placeholder|>", "<|image_pad|>"
         )
-        tokenizer = processor.tokenizer
-        tensor_type = None if getattr(tokenizer, "is_fast", False) else "pt"
-        plan = getattr(processor, "_wall_prefix_plan", None)
-        if (tensor_type is None and plan is not None and prefix.startswith(plan[0])
-                and tokenizer.backend_tokenizer.padding is None
-                and tokenizer.backend_tokenizer.truncation is None):
-            # The split is immediately after an admitted atomic vision-end
-            # token. Its no-strip metadata and backend guards preserve BPE
-            # boundaries. Instruction/state and all following text stay live.
-            encoded = tokenizer.backend_tokenizer.encode_batch(
-                [prefix[len(plan[0]):] + postfix], add_special_tokens=False)[0]
-            leading = []
-            for chunk, (grid_t, grid_h, grid_w) in zip(plan[1], grids.tolist()):
-                leading.extend(chunk)
-                leading.extend([plan[2]] * (grid_t * grid_h * grid_w // merge_length))
-            leading.extend(plan[1][-1])
-            full = SimpleNamespace(
-                input_ids=[leading + encoded.ids],
-                attention_mask=[[1] * len(leading) + encoded.attention_mask])
-        else:
-            full = tokenizer(
-                [expanded_prefix + postfix], return_tensors=tensor_type,
-                padding=True, padding_side="right", truncation=False,
+        with _profile_scope("wall_qwen35_preprocess_tokenizer"):
+            full, prefix_length = _tokenize_wall_prompt(
+                processor,
+                prefix=prefix,
+                expanded_prefix=expanded_prefix,
+                postfix=postfix,
+                grids=grids,
+                merge_length=merge_length,
             )
-        atomic_id = getattr(processor, "_wall_atomic_action_id", None)
-        if (tensor_type is None and atomic_id is not None
-                and full.input_ids[0][-ACTION_HORIZON:] == [atomic_id] * ACTION_HORIZON):
-            # Cold admission proves the suffix tokens cannot consume prefix
-            # whitespace or merge across the boundary. Check all 32 IDs live.
-            prefix_length = len(full.input_ids[0]) - ACTION_HORIZON
-        else:
-            prefix_tokens = tokenizer(
-                [expanded_prefix], return_tensors=tensor_type,
-                padding=False, truncation=False,
-            )
-            prefix_length = (len(prefix_tokens.input_ids[0]) if tensor_type is None
-                             else int(prefix_tokens.input_ids.shape[1]))
-        if tensor_type is None:
-            # Materialize known batch-one int64 arrays without recursive
-            # Python flatten/dispatch in HF's generic conversion.
-            full = SimpleNamespace(
-                input_ids=torch.from_numpy(np.asarray(full.input_ids, dtype=np.int64)),
-                attention_mask=torch.from_numpy(np.asarray(full.attention_mask, dtype=np.int64)))
         if prefix_length > MAX_ACTION_PREFIX_LENGTH:
             raise ValueError(
                 "Wall Qwen3.5 initial RPU action profile admits at most "
@@ -817,13 +877,17 @@ def prepare_wall_qwen35_input(
         if int(full.input_ids.shape[1]) - prefix_length != ACTION_HORIZON:
             raise ValueError("tokenizer did not encode each <|action|> as one token")
 
+        tokenizer = processor.tokenizer
         image_id = tokenizer.convert_tokens_to_ids("<|image_pad|>")
         mm = torch.from_numpy((full.input_ids.numpy() == image_id).astype(np.int32))
         position_ids = None
         fusion = getattr(model, "model", model)
         compute = getattr(fusion, "compute_3d_position_ids", None)
-        if callable(compute):
-            position_ids = _compute_wall_positions(fusion, compute, full, mm, grids)
+        with _profile_scope("wall_qwen35_preprocess_mrope"):
+            if callable(compute):
+                position_ids = _compute_wall_positions(
+                    fusion, compute, full, mm, grids
+                )
         if image_futures is not None:
             # Future order is camera then merge-row band, exactly the flattened
             # spatial patch order. No intermediate image assembly or second pool.

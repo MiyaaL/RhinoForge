@@ -919,7 +919,7 @@ def _install_qwen3_5_text_for_rpu_impl(
 
 
 def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
-                     position_ids=None):
+                     position_ids=None, valid_input_len=None):
     """Drive the RPU text decoder for one forward and return the RAW output.
 
     ``hidden`` is the already-embedded [B, seq, hidden] input (the orchestration
@@ -929,6 +929,12 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
 
     ``position_ids`` (optional [3, N] token-indexed T/H/W) drives the prefill
     partial M-RoPE; None ⇒ text-only arange (identical to the static table).
+
+    ``valid_input_len`` is private to fixed-profile callers that materialize an
+    already-padded embedding tensor before entering this function.  The tensor
+    shape remains the physical Graph execution length while cache position,
+    valid-prefill state, M-RoPE input validation, and the returned slice use
+    the logical length.  Generic Qwen3.5 callers leave it unset.
     """
     import torch
     import rpu_backend as _rb
@@ -949,8 +955,21 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
         hidden = hidden.contiguous()
     if attention_mask is not None and attention_mask.device.type != "rpu":
         attention_mask = attention_mask.to("rpu")
-    seq_len = hidden.shape[1]
-    real_len = seq_len
+    seq_len = int(hidden.shape[1])
+    if valid_input_len is None:
+        real_len = seq_len
+    else:
+        if (
+            isinstance(valid_input_len, bool)
+            or not isinstance(valid_input_len, Integral)
+            or not 1 <= int(valid_input_len) <= seq_len
+        ):
+            raise ValueError(
+                "Qwen3.5 valid_input_len must satisfy "
+                f"1 <= valid_input_len <= execution_len ({seq_len}), got "
+                f"{valid_input_len!r}."
+            )
+        real_len = int(valid_input_len)
     if cache.position + real_len > cache.max_seq_len:
         raise ValueError(
             f"Qwen3.5 cache capacity exceeded: position={cache.position}, "
@@ -973,6 +992,14 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
         prefill_bucket = _select_prefill_bucket(
             real_len, getattr(st, "prefill_bucket_sizes", None)
         )
+        if valid_input_len is not None and (
+            prefill_bucket is None or seq_len != prefill_bucket
+        ):
+            raise ValueError(
+                "Qwen3.5 pre-padded hidden shape must exactly match its fixed "
+                f"prefill bucket: logical_len={real_len}, execution_len={seq_len}, "
+                f"bucket={prefill_bucket}."
+            )
         plan_key = (
             real_len,
             prefill_bucket,

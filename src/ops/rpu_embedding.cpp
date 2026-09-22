@@ -11,10 +11,13 @@
 #include <ATen/ATen.h>
 #include <ATen/record_function.h>
 #include <c10/util/Half.h>
+#include <c10/util/ScopeExit.h>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "rpu_ops.h"
+#include "rpu_source_ops.h"
 #include "rpu_spm_allocator.h"
 
 using namespace ::rhino_lkn;
@@ -77,6 +80,38 @@ void rpu_launch_gather_embedding_kernel(
     wq->enqueu_kernel(*kernel, {(uint16_t)blk_cnt, (uint16_t)1, (uint16_t)1}, core_list);
 }
 
+#ifdef RPU_HAS_SOURCE_EMBEDDING
+static void rpu_launch_source_gather_embedding_kernel(
+    c10::Half *vocab_ptr,
+    int32_t *ids_ptr,
+    uint32_t out_spm_addr,
+    uint32_t vocab_rows,
+    uint32_t valid_rows,
+    uint32_t output_rows)
+{
+    const uint64_t ids_addr = RpuGetDevAddr(ids_ptr);
+    const uint64_t vocab_addr = RpuGetDevAddr(vocab_ptr);
+    const auto plan = rpu_source_ops::embedding_plan(
+        /*enabled=*/true, ids_addr, vocab_addr, out_spm_addr,
+        vocab_rows, valid_rows, output_rows);
+    TORCH_CHECK(plan,
+                "gather_embedding_padded: source ABI rejected the exact Wall "
+                "embedding profile");
+    TORCH_CHECK(plan->cores == 1,
+                "gather_embedding_padded: source launch must use one core");
+
+    auto *kernel = GET_KERNEL(std::string(rpu_ops::abi::name(plan->entry)));
+    TORCH_CHECK(kernel != nullptr,
+                "gather_embedding_padded: source program is unavailable");
+    TORCH_CHECK(rpu_ops::abi::apply(*kernel, *plan) == 0,
+                "gather_embedding_padded: source parameter binding failed");
+    auto *queue = GET_QUEUE(/*core_num=*/1);
+    queue->set_broadcast_mode(true);
+    queue->enqueu_kernel(
+        *kernel, {plan->grid[0], plan->grid[1], plan->grid[2]}, {0});
+}
+#endif
+
 // torch op: gather_embedding(vocab[V,H] fp16, ids[N] int32) -> [N,H] fp16, all RPU.
 // Stages through SPM (gather writes SPM, then DMA SPM→DDR) — see the file header
 // for why a direct >4 GB DDR output can't work with this kernel's g1b store.
@@ -127,6 +162,104 @@ at::Tensor rpu_gather_embedding(const at::Tensor &vocab, const at::Tensor &ids)
 
     SPM_ALLOC.reset_temporary();
     return out;
+}
+
+// Private Wall Qwen3.5 embedding entry. The CPU staging boundary validates ID
+// values before uploading them; this native entry validates the complete tensor
+// and shape contract without copying the IDs back to the host. The source
+// kernel additionally writes +0 for an out-of-range ID as a device-side safety
+// net. The opaque release kernel is used only for those caller-validated IDs.
+at::Tensor rpu_gather_embedding_padded(
+    const at::Tensor &vocab, const at::Tensor &ids,
+    int64_t valid_rows, int64_t output_rows)
+{
+    // This operation owns an immediate kernel + DMA sequence and resets the
+    // shared temporary arena. Reject an active Graph before profiling, tensor
+    // allocation, address resolution, allocator mutation, or SDK access.
+    TORCH_CHECK(!RpuKernelGraph::has_active(),
+                "gather_embedding_padded must run outside Graph capture");
+    RpuKernelGraph::check_direct_immediate_dma_allowed(
+        "gather_embedding_padded");
+    RECORD_FUNCTION("rpu::gather_embedding_padded", {});
+
+    constexpr int64_t kWallVocabRows = 256277;
+    constexpr int64_t kWallHidden = 2048;
+    constexpr int64_t kWallMaxRows = 384;
+    TORCH_CHECK(vocab.device().type() == at::kPrivateUse1 &&
+                    ids.device().type() == at::kPrivateUse1,
+                "gather_embedding_padded: vocab and ids must be RPU tensors");
+    TORCH_CHECK(vocab.dim() == 2 && vocab.scalar_type() == at::kHalf,
+                "gather_embedding_padded: vocab must be FP16 [V,2048]");
+    TORCH_CHECK(ids.dim() == 1 && ids.scalar_type() == at::kInt,
+                "gather_embedding_padded: ids must be int32 [valid_rows]");
+    TORCH_CHECK(vocab.is_contiguous() && ids.is_contiguous(),
+                "gather_embedding_padded: vocab and ids must be contiguous");
+    TORCH_CHECK(vocab.storage_offset() == 0 && ids.storage_offset() == 0,
+                "gather_embedding_padded: vocab and ids must start at their "
+                "aligned storage base");
+    TORCH_CHECK(vocab.size(0) == kWallVocabRows &&
+                    vocab.size(1) == kWallHidden,
+                "gather_embedding_padded: exact Wall vocab shape must be [",
+                kWallVocabRows, ",", kWallHidden, "], got ", vocab.sizes());
+    TORCH_CHECK(valid_rows >= 1 && valid_rows <= output_rows &&
+                    output_rows <= kWallMaxRows,
+                "gather_embedding_padded: require 1 <= valid_rows <= "
+                "output_rows <= ", kWallMaxRows, ", got ", valid_rows,
+                "/", output_rows);
+    TORCH_CHECK(ids.size(0) == valid_rows,
+                "gather_embedding_padded: ids length ", ids.size(0),
+                " does not match valid_rows ", valid_rows);
+
+    auto *vocab_ptr = const_cast<c10::Half *>(vocab.data_ptr<c10::Half>());
+    auto *ids_ptr = const_cast<int32_t *>(ids.data_ptr<int32_t>());
+    const uint64_t vocab_addr = RpuGetDevAddr(vocab_ptr);
+    const uint64_t ids_addr = RpuGetDevAddr(ids_ptr);
+    TORCH_CHECK(vocab_addr != 0 && (vocab_addr & 0xFFu) == 0,
+                "gather_embedding_padded: vocab must be 256B aligned");
+    TORCH_CHECK(ids_addr != 0 && (ids_addr & 0xFFu) == 0,
+                "gather_embedding_padded: ids must be 256B aligned");
+
+    if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+    SPM_ALLOC.reset_temporary();
+    auto reset_temporary = c10::make_scope_exit([] {
+        SPM_ALLOC.reset_temporary();
+    });
+
+    const int64_t output_elements = output_rows * kWallHidden;
+    const int64_t output_bytes = output_elements * sizeof(c10::Half);
+    using AR = SpmAllocator::AllocRequest;
+    const auto offsets = SPM_ALLOC.alloc_temporary_aliased({
+        AR{output_bytes, 1, 3},
+    });
+    const uint32_t output_spm = SPM_ALLOC.addr(0, offsets[0]);
+    auto output = at::empty({output_rows, kWallHidden}, vocab.options());
+
+#ifdef RPU_HAS_SOURCE_EMBEDDING
+    if (rpu_source_ops::configuration().embedding) {
+        rpu_launch_source_gather_embedding_kernel(
+            vocab_ptr, ids_ptr, output_spm,
+            static_cast<uint32_t>(kWallVocabRows),
+            static_cast<uint32_t>(valid_rows),
+            static_cast<uint32_t>(output_rows));
+    } else
+#endif
+    {
+        rpu_launch_gather_embedding_kernel(
+            vocab_ptr, ids_ptr, output_spm, valid_rows, kWallHidden,
+            /*num_cores=*/1);
+        if (output_rows > valid_rows) {
+            const uint32_t tail_spm = output_spm + static_cast<uint32_t>(
+                valid_rows * kWallHidden * sizeof(c10::Half));
+            rpu_launch_fill_spm_kernel(
+                tail_spm, (output_rows - valid_rows) * kWallHidden,
+                c10::Half(0x0000, c10::Half::from_bits()),
+                /*num_cores=*/1);
+        }
+    }
+
+    rpu_launch_spm_copy_ddr_dma_immediate(
+        output_spm, output.data_ptr<c10::Half>(), output_elements);
+    return output;
 }
 
 // torch op: assemble_inputs_embeds(vocab[V,H] fp16, ids[N] int32, merged[M,H] fp16,

@@ -13,11 +13,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--rmsnorm", action="store_true", help="Run the eight-core RMSNorm lifecycle hook")
+    parser.add_argument(
+        "--embedding-guard", action="store_true",
+        help="Verify gather_embedding_padded rejects active Graph before side effects",
+    )
     args = parser.parse_args()
+    if args.rmsnorm and args.embedding_guard:
+        parser.error("--rmsnorm and --embedding-guard are mutually exclusive")
     import torch  # Load the extension's Torch dependencies before dlopen.
 
     native = ctypes.CDLL(str(args.native.resolve(strict=True)), mode=ctypes.RTLD_GLOBAL)
-    hook = native.rpu_test_source_rmsnorm_graph if args.rmsnorm else native.rpu_test_source_ops_graph
+    if args.rmsnorm:
+        hook = native.rpu_test_source_rmsnorm_graph
+    elif args.embedding_guard:
+        hook = native.rpu_test_embedding_graph_guard
+    else:
+        hook = native.rpu_test_source_ops_graph
     hook.argtypes = []
     hook.restype = ctypes.c_int
     return hook()
