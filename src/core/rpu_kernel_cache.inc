@@ -540,8 +540,6 @@ void KernelCache::initialize() {
                              std::make_pair("vcache_insert_d256_f16",
                                  source.causal_cache ||
                                  lang_selected(rpu_source_ops::LangOp::Cache)),
-                             std::make_pair("causal_sdpa_d256_f16",
-                                 lang_selected(rpu_source_ops::LangOp::Cache)),
                              std::make_pair("causal_depthwise_conv1d_prefill_f16",
                                  lang_selected(rpu_source_ops::LangOp::Conv)),
                              std::make_pair("causal_depthwise_conv1d_step_f16",

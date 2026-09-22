@@ -15,6 +15,10 @@ The verifier admits only the checkpoint accepted by
 - GDN key/value head dimension 128 and convolution width four;
 - FP16 RPU inputs and weights with ACC32 where the selected kernel defines it;
 - physical prefix buckets 64, 128, 192, 256, 320 and 384;
+- logical A/B lengths 299/313 inside M320 and 321/383 inside M384; the
+  remaining physical rows are explicitly zeroed before every call;
+- Wall logical cache horizon 780, with every full-attention K/V allocation
+  retaining at least 49 physical 16-row blocks;
 - retained one-segment prefill Graphs and a retained decode Graph.
 
 M320 and M384 are mandatory. M384 is the only admitted source cache/resident
@@ -34,11 +38,12 @@ then produces the independent anchor.
 The release operator library is not an accuracy reference. It may be used by a
 separate performance campaign after correctness passes.
 
-Every final prefill output, the following decode output, and all 24 debug layer
-outputs must satisfy the fixed relative-L2 and row-cosine gates in the gold
-manifest. The last decoder layer is saved both before and after final norm so
-the native `L23_decoder_output` and `L23_final_norm_output` probes have exact
-counterparts.
+Every final prefill output, both following decode outputs, and all 24 debug
+layer outputs must satisfy the fixed relative-L2 and row-cosine gates in the
+gold manifest. The last decoder layer is saved both before and after final norm
+so the native `L23_decoder_output` and `L23_final_norm_output` probes have exact
+counterparts. Gold and candidate cache positions advance by logical rows, then
+by one for each decode token.
 
 ## Runtime and Graph gates
 
@@ -54,17 +59,56 @@ TMPDIR=/mnt/miyaa/tmp
 separate fresh process because it has a different intermediate layout and is
 the final, higher-risk board case.
 
-For each bucket the candidate runs prefix plus one decode token in A/B/A order
-with stable RPU input and cache storage. The receipt requires exact A replay,
-different B output, immutable inputs, finite FP16 outputs, one BUILD followed
-by stable REPLAY, zero recaptures, one physical segment, and
-`cache_invariant_ok()`. Debug export uses its separate diagnostic GraphCache.
+Production uses a global three-phase schedule: A1 builds every bucket in
+ascending order, B replays every old signature in descending order, then A2
+replays them again in ascending order. Each prefix is followed by two decode
+tokens. All RPU output objects remain live until all three phases finish; only
+then does the verifier copy them to CPU. This exposes stale input bindings and
+shared output storage. For every replay, cache size remains fixed, only the
+target replay counter increments, recapture stays zero, the Graph remains one
+segment, and `cache_invariant_ok()` remains true.
 
-The verifier saves the raw prefill and decode replay plans. It parses their
-kernel names and requires every selected exact source route. The convolution
-selector must appear in both the prefill and decode plans. At M384, `cache`
-requires source K/V insert while ordinary SDPA remains on the reference route.
-`resident_attention` requires the resident K/staged-V/SPM-SDPA chain.
+Debug export uses its separate diagnostic GraphCache and runs A/B/A per bucket.
+The second A must be bit exact with the first A at every one of the 24 layer
+exports, before final norm, after final norm, and at the returned output.
+
+The verifier saves the raw prefill and decode replay plans. It requires exact
+source kernel counts, and requires every unselected source kernel to occur zero
+times. For one complete Wall prefill Graph the fixed counts are:
+
+| Source route | Exact count |
+|---|---:|
+| RMSNorm | 79 |
+| full-attention QKV or compact QKV+expand | 6 per selected program |
+| GDN QKV-ZBA | 18 |
+| GateUp | 24 |
+| O projection | 24 |
+| Down projection | 24 |
+| prefill convolution | 54 |
+| scan / triangular inverse | 18 each |
+| all-reduce | 48 |
+| fill | 144 |
+| RoPE | 12 |
+| SiLU-mul | 42 |
+
+For `N=M/64`, the four fixed BMM counts are respectively `18N`,
+`18(1+N)`, `18(2+N)`, and `36N`; generic BMM must be zero. Decode permits only
+54 source step-convolution launches when `conv` is selected; all other source
+programs must be zero.
+
+At M384, `cache` requires six source K inserts and six ordinary V inserts;
+staged V and resident SDPA must be zero. Ordinary SDPA remains on the release
+route: the source KernelCache override is a static hard failure. The resident
+selector instead requires six K inserts, six staged V inserts, and six resident
+SDPA launches, while ordinary V and ordinary SDPA are zero. Outside M384 every
+source cache and resident-attention program must be zero.
+
+Before a PASS receipt is written, the verifier clears the debug, prefill, and
+decode GraphCaches, checks their empty invariants, and invokes the model handle
+finalizer. The receipt also binds the imported Python package tree, native
+extension, source-operator library and manifests, release kernel asset and its
+`.kernels` manifest, executable, runtime paths, environment, and Linux boot ID.
+Imports from `site-packages` or outside an explicit `PYTHONPATH` root fail.
 
 ## Reproduce
 
@@ -87,6 +131,12 @@ RhinoForge package and `librpu_ops` must come from the reviewed worktrees, and
 
 ```bash
 TMPDIR=/mnt/miyaa/tmp \
+MPLCONFIGDIR=/mnt/miyaa/tmp/wall-lang-mplconfig \
+PYTHONPATH=/path/to/reviewed/artifact/package \
+LD_LIBRARY_PATH=/path/to/rpu_ops/install/lib:/path/to/rhino/launch/lib \
+RPU_KERNEL_LIB_PATH=/path/to/release/kernel.ref \
+RPU_OPS_LIBRARY=/path/to/rpu_ops/install/lib/librpu_ops.so.1 \
+RHINO_LAUNCH_LIB_DIR=/path/to/rhino/launch/lib \
 RPU_SOURCE_OPS=lang RPU_QWEN35_LANG_SOURCE_OPS=all \
 RPU_GRAPH_MAX_SEGMENT_ENTRIES=32768 \
 RPU_GRAPH_MAX_SEGMENT_COMMAND_MB=8 \
@@ -99,15 +149,19 @@ python tests/lang_source_integration_validation.py candidate \
   --output /mnt/miyaa/tmp/wall-lang-candidate
 ```
 
-The output directory is private and must be outside the repository. It contains
-`receipt.json`, incremental `partial.json`, one raw prefill replay plan per
-bucket, and the decode replay plan. Gold also contains checkpoint-derived
-activation tensors. Do not commit or publish those tensors.
+Both `--gold` and `--output` must resolve to strict subdirectories of
+`/mnt/miyaa/tmp` and remain outside the source worktree. For a candidate run,
+gold must already exist as a directory and the two paths must be disjoint: they
+cannot be equal or ancestors of one another. The output directory is private
+and contains `receipt.json`, incremental `partial.json`, `teardown.json`, one
+raw prefill replay plan per bucket, and the decode replay plan. Gold also
+contains checkpoint-derived activation tensors. Do not commit or publish those
+tensors.
 
 ## Decision boundary
 
 A passing receipt covers the language component from embedded hidden input
-through the 24-layer prefill and one decode step. Vision preprocessing and
+through the 24-layer prefill and two decode steps. Vision preprocessing and
 encoding, embedding gather, language head, Action, complete policy quality,
 latency against the release library, and compact-QKV stability remain separate
 gates. Record each unrun gate as pending.

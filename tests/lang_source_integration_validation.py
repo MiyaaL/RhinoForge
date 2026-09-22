@@ -11,9 +11,11 @@ This program has two process-isolated phases:
 
 ``candidate``
     Installs the same checkpoint through ``install_qwen3_5_text_for_rpu``,
-    enables the retained Wall bucket GraphCache, and runs prefix/decode A/B/A.
-    It checks CPU-FP32 accuracy, per-layer debug exports, Graph BUILD/REPLAY,
-    cache invariants, and source-kernel coverage from raw replay plans.
+    enables the retained Wall bucket GraphCache, then runs global A1 ascending,
+    B descending, and A2 ascending prefix sweeps with two decode steps each.
+    It checks CPU-FP32 accuracy, per-layer debug A/B/A exports, Graph
+    BUILD/REPLAY, cache invariants, and exact source-kernel topology from raw
+    replay plans.
 
 Artifacts contain checkpoint-derived activations.  They must be written to a
 private directory outside the repository.  The current campaign uses
@@ -29,7 +31,14 @@ Example::
       python tests/lang_source_integration_validation.py gold \\
       --output /mnt/miyaa/tmp/wall-lang-gold
 
-    TMPDIR=/mnt/miyaa/tmp RPU_SOURCE_OPS=lang \\
+    TMPDIR=/mnt/miyaa/tmp \\
+      MPLCONFIGDIR=/mnt/miyaa/tmp/wall-lang-mplconfig \\
+      PYTHONPATH=/path/to/reviewed/artifact/package \\
+      LD_LIBRARY_PATH=/path/to/rpu_ops/install/lib:/path/to/rhino/launch/lib \\
+      RPU_KERNEL_LIB_PATH=/path/to/release/kernel.ref \\
+      RPU_OPS_LIBRARY=/path/to/rpu_ops/install/lib/librpu_ops.so.1 \\
+      RHINO_LAUNCH_LIB_DIR=/path/to/rhino/launch/lib \\
+      RPU_SOURCE_OPS=lang \\
       RPU_QWEN35_LANG_SOURCE_OPS=all \\
       RPU_GRAPH_MAX_SEGMENT_ENTRIES=32768 \\
       RPU_GRAPH_MAX_SEGMENT_COMMAND_MB=8 \\
@@ -67,6 +76,15 @@ ALL_BUCKETS = (64, 128, 192, 256, 320, 384)
 CORE_BUCKETS = frozenset((320, 384))
 HIDDEN_SIZE = 2048
 NUM_LAYERS = 24
+FULL_ATTENTION_LAYERS = 6
+GDN_LAYERS = 18
+MLP_LAYERS = 24
+WALL_MAX_SEQ_LENGTH = 780
+MIN_CACHE_BLOCKS = 49  # ceil(780 / 16)
+CASE_LOGICAL_LENGTHS = {
+    320: {"a": 299, "b": 313},
+    384: {"a": 321, "b": 383},
+}
 
 GOLD_SCHEMA = "rhinoforge-wall-lang-fp32-gold-v1"
 RECEIPT_SCHEMA = "rhinoforge-wall-lang-source-validation-v1"
@@ -149,6 +167,62 @@ DECODE_PLAN_KERNELS = {
 CACHE_KERNELS = frozenset(
     CATALOG_KERNELS["cache"] + CATALOG_KERNELS["resident_attention"]
 )
+ORDINARY_SDPA_KERNEL = "causal_sdpa_d256_f16"
+
+
+def source_kernel_exact_counts(bucket: int) -> dict[str, dict[str, dict[str, int]]]:
+    """Return exact source-kernel counts for one complete Wall graph."""
+    if bucket not in ALL_BUCKETS:
+        raise ValueError(f"unsupported Wall language bucket {bucket}")
+    subchunks = bucket // 64
+    return {
+        "rmsnorm": {"prefill": {"rmsnorm_f16": (
+            2 * NUM_LAYERS + 2 * FULL_ATTENTION_LAYERS +
+            GDN_LAYERS + 1
+        )}},
+        "qkv": {"prefill": {"lang_qkv": FULL_ATTENTION_LAYERS}},
+        "qkv_zba": {"prefill": {"lang_qkv_zba": GDN_LAYERS}},
+        "compact_qkv": {"prefill": {
+            "tp_qkv_compact_f16": FULL_ATTENTION_LAYERS,
+            "qkv_expand_kv_f16": FULL_ATTENTION_LAYERS,
+        }},
+        "gateup": {"prefill": {"lang_gateup": MLP_LAYERS}},
+        # Both full attention and GDN use a 2048x2048 output projection.
+        "o": {"prefill": {"lang_o": NUM_LAYERS}},
+        "down": {"prefill": {"lang_down": MLP_LAYERS}},
+        "conv": {
+            "prefill": {
+                "causal_depthwise_conv1d_prefill_f16": 3 * GDN_LAYERS,
+            },
+            "decode": {
+                "causal_depthwise_conv1d_step_f16": 3 * GDN_LAYERS,
+            },
+        },
+        "scan": {"prefill": {"cumsum_fp16": GDN_LAYERS}},
+        "tril": {"prefill": {"unit_tril_inv_fp16": GDN_LAYERS}},
+        "bmm": {"prefill": {
+            "bmm_fp16_spm_128x128x64_colcol": GDN_LAYERS * subchunks,
+            "bmm_fp16_spm_64x64x128_rowrow": GDN_LAYERS * (1 + subchunks),
+            "bmm_fp16_spm_64x128x64_rowcol": GDN_LAYERS * (2 + subchunks),
+            "bmm_fp16_spm_64x128x128_rowcol": GDN_LAYERS * (2 * subchunks),
+        }},
+        # One mixer reduction and one MLP reduction in every decoder layer.
+        "allreduce": {"prefill": {"all_reduce_residual": 2 * NUM_LAYERS}},
+        # Per GDN: two cold-state fills, five fixed guard fills, one decay fill.
+        "fill": {"prefill": {"fill_f16": 8 * GDN_LAYERS}},
+        "rope": {"prefill": {"rope_f16": 2 * FULL_ATTENTION_LAYERS}},
+        # Cache and resident attention are handled below because only M384 is
+        # eligible and the two paths have mutually exclusive V/SDPA programs.
+        "cache": {},
+        "resident_attention": {},
+        # One GDN output gate plus one MLP SwiGLU per corresponding layer.
+        "silu": {"prefill": {"silu_mul_fp16": GDN_LAYERS + MLP_LAYERS}},
+    }
+
+
+ALL_SOURCE_PLAN_KERNELS = frozenset().union(
+    *(set(kernels) for kernels in CATALOG_KERNELS.values())
+)
 
 REQUIRED_GRAPH_ENV = {
     "RPU_GRAPH_MAX_SEGMENT_ENTRIES": "32768",
@@ -230,6 +304,12 @@ def parse_buckets(raw: str | tuple[int, ...] | list[int]) -> tuple[int, ...]:
     if not CORE_BUCKETS.issubset(values):
         raise ValueError("language integration evidence must include core buckets 320 and 384")
     return values
+
+
+def case_logical_length(bucket: int, case_name: str) -> int:
+    if bucket not in ALL_BUCKETS or case_name not in {"a", "b"}:
+        raise ValueError(f"invalid Wall fixture key M{bucket}/{case_name}")
+    return CASE_LOGICAL_LENGTHS.get(bucket, {}).get(case_name, bucket)
 
 
 def parse_lang_selector(raw: str) -> tuple[str, ...]:
@@ -318,11 +398,15 @@ def source_untracked_path(name: str) -> bool:
 
 def source_identity(root: Path | str) -> dict:
     root = Path(root).resolve(strict=True)
+    git_environment = dict(os.environ)
+    git_environment["GIT_OPTIONAL_LOCKS"] = "0"
     tracked = subprocess.check_output(
-        ["git", "-C", str(root), "ls-files", "-z", "--cached"]
+        ["git", "-C", str(root), "ls-files", "-z", "--cached"],
+        env=git_environment,
     ).decode().split("\0")
     untracked = subprocess.check_output(
-        ["git", "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"]
+        ["git", "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"],
+        env=git_environment,
     ).decode().split("\0")
     names = tracked + [name for name in untracked if source_untracked_path(name)]
     rows = []
@@ -337,12 +421,16 @@ def source_identity(root: Path | str) -> dict:
     return {
         "root": str(root),
         "head": subprocess.check_output(
-            ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            text=True,
+            env=git_environment,
         ).strip(),
         "workspace_sha256": json_hash(rows),
         "file_count": len(rows),
         "status": subprocess.check_output(
-            ["git", "-C", str(root), "status", "--short"], text=True
+            ["git", "-C", str(root), "status", "--short"],
+            text=True,
+            env=git_environment,
         ).splitlines(),
     }
 
@@ -452,6 +540,89 @@ def runtime_files_identity() -> dict[str, str]:
     return {str(path): sha256(path) for path in sorted(files)}
 
 
+def boot_id() -> str:
+    value = Path("/proc/sys/kernel/random/boot_id").read_text(
+        encoding="ascii"
+    ).strip()
+    if not re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        value,
+    ):
+        raise RuntimeError(f"invalid Linux boot_id {value!r}")
+    return value
+
+
+def _tree_identity(root: Path) -> dict:
+    rows = []
+    for path in sorted(root.rglob("*")):
+        if (
+            not path.is_file()
+            or "__pycache__" in path.parts
+            or path.suffix not in {".py", ".so", ".json"}
+        ):
+            continue
+        rows.append((str(path.relative_to(root)), sha256(path)))
+    if not rows:
+        raise RuntimeError(f"imported package tree is empty: {root}")
+    return {
+        "root": str(root),
+        "file_count": len(rows),
+        "tree_sha256": json_hash(rows),
+        "files": dict(rows),
+    }
+
+
+def imported_package_identity(backend) -> dict:
+    package_init = Path(backend.__file__).resolve(strict=True)
+    package_root = package_init.parent
+    forbidden = {"site-packages", "dist-packages"}
+    if forbidden & set(package_root.parts):
+        raise RuntimeError(
+            f"candidate imported rpu_backend from an installed package: {package_root}"
+        )
+    pythonpath_roots = [
+        Path(value).expanduser().resolve()
+        for value in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+        if value
+    ]
+    if package_root.parent not in pythonpath_roots:
+        raise RuntimeError(
+            "candidate rpu_backend package parent is not an explicit PYTHONPATH "
+            f"entry: package={package_root}, PYTHONPATH={pythonpath_roots}"
+        )
+    extension = getattr(backend, "_cpp_ext", None)
+    native_raw = getattr(extension, "__file__", None)
+    if not native_raw:
+        raise RuntimeError("candidate native extension has no filesystem identity")
+    native = Path(native_raw).resolve(strict=True)
+    if package_root not in native.parents:
+        raise RuntimeError(
+            f"candidate native extension is outside imported package: {native}"
+        )
+    return {
+        "package": _tree_identity(package_root),
+        "package_init": {"path": str(package_init), "sha256": sha256(package_init)},
+        "native_extension": {"path": str(native), "sha256": sha256(native)},
+        "pythonpath_roots": [str(path) for path in pythonpath_roots],
+    }
+
+
+def kernel_asset_identity() -> dict:
+    raw = os.environ.get("RPU_KERNEL_LIB_PATH", "")
+    if not raw:
+        raise RuntimeError("candidate requires RPU_KERNEL_LIB_PATH")
+    asset = Path(raw).expanduser().resolve(strict=True)
+    if not asset.is_file():
+        raise RuntimeError(f"RPU kernel asset is not a file: {asset}")
+    manifest = Path(str(asset) + ".kernels").resolve(strict=True)
+    if not manifest.is_file():
+        raise RuntimeError(f"RPU kernel asset manifest is missing: {manifest}")
+    return {
+        "asset": {"path": str(asset), "sha256": sha256(asset)},
+        "manifest": {"path": str(manifest), "sha256": sha256(manifest)},
+    }
+
+
 def checkpoint_identity(manifest) -> dict:
     return {
         "root": str(manifest.root),
@@ -539,13 +710,13 @@ def make_fixtures(text_model, buckets: tuple[int, ...]):
         for name, seed in (("a", 3407), ("b", 93407)):
             generator = torch.Generator(device="cpu").manual_seed(seed)
             ids = torch.randint(
-                0, vocab, (1, maximum + 1), generator=generator, dtype=torch.long
+                0, vocab, (1, maximum + 2), generator=generator, dtype=torch.long
             )
             values = text_model.embed_tokens(ids).to(torch.float16).contiguous()
             cases[name] = {
                 "ids": ids.contiguous(),
                 "prefix": values[:, :maximum].clone(),
-                "decode": values[:, maximum:].clone(),
+                "decode": values[:, maximum:maximum + 2].clone(),
             }
     if torch.equal(cases["a"]["prefix"], cases["b"]["prefix"]):
         raise RuntimeError("deterministic A/B language fixtures unexpectedly match")
@@ -597,12 +768,18 @@ def cpu_anchor(text_model, prefix, decode) -> dict:
             # Native L23_layer_output is intentionally exported after final norm.
             layer_values[-1].copy_(final)
             capture["enabled"] = False
-            step = text_model(
-                inputs_embeds=decode.float(),
-                past_key_values=prefill.past_key_values,
-                use_cache=True, return_dict=True,
-            )
-            decode_final = step.last_hidden_state.detach().float().clone()
+            decode_outputs = []
+            past = prefill.past_key_values
+            for step_index in range(2):
+                step = text_model(
+                    inputs_embeds=decode[:, step_index:step_index + 1].float(),
+                    past_key_values=past, use_cache=True, return_dict=True,
+                )
+                past = step.past_key_values
+                decode_outputs.append(
+                    step.last_hidden_state.detach().float().clone()
+                )
+            decode_final = torch.cat(decode_outputs, dim=1)
     finally:
         for hook in hooks:
             hook.remove()
@@ -616,7 +793,7 @@ def cpu_anchor(text_model, prefix, decode) -> dict:
         "final": (1, rows, HIDDEN_SIZE),
         "layers": (NUM_LAYERS, 1, rows, HIDDEN_SIZE),
         "last_decoder_output": (1, rows, HIDDEN_SIZE),
-        "decode_final": (1, 1, HIDDEN_SIZE),
+        "decode_final": (1, 2, HIDDEN_SIZE),
     }
     for name, value in result.items():
         if tuple(value.shape) != expected[name] or not bool(torch.isfinite(value).all()):
@@ -652,6 +829,13 @@ def make_gold(args, output: Path, buckets: tuple[int, ...]) -> dict:
         "verifier_sha256": sha256(__file__),
         "checkpoint": checkpoint_identity(admitted),
         "buckets": list(buckets),
+        "logical_lengths": {
+            str(bucket): {
+                case: case_logical_length(bucket, case)
+                for case in ("a", "b")
+            }
+            for bucket in buckets
+        },
         "complete_bucket_envelope": buckets == ALL_BUCKETS,
         "language_parameter_manifest": parameters,
         "fixtures_sha256": sha256(fixture_path),
@@ -670,14 +854,14 @@ def make_gold(args, output: Path, buckets: tuple[int, ...]) -> dict:
             "acceptance": (
                 "finite shape match; relative_l2 <= sqrt(2*(1-0.999)); "
                 "row cosine mean >= 0.999 and minimum >= 0.90; all 24 layer "
-                "exports, final prefill, and post-prefill decode must pass"
+                "exports, final prefill, and both post-prefill decode steps must pass"
             ),
             "near_zero_rows": "reference norm <= 1e-8 uses max_abs <= 1e-6",
         },
         "dependencies": reference_dependencies(),
         "component_scope": (
             "Wall Qwen3.5 language backbone from embedded hidden input through "
-            "24 decoder layers and one decode step; Vision, embedding gather, "
+            "24 decoder layers and two decode steps; Vision, embedding gather, "
             "Action, lm_head, and policy task quality are outside this decision"
         ),
     }
@@ -686,7 +870,9 @@ def make_gold(args, output: Path, buckets: tuple[int, ...]) -> dict:
             print(f"CPU FP32 anchor M{bucket}/{case}", flush=True)
             anchor = cpu_anchor(
                 text_model,
-                cases[case]["prefix"][:, :bucket],
+                cases[case]["prefix"][
+                    :, :case_logical_length(bucket, case)
+                ],
                 cases[case]["decode"],
             )
             path = output / f"anchor-M{bucket}-{case}.pt"
@@ -731,6 +917,15 @@ def check_gold(args, buckets: tuple[int, ...]):
         raise RuntimeError(
             f"candidate buckets {buckets} differ from frozen gold {manifest.get('buckets')}"
         )
+    expected_logical_lengths = {
+        str(bucket): {
+            case: case_logical_length(bucket, case)
+            for case in ("a", "b")
+        }
+        for bucket in buckets
+    }
+    if manifest.get("logical_lengths") != expected_logical_lengths:
+        raise RuntimeError("frozen language gold has incompatible logical lengths")
     expected_references = {
         f"anchor-M{bucket}-{case}.pt"
         for bucket in buckets for case in ("a", "b")
@@ -898,99 +1093,138 @@ def dump_plan(cache, signature, path: Path) -> tuple[str, Counter]:
     return plan, kernels
 
 
+def ordinary_sdpa_source_override_disabled(source: str | None = None) -> bool:
+    if source is None:
+        source = (ROOT / "src/core/rpu_kernel_cache.inc").read_text(
+            encoding="utf-8"
+        )
+    return 'std::make_pair("causal_sdpa_d256_f16"' not in source
+
+
+def _count_requirement(stage: str, kernel: str, expected: int,
+                       observed: Counter) -> dict:
+    count = int(observed.get(kernel, 0))
+    return {
+        "stage": stage,
+        "kernel": kernel,
+        "expected_count": int(expected),
+        "count": count,
+        "passed": count == int(expected),
+    }
+
+
 def source_coverage(
     selected: tuple[str, ...], bucket: int,
     prefill_kernels: Counter, decode_kernels: Counter,
+    *, ordinary_override_disabled: bool | None = None,
 ) -> dict:
-    report = {"operators": {}, "passed": True}
+    """Require exact source topology and prove all unselected routes absent."""
     selected_set = set(selected)
+    exact = source_kernel_exact_counts(bucket)
+    expected_prefill = {name: 0 for name in ALL_SOURCE_PLAN_KERNELS}
+    expected_decode = {name: 0 for name in ALL_SOURCE_PLAN_KERNELS}
+
     for op in selected:
         if op in {"cache", "resident_attention"}:
             continue
-        requirements = []
-        for name in PREFILL_PLAN_KERNELS.get(op, ()):
-            requirements.append({
-                "stage": "prefill", "kernel": name,
-                "count": int(prefill_kernels.get(name, 0)),
-            })
-        for name in DECODE_PLAN_KERNELS.get(op, ()):
-            requirements.append({
-                "stage": "decode", "kernel": name,
-                "count": int(decode_kernels.get(name, 0)),
-            })
-        passed = bool(requirements) and all(row["count"] > 0 for row in requirements)
-        report["operators"][op] = {
-            "decision": "exact source route required",
-            "requirements": requirements,
-            "passed": passed,
-        }
-        report["passed"] &= passed
+        for stage, kernels in exact[op].items():
+            destination = expected_prefill if stage == "prefill" else expected_decode
+            destination.update(kernels)
 
     cache_selected = "cache" in selected_set
     resident_selected = "resident_attention" in selected_set
-    if cache_selected or resident_selected:
-        observed = sorted(name for name in CACHE_KERNELS if prefill_kernels.get(name, 0))
-        if bucket != 384:
-            passed = not observed
-            decision = {
-                "decision": "explicit reference fallback outside exact M384 envelope",
-                "eligible": False,
-                "prohibited_source_kernels_observed": observed,
-                "passed": passed,
-            }
-            if cache_selected:
-                report["operators"]["cache"] = decision
-            if resident_selected:
-                report["operators"]["resident_attention"] = dict(decision)
-            report["passed"] &= passed
-        elif resident_selected:
-            requirements = [
-                {"stage": "prefill", "kernel": name,
-                 "count": int(prefill_kernels.get(name, 0))}
-                for name in CATALOG_KERNELS["resident_attention"]
-            ]
-            passed = all(row["count"] > 0 for row in requirements)
-            report["operators"]["resident_attention"] = {
-                "decision": "exact M384 resident K/staged-V/SDPA source chain required",
-                "eligible": True,
-                "requirements": requirements,
-                "passed": passed,
-            }
-            if cache_selected:
-                report["operators"]["cache"] = {
-                    "decision": "resident_attention owns the shared exact-M384 cache chain",
-                    "eligible": True,
-                    "requirements": requirements,
-                    "passed": passed,
-                }
-            report["passed"] &= passed
-        else:
-            requirements = [
-                {"stage": "prefill", "kernel": name,
-                 "count": int(prefill_kernels.get(name, 0))}
-                for name in CATALOG_KERNELS["cache"]
-            ]
-            passed = all(row["count"] > 0 for row in requirements)
-            report["operators"]["cache"] = {
-                "decision": (
-                    "exact M384 source K/V insert required; ordinary SDPA remains "
-                    "on the reference route"
-                ),
-                "eligible": True,
-                "requirements": requirements,
-                "passed": passed,
-            }
-            report["passed"] &= passed
-    report["observed_source_kernel_counts"] = {
-        "prefill": {
-            name: int(prefill_kernels[name])
-            for name in sorted(set(prefill_kernels) & set().union(*map(set, CATALOG_KERNELS.values())))
+    if bucket == 384 and resident_selected:
+        expected_prefill.update({
+            "kcache_insert_d256_f16": FULL_ATTENTION_LAYERS,
+            "vcache_insert_staged_d256_f16": FULL_ATTENTION_LAYERS,
+            "causal_sdpa_prefix_spm_d256_f16": FULL_ATTENTION_LAYERS,
+        })
+    elif bucket == 384 and cache_selected:
+        expected_prefill.update({
+            "kcache_insert_d256_f16": FULL_ATTENTION_LAYERS,
+            "vcache_insert_d256_f16": FULL_ATTENTION_LAYERS,
+        })
+
+    # Generic BMM is an ABI/catalog probe only and must never enter this exact
+    # Wall graph. Every unselected source program also remains exactly absent.
+    expected_prefill["bmm_fp16_spm"] = 0
+    expected_decode["bmm_fp16_spm"] = 0
+    prefill_requirements = [
+        _count_requirement("prefill", name, expected_prefill[name], prefill_kernels)
+        for name in sorted(expected_prefill)
+    ]
+    decode_requirements = [
+        _count_requirement("decode", name, expected_decode[name], decode_kernels)
+        for name in sorted(expected_decode)
+    ]
+
+    if ordinary_override_disabled is None:
+        ordinary_override_disabled = ordinary_sdpa_source_override_disabled()
+    ordinary_plan_count = int(prefill_kernels.get(ORDINARY_SDPA_KERNEL, 0))
+    ordinary_route = {
+        "kernel": ORDINARY_SDPA_KERNEL,
+        "source_kernel_cache_override_disabled": bool(
+            ordinary_override_disabled
+        ),
+        "plan_count": ordinary_plan_count,
+        "plan_count_role": (
+            "release/reference route; the shared plan name is not source evidence"
+        ),
+        "passed": bool(ordinary_override_disabled),
+    }
+    if resident_selected and bucket == 384:
+        # The resident path bypasses ordinary SDPA entirely, so even the release
+        # plan name must be absent for all six full-attention layers.
+        ordinary_route["expected_plan_count"] = 0
+        ordinary_route["passed"] &= ordinary_plan_count == 0
+
+    all_requirements = prefill_requirements + decode_requirements
+    passed = bool(
+        ordinary_route["passed"]
+        and all(row["passed"] for row in all_requirements)
+    )
+    report = {
+        "passed": passed,
+        "topology": {
+            "full_attention_layers": FULL_ATTENTION_LAYERS,
+            "gdn_layers": GDN_LAYERS,
+            "mlp_layers": MLP_LAYERS,
+            "gdn_subchunks": bucket // 64,
         },
-        "decode": {
-            name: int(decode_kernels[name])
-            for name in sorted(set(decode_kernels) & set().union(*map(set, CATALOG_KERNELS.values())))
+        "requirements": all_requirements,
+        "ordinary_sdpa_route": ordinary_route,
+        "operators": {},
+        "observed_source_kernel_counts": {
+            "prefill": {
+                name: int(prefill_kernels.get(name, 0))
+                for name in sorted(ALL_SOURCE_PLAN_KERNELS)
+            },
+            "decode": {
+                name: int(decode_kernels.get(name, 0))
+                for name in sorted(ALL_SOURCE_PLAN_KERNELS)
+            },
         },
     }
+
+    for op in selected:
+        names = set(CATALOG_KERNELS[op])
+        rows = [row for row in all_requirements if row["kernel"] in names]
+        if op in {"cache", "resident_attention"} and bucket != 384:
+            decision = "explicit reference fallback outside exact M384 envelope"
+        elif op == "cache" and resident_selected:
+            decision = "resident attention owns the exact M384 cache chain"
+        elif op == "cache" and bucket == 384:
+            decision = "exact M384 K/V inserts; ordinary SDPA stays reference"
+        else:
+            decision = "exact source route and structural count required"
+        report["operators"][op] = {
+            "decision": decision,
+            "eligible": op not in {"cache", "resident_attention"} or bucket == 384,
+            "requirements": rows,
+            "passed": bool(ordinary_route["passed"] and all(
+                row["passed"] for row in rows
+            )),
+        }
     return report
 
 
@@ -1025,12 +1259,61 @@ def native_selection_identity(backend, selected: tuple[str, ...]) -> dict:
     }
 
 
-def install_candidate(args, admitted, cases, buckets):
+def validate_wall_cache_capacity(state, cache, layer_types) -> dict:
+    expected_full = (3, 7, 11, 15, 19, 23)
+    full_layers = tuple(
+        index for index, layer_type in enumerate(layer_types)
+        if layer_type == "full_attention"
+    )
+    shapes = []
+    for layer_index in full_layers:
+        for kind, tensors in (("k", cache.k_caches), ("v", cache.v_caches)):
+            shape = tuple(int(value) for value in tensors[layer_index].shape)
+            shapes.append({"layer": layer_index, "kind": kind, "shape": list(shape)})
+    shape_ok = bool(shapes) and all(
+        len(row["shape"]) == 7
+        and row["shape"][0] == 1
+        and row["shape"][1] >= MIN_CACHE_BLOCKS
+        and row["shape"][2:] == [1, 16, 8, 16, 16]
+        for row in shapes
+    )
+    result = {
+        "wall_max_seq_len": WALL_MAX_SEQ_LENGTH,
+        "state_max_seq_len": int(state.max_seq_len),
+        "cache_max_seq_len": int(cache.max_seq_len),
+        "cache_allocated_max_seq_len": int(cache.allocated_max_seq_len),
+        "minimum_cache_blocks": MIN_CACHE_BLOCKS,
+        "full_attention_layers": list(full_layers),
+        "cache_shapes": shapes,
+    }
+    result["passed"] = bool(
+        full_layers == expected_full
+        and result["state_max_seq_len"] == WALL_MAX_SEQ_LENGTH
+        and result["cache_max_seq_len"] == WALL_MAX_SEQ_LENGTH
+        and result["cache_allocated_max_seq_len"] >= WALL_MAX_SEQ_LENGTH
+        and shape_ok
+    )
+    if not result["passed"]:
+        raise RuntimeError(
+            "Wall language cache capacity contract failed: "
+            + json.dumps(result, sort_keys=True)
+        )
+    return result
+
+
+def install_candidate(args, admitted, cases, buckets, lifecycle=None):
     import torch
     import rpu_backend as backend
     from rpu_backend.adapters.qwen3_5 import Qwen3_5Cache
     from rpu_backend.adapters.qwen3_5.text import install_qwen3_5_text_for_rpu
+    from rpu_backend.adapters.wall_qwen35.preprocessing import MAX_SEQ_LENGTH
     from rpu_backend.adapters.wall_qwen35.runtime import _configure_prefill_chunks
+
+    if MAX_SEQ_LENGTH != WALL_MAX_SEQ_LENGTH:
+        raise RuntimeError(
+            f"Wall MAX_SEQ_LENGTH changed to {MAX_SEQ_LENGTH}; expected "
+            f"{WALL_MAX_SEQ_LENGTH}"
+        )
 
     text_model, top_config, parameters = load_language_model(args.checkpoint, admitted)
     # The frozen fixture already binds the exact embedding output.  The direct
@@ -1038,9 +1321,14 @@ def install_candidate(args, admitted, cases, buckets):
     text_model.embed_tokens = torch.nn.Identity()
     gc.collect()
     install_qwen3_5_text_for_rpu(
-        text_model, top_config, max_seq_len=max(buckets), _cpu_stage_weights=True
+        text_model, top_config, max_seq_len=MAX_SEQ_LENGTH,
+        _cpu_stage_weights=True
     )
     state = text_model._rpu_qwen3_5
+    if lifecycle is not None:
+        # Publish ownership immediately after installation so every later
+        # failure, including cache-capacity validation, can release it.
+        lifecycle["state"] = state
     _configure_prefill_chunks(state, optimized=True)
     state.prefill_graph_cache = backend.graph.GraphCache(
         max_entries=len(buckets), require_single_segment=True
@@ -1050,9 +1338,12 @@ def install_candidate(args, admitted, cases, buckets):
     state.prefill_graph_op_id = "rpu_wall_qwen35_lang_e2e"
     state.prefill_rope_cache = None
     cache = Qwen3_5Cache.from_config(
-        top_config.text_config, max_seq_len=max(buckets)
+        top_config.text_config, max_seq_len=MAX_SEQ_LENGTH
     )
-    return text_model, top_config, cache, parameters
+    cache_contract = validate_wall_cache_capacity(
+        state, cache, top_config.text_config.layer_types
+    )
+    return text_model, top_config, cache, parameters, cache_contract
 
 
 def _cpu_output(value, shape) -> tuple[object, dict]:
@@ -1077,11 +1368,11 @@ def _cpu_output(value, shape) -> tuple[object, dict]:
     return cpu, contract
 
 
-def debug_layers(handle_rows: int):
+def debug_layers(physical_rows: int, logical_rows: int):
     import torch
 
     layers = torch.empty(
-        (NUM_LAYERS, 1, handle_rows, HIDDEN_SIZE), dtype=torch.float16
+        (NUM_LAYERS, 1, logical_rows, HIDDEN_SIZE), dtype=torch.float16
     )
     names = set(torch.rpu.list_debug_tensors())
     expected = {f"L{index}_layer_output" for index in range(NUM_LAYERS)} | {
@@ -1092,12 +1383,22 @@ def debug_layers(handle_rows: int):
         raise RuntimeError("language debug export is missing: " + ", ".join(missing))
     for index in range(NUM_LAYERS):
         value = torch.rpu.get_debug_tensor(f"L{index}_layer_output").cpu()
-        if tuple(value.shape) != (1, handle_rows, HIDDEN_SIZE):
+        if tuple(value.shape) != (1, physical_rows, HIDDEN_SIZE):
             raise RuntimeError(f"debug L{index} has shape {tuple(value.shape)}")
-        layers[index].copy_(value)
+        layers[index].copy_(value[:, :logical_rows])
     decoder = torch.rpu.get_debug_tensor("L23_decoder_output").cpu().clone()
     final = torch.rpu.get_debug_tensor("L23_final_norm_output").cpu().clone()
-    return {"layers": layers, "last_decoder_output": decoder, "final": final}
+    if tuple(decoder.shape) != (1, physical_rows, HIDDEN_SIZE):
+        raise RuntimeError(
+            f"debug L23 decoder output has shape {tuple(decoder.shape)}"
+        )
+    if tuple(final.shape) != (1, physical_rows, HIDDEN_SIZE):
+        raise RuntimeError(f"debug final output has shape {tuple(final.shape)}")
+    return {
+        "layers": layers,
+        "last_decoder_output": decoder[:, :logical_rows].contiguous(),
+        "final": final[:, :logical_rows].contiguous(),
+    }
 
 
 def compare_case(anchor, production, debug) -> dict:
@@ -1131,11 +1432,43 @@ def compare_case(anchor, production, debug) -> dict:
 def candidate_execution_identity(args, backend, loaded_ops) -> dict:
     import torch
 
+    required_environment = (
+        "PYTHONPATH", "LD_LIBRARY_PATH", "MPLCONFIGDIR",
+        "RHINO_LAUNCH_LIB_DIR", "RPU_KERNEL_LIB_PATH",
+    )
+    missing_environment = [
+        name for name in required_environment if not os.environ.get(name)
+    ]
+    if missing_environment:
+        raise RuntimeError(
+            "candidate identity environment is incomplete: "
+            + ", ".join(missing_environment)
+        )
+    mplconfigdir = Path(os.environ["MPLCONFIGDIR"]).expanduser().resolve()
+    ensure_campaign_artifact_path(mplconfigdir)
+    ld_roots = [
+        Path(value).expanduser().resolve()
+        for value in os.environ["LD_LIBRARY_PATH"].split(os.pathsep)
+        if value
+    ]
+    ops_library = Path(
+        loaded_ops["loader_identity"]["path"]
+    ).resolve(strict=True)
+    launch_root = Path(
+        os.environ.get("RHINO_LAUNCH_LIB_DIR", "")
+    ).expanduser().resolve(strict=True)
+    if ops_library.parent not in ld_roots or launch_root not in ld_roots:
+        raise RuntimeError(
+            "LD_LIBRARY_PATH does not bind the loaded rpu_ops and Rhino Launch "
+            f"directories: roots={ld_roots}"
+        )
+    package_identity = imported_package_identity(backend)
     environment = {}
     for key in (
         "TMPDIR", "RPU_SOURCE_OPS", "RPU_QWEN35_LANG_SOURCE_OPS",
         "RPU_KERNEL_LIB_PATH", "RPU_OPS_LIBRARY", "RPU_OPS_LIB_PATH",
         "RPU_SOURCE_OPS_LIB_PATH", "RHINO_LAUNCH_LIB_DIR",
+        "PYTHONPATH", "LD_LIBRARY_PATH", "MPLCONFIGDIR",
         *REQUIRED_GRAPH_ENV,
     ):
         if key in os.environ:
@@ -1144,15 +1477,98 @@ def candidate_execution_identity(args, backend, loaded_ops) -> dict:
         "rhinoforge": source_identity(ROOT),
         "rpu_ops": source_identity(args.rpu_ops_root),
         "loaded_rpu_ops": loaded_ops,
+        "imported_package": package_identity,
+        "kernel_asset": kernel_asset_identity(),
         "runtime_files": runtime_files_identity(),
         "runtime_environment": environment,
+        "sys_executable": str(Path(sys.executable).resolve(strict=True)),
+        "identity_contract": {
+            "site_packages_rejected": True,
+            "pythonpath_bound_package": True,
+            "ld_library_path_bound_rpu_ops": True,
+            "ld_library_path_bound_rhino_launch": True,
+            "mplconfigdir": str(mplconfigdir),
+            "passed": True,
+        },
         "torch": torch.__version__,
         "rpu_backend_path": str(Path(backend.__file__).resolve()),
         "verifier_sha256": sha256(__file__),
     }
 
 
-def validate_candidate(args, output, manifest, cases, admitted, buckets, selected):
+def _prefix_slot_matches(slot, source, logical_len: int) -> bool:
+    import torch
+
+    active_ok = torch.equal(slot[:, :logical_len].cpu(), source[:, :logical_len])
+    tail = slot[:, logical_len:].cpu()
+    return bool(active_ok and (not tail.numel() or not torch.count_nonzero(tail)))
+
+
+def _prepare_prefix_slot(slot, source, logical_len: int) -> bool:
+    slot.zero_()
+    slot[:, :logical_len].copy_(source[:, :logical_len])
+    return _prefix_slot_matches(slot, source, logical_len)
+
+
+def teardown_candidate(state) -> dict:
+    import torch
+
+    caches = {}
+    errors = []
+    debug_cleanup = {"passed": False}
+    try:
+        torch.rpu.set_debug_export(False)
+        torch.rpu.clear_debug_tensors()
+        debug_cleanup = {"passed": True}
+    except BaseException as error:
+        debug_cleanup = {"passed": False, "error": repr(error)}
+        errors.append(f"debug_export: {error}")
+    for name in ("prefill_debug_graph_cache", "prefill_graph_cache", "graph_cache"):
+        value = getattr(state, name, None)
+        if value is None:
+            caches[name] = {"present": False, "passed": name == "prefill_debug_graph_cache"}
+            continue
+        try:
+            value.clear()
+            row = {
+                "present": True,
+                "size": int(value.size()),
+                "invariant_ok": bool(value.cache_invariant_ok()),
+            }
+            row["passed"] = row["size"] == 0 and row["invariant_ok"]
+        except BaseException as error:
+            row = {"present": True, "passed": False, "error": repr(error)}
+            errors.append(f"{name}: {error}")
+        caches[name] = row
+    finalizer = getattr(state, "handle_finalizer", None)
+    try:
+        if finalizer is None:
+            raise RuntimeError("candidate handle has no finalizer")
+        if finalizer.alive:
+            finalizer()
+        finalizer_passed = not finalizer.alive
+    except BaseException as error:
+        finalizer_passed = False
+        errors.append(f"handle_finalizer: {error}")
+    result = {
+        "attempted": True,
+        "debug_export_cleanup": debug_cleanup,
+        "graph_caches": caches,
+        "handle_finalizer_released": finalizer_passed,
+        "errors": errors,
+    }
+    result["passed"] = bool(
+        finalizer_passed
+        and debug_cleanup["passed"]
+        and not errors
+        and all(row["passed"] for row in caches.values())
+    )
+    return result
+
+
+def _validate_candidate_body(
+    args, output, manifest, cases, admitted, buckets, selected, lifecycle,
+):
     import torch
     import rpu_backend as backend
     from rpu_backend.adapters.qwen3_5.text import run_qwen3_5_text
@@ -1177,17 +1593,18 @@ def validate_candidate(args, output, manifest, cases, admitted, buckets, selecte
         "execution_identity": execution_identity,
     })
 
-    text_model, _top_config, cache, parameters = install_candidate(
-        args, admitted, cases, buckets
+    text_model, _top_config, cache, parameters, cache_contract = install_candidate(
+        args, admitted, cases, buckets, lifecycle
     )
     if parameters != manifest["language_parameter_manifest"]:
         raise RuntimeError("candidate language parameter manifest differs from gold")
     state = text_model._rpu_qwen3_5
-    decode_slot = cases["a"]["decode"].clone().to("rpu")
+    decode_slot = cases["a"]["decode"][:, :1].clone().to("rpu")
     report = {
         "selection": selection,
         "catalog_required": sorted(required_catalog),
         "catalog_missing": missing_catalog,
+        "cache_capacity_contract": cache_contract,
         "buckets": {},
         "hard_gates_passed": True,
         "numeric_gates_passed": True,
@@ -1200,167 +1617,352 @@ def validate_candidate(args, output, manifest, cases, admitted, buckets, selecte
     decode_call_index = 0
     decode_plan = ""
     decode_kernels = Counter()
+    bucket_data = {}
+    for bucket in buckets:
+        bucket_data[bucket] = {
+            "slot": torch.zeros(
+                (1, bucket, HIDDEN_SIZE), dtype=torch.float16, device="rpu"
+            ),
+            "signature": None,
+            "retained": [],
+            "graph_states": [],
+            "decode_states": [],
+            "input_ok": True,
+        }
 
-    for bucket_index, bucket in enumerate(buckets):
-        print(f"RPU language candidate M{bucket} A/B/A", flush=True)
-        prefix_slot = cases["a"]["prefix"][:, :bucket].clone().to("rpu")
+    schedule = (
+        ("a1_build_ascending", "a", tuple(buckets), 0),
+        ("b_replay_descending", "b", tuple(reversed(buckets)), 1),
+        ("a2_replay_ascending", "a", tuple(buckets), 2),
+    )
+    report["global_prefill_schedule"] = []
+    for phase, case_name, phase_buckets, expected_replays in schedule:
+        for phase_index, bucket in enumerate(phase_buckets):
+            data = bucket_data[bucket]
+            logical_len = case_logical_length(bucket, case_name)
+            print(
+                f"RPU language candidate {phase} M{bucket} "
+                f"logical={logical_len}", flush=True,
+            )
+            before_entries = {
+                repr(entry.signature): _entry_dict(entry)
+                for entry in state.prefill_graph_cache.snapshot()
+            }
+            cache.reset()
+            data["input_ok"] &= _prepare_prefix_slot(
+                data["slot"], cases[case_name]["prefix"], logical_len
+            )
+            prefill_out = run_qwen3_5_text(
+                text_model, data["slot"], cache, valid_input_len=logical_len
+            )
+            data["input_ok"] &= _prefix_slot_matches(
+                data["slot"], cases[case_name]["prefix"], logical_len
+            )
+            signature = state.prefill_graph_sig
+            if data["signature"] is None:
+                if phase != "a1_build_ascending":
+                    raise RuntimeError(f"M{bucket} replay preceded its BUILD")
+                data["signature"] = signature
+            elif signature != data["signature"]:
+                raise RuntimeError(
+                    f"M{bucket} changed Graph signature during {phase}"
+                )
+            expected_size = (
+                phase_index + 1
+                if phase == "a1_build_ascending"
+                else len(buckets)
+            )
+            graph_row = graph_state(
+                state.prefill_graph_cache, signature,
+                expected_size=expected_size,
+                expected_replays=expected_replays,
+            )
+            after_entries = {
+                repr(entry.signature): _entry_dict(entry)
+                for entry in state.prefill_graph_cache.snapshot()
+            }
+            signature_key = repr(signature)
+            if phase == "a1_build_ascending":
+                delta_ok = bool(
+                    set(after_entries) == set(before_entries) | {signature_key}
+                    and all(
+                        after_entries[key]["replay_count"]
+                        == before_row["replay_count"]
+                        and after_entries[key]["recapture_count"] == 0
+                        for key, before_row in before_entries.items()
+                    )
+                )
+            else:
+                delta_ok = set(after_entries) == set(before_entries)
+                for key, before_row in before_entries.items():
+                    increment = 1 if key == signature_key else 0
+                    after_row = after_entries.get(key, {})
+                    delta_ok &= bool(
+                        after_row.get("replay_count")
+                        == before_row["replay_count"] + increment
+                        and after_row.get("recapture_count") == 0
+                    )
+            graph_row.update({
+                "phase": phase,
+                "case": case_name,
+                "bucket": bucket,
+                "logical_len": logical_len,
+                "only_target_changed": bool(delta_ok),
+            })
+            graph_row["passed"] &= bool(delta_ok)
+            data["graph_states"].append(graph_row)
+
+            decode_outputs = []
+            for step_index in range(2):
+                decode_input = cases[case_name]["decode"][
+                    :, step_index:step_index + 1
+                ]
+                decode_slot.copy_(decode_input)
+                decode_out = run_qwen3_5_text(text_model, decode_slot, cache)
+                decode_outputs.append(decode_out)
+                data["input_ok"] &= torch.equal(decode_slot.cpu(), decode_input)
+                expected_position = logical_len + step_index + 1
+                if int(cache.position) != expected_position:
+                    raise RuntimeError(
+                        f"{phase} M{bucket} decode step {step_index} cache "
+                        f"position {cache.position} != {expected_position}"
+                    )
+                decode_entries = list(state.graph_cache.snapshot())
+                if len(decode_entries) != 1:
+                    raise RuntimeError(
+                        "decode GraphCache must retain exactly one signature"
+                    )
+                decode_row = graph_state(
+                    state.graph_cache, decode_entries[0].signature,
+                    expected_size=1, expected_replays=decode_call_index,
+                )
+                decode_row.update({
+                    "phase": phase,
+                    "case": case_name,
+                    "bucket": bucket,
+                    "step": step_index,
+                    "position": int(cache.position),
+                })
+                data["decode_states"].append(decode_row)
+                decode_call_index += 1
+            data["retained"].append({
+                "phase": phase,
+                "case": case_name,
+                "logical_len": logical_len,
+                "prefill": prefill_out,
+                "decode": decode_outputs,
+            })
+            report["global_prefill_schedule"].append({
+                "phase": phase,
+                "case": case_name,
+                "bucket": bucket,
+                "logical_len": logical_len,
+                "graph_state": graph_row,
+            })
+        write_json(output / "partial.json", report)
+
+    # Delay all CPU copies until A1/B/A2 has completed globally. This is an
+    # explicit retained-output ownership test across every cached signature.
+    for bucket in buckets:
+        data = bucket_data[bucket]
         production = {
             "a": {"prefill": [], "decode": []},
             "b": {"prefill": [], "decode": []},
         }
         output_contracts = []
-        graph_states = []
-        decode_states = []
-        input_immutable = True
-        for local_index, case_name in enumerate(("a", "b", "a")):
-            cache.reset()
-            prefix_cpu = cases[case_name]["prefix"][:, :bucket]
-            decode_input_cpu = cases[case_name]["decode"]
-            prefix_slot.copy_(prefix_cpu)
-            decode_slot.copy_(decode_input_cpu)
-            prefill_out = run_qwen3_5_text(
-                text_model, prefix_slot, cache, valid_input_len=bucket
-            )
+        for retained in data["retained"]:
+            logical_len = retained["logical_len"]
             prefill_cpu, prefill_contract = _cpu_output(
-                prefill_out, (1, bucket, HIDDEN_SIZE)
+                retained["prefill"], (1, logical_len, HIDDEN_SIZE)
             )
-            input_immutable &= torch.equal(prefix_slot.cpu(), prefix_cpu)
-            prefill_sig = state.prefill_graph_sig
-            graph_states.append(graph_state(
-                state.prefill_graph_cache, prefill_sig,
-                expected_size=bucket_index + 1,
-                expected_replays=local_index,
-            ))
-
-            decode_out = run_qwen3_5_text(text_model, decode_slot, cache)
-            decode_output_cpu, decode_contract = _cpu_output(
-                decode_out, (1, 1, HIDDEN_SIZE)
-            )
-            input_immutable &= torch.equal(decode_slot.cpu(), decode_input_cpu)
-            if int(cache.position) != bucket + 1:
-                raise RuntimeError(
-                    f"M{bucket} cache position {cache.position} != {bucket + 1}"
+            decode_values = []
+            decode_contracts = []
+            for value in retained["decode"]:
+                cpu_value, contract = _cpu_output(
+                    value, (1, 1, HIDDEN_SIZE)
                 )
-            decode_entries = list(state.graph_cache.snapshot())
-            if len(decode_entries) != 1:
-                raise RuntimeError("decode GraphCache must retain exactly one signature")
-            decode_sig = decode_entries[0].signature
-            decode_states.append(graph_state(
-                state.graph_cache, decode_sig, expected_size=1,
-                expected_replays=decode_call_index,
-            ))
-            decode_call_index += 1
+                decode_values.append(cpu_value)
+                decode_contracts.append(contract)
+            case_name = retained["case"]
             production[case_name]["prefill"].append(prefill_cpu)
-            production[case_name]["decode"].append(decode_output_cpu)
+            production[case_name]["decode"].append(
+                torch.cat(decode_values, dim=1)
+            )
             output_contracts.append({
+                "phase": retained["phase"],
                 "case": case_name,
+                "logical_len": logical_len,
                 "prefill": prefill_contract,
-                "decode": decode_contract,
+                "decode": decode_contracts,
             })
+        data["production"] = production
+        data["output_contracts"] = output_contracts
+        data["retained"].clear()
 
+    decode_entries = list(state.graph_cache.snapshot())
+    decode_sig = decode_entries[0].signature
+    decode_plan, decode_kernels = dump_plan(
+        state.graph_cache, decode_sig, output / "decode.replay-plan.txt"
+    )
+
+    for bucket in buckets:
+        data = bucket_data[bucket]
+        production = data["production"]
+        output_contracts = data["output_contracts"]
         prefill_plan_path = output / f"M{bucket}.prefill.replay-plan.txt"
         _prefill_plan, prefill_kernels = dump_plan(
-            state.prefill_graph_cache, state.prefill_graph_sig, prefill_plan_path
-        )
-        decode_entries = list(state.graph_cache.snapshot())
-        decode_sig = decode_entries[0].signature
-        decode_plan, decode_kernels = dump_plan(
-            state.graph_cache, decode_sig, output / "decode.replay-plan.txt"
+            state.prefill_graph_cache, data["signature"], prefill_plan_path
         )
 
-        debug = {}
+        debug_runs = []
         torch.rpu.set_debug_export(True)
         try:
             debug_cache_states = []
-            for case_name in ("a", "b"):
+            for local_index, case_name in enumerate(("a", "b", "a")):
                 torch.rpu.clear_debug_tensors()
                 cache.reset()
-                prefix_cpu = cases[case_name]["prefix"][:, :bucket]
-                prefix_slot.copy_(prefix_cpu)
+                logical_len = case_logical_length(bucket, case_name)
+                data["input_ok"] &= _prepare_prefix_slot(
+                    data["slot"], cases[case_name]["prefix"], logical_len
+                )
                 debug_out = run_qwen3_5_text(
-                    text_model, prefix_slot, cache, valid_input_len=bucket
+                    text_model, data["slot"], cache,
+                    valid_input_len=logical_len,
+                )
+                data["input_ok"] &= _prefix_slot_matches(
+                    data["slot"], cases[case_name]["prefix"], logical_len
                 )
                 debug_cpu, debug_contract = _cpu_output(
-                    debug_out, (1, bucket, HIDDEN_SIZE)
+                    debug_out, (1, logical_len, HIDDEN_SIZE)
                 )
-                tensors = debug_layers(bucket)
+                tensors = debug_layers(bucket, logical_len)
                 tensors["result_final"] = debug_cpu
                 tensors["output_contract"] = debug_contract
-                debug[case_name] = tensors
+                tensors["case"] = case_name
+                debug_runs.append(tensors)
                 debug_sig = state.prefill_debug_graph_sig
-                debug_cache_states.append({
-                    "signature": repr(debug_sig),
-                    "size": int(state.prefill_debug_graph_cache.size()),
-                    "invariant_ok": bool(state.prefill_debug_graph_cache.cache_invariant_ok()),
-                    "replays": sum(
-                        int(entry.replay_count)
-                        for entry in state.prefill_debug_graph_cache.snapshot()
-                    ),
-                })
+                debug_cache_states.append(graph_state(
+                    state.prefill_debug_graph_cache, debug_sig,
+                    expected_size=1, expected_replays=local_index,
+                ))
         finally:
             torch.rpu.set_debug_export(False)
             torch.rpu.clear_debug_tensors()
 
+        debug_a_first, debug_b, debug_a_second = debug_runs
+        debug_layer_bit_exact = [
+            bool(torch.equal(
+                debug_a_first["layers"][index],
+                debug_a_second["layers"][index],
+            ))
+            for index in range(NUM_LAYERS)
+        ]
+        debug_aux_bit_exact = {
+            name: bool(torch.equal(debug_a_first[name], debug_a_second[name]))
+            for name in ("last_decoder_output", "final", "result_final")
+        }
+        debug_exact_repeat = bool(
+            all(debug_layer_bit_exact) and all(debug_aux_bit_exact.values())
+        )
+
         comparisons = {}
+        debug_first = {"a": debug_a_first, "b": debug_b}
         for case_name in ("a", "b"):
             anchor = torch.load(
                 args.gold / f"anchor-M{bucket}-{case_name}.pt",
                 map_location="cpu", weights_only=True,
             )
             comparisons[case_name] = compare_case(
-                anchor, production[case_name], debug[case_name]
+                anchor, production[case_name], debug_first[case_name]
             )
             del anchor
 
         exact_repeat = bool(
-            torch.equal(production["a"]["prefill"][0], production["a"]["prefill"][1])
-            and torch.equal(production["a"]["decode"][0], production["a"]["decode"][1])
+            torch.equal(
+                production["a"]["prefill"][0],
+                production["a"]["prefill"][1],
+            )
+            and torch.equal(
+                production["a"]["decode"][0],
+                production["a"]["decode"][1],
+            )
         )
         distinct = bool(
-            not torch.equal(production["a"]["prefill"][0], production["b"]["prefill"][0])
-            and not torch.equal(production["a"]["decode"][0], production["b"]["decode"][0])
+            not torch.equal(
+                production["a"]["prefill"][0],
+                production["b"]["prefill"][0],
+            )
+            and not torch.equal(
+                production["a"]["decode"][0],
+                production["b"]["decode"][0],
+            )
         )
         debug_matches_production = bool(
-            torch.equal(debug["a"]["result_final"], production["a"]["prefill"][0])
-            and torch.equal(debug["b"]["result_final"], production["b"]["prefill"][0])
+            torch.equal(
+                debug_a_first["result_final"],
+                production["a"]["prefill"][0],
+            )
+            and torch.equal(
+                debug_b["result_final"], production["b"]["prefill"][0]
+            )
+            and torch.equal(
+                debug_a_second["result_final"],
+                production["a"]["prefill"][1],
+            )
         )
         hard = bool(
-            input_immutable and exact_repeat and distinct and debug_matches_production
+            data["input_ok"] and exact_repeat and distinct
+            and debug_exact_repeat and debug_matches_production
+            and all(row["prefill"]["passed"] for row in output_contracts)
             and all(
-                row[stage]["passed"]
-                for row in output_contracts for stage in ("prefill", "decode")
+                contract["passed"]
+                for row in output_contracts for contract in row["decode"]
             )
-            and debug["a"]["output_contract"]["passed"]
-            and debug["b"]["output_contract"]["passed"]
+            and all(run["output_contract"]["passed"] for run in debug_runs)
         )
         numeric = all(value["passed"] for value in comparisons.values())
-        graph_ok = all(value["passed"] for value in graph_states + decode_states)
+        graph_ok = all(
+            value["passed"] for value in (
+                data["graph_states"] + data["decode_states"]
+                + debug_cache_states
+            )
+        )
         coverage = source_coverage(
             selected, bucket, prefill_kernels, decode_kernels
         )
+        debug_labels = ("a_first", "b", "a_second")
         bucket_report = {
+            "logical_lengths": {
+                case: case_logical_length(bucket, case)
+                for case in ("a", "b")
+            },
+            "physical_bucket": bucket,
             "hard_gates_passed": hard,
             "numeric_gates_passed": numeric,
             "graph_gates_passed": graph_ok,
             "coverage_gates_passed": bool(coverage["passed"]),
-            "input_immutable": bool(input_immutable),
+            "input_immutable_and_padding_zero": bool(data["input_ok"]),
+            "rpu_outputs_retained_until_global_a1_b_a2_complete": True,
             "exact_a_b_a_repeatability": exact_repeat,
             "a_b_outputs_distinct": distinct,
+            "debug_exact_a_b_a_repeatability": debug_exact_repeat,
+            "debug_layer_bit_exact": debug_layer_bit_exact,
+            "debug_aux_bit_exact": debug_aux_bit_exact,
             "debug_matches_production": debug_matches_production,
             "output_contracts": output_contracts,
             "comparisons": comparisons,
-            "prefill_graph_states": graph_states,
-            "decode_graph_states": decode_states,
+            "prefill_graph_states": data["graph_states"],
+            "decode_graph_states": data["decode_states"],
             "debug_graph_states": debug_cache_states,
             "source_coverage": coverage,
             "debug_tensor_sha256": {
-                case_name: {
-                    name: tensor_hash(debug[case_name][name])
+                label: {
+                    name: tensor_hash(run[name])
                     for name in (
                         "layers", "last_decoder_output", "final", "result_final"
                     )
                 }
-                for case_name in ("a", "b")
+                for label, run in zip(debug_labels, debug_runs)
             },
             "prefill_plan": {
                 "path": str(prefill_plan_path),
@@ -1374,7 +1976,7 @@ def validate_candidate(args, output, manifest, cases, admitted, buckets, selecte
         report["graph_gates_passed"] &= graph_ok
         report["coverage_gates_passed"] &= bool(coverage["passed"])
         write_json(output / "partial.json", report)
-        del production, debug, comparisons
+        del production, debug_runs, comparisons
         gc.collect()
 
     decode_path = output / "decode.replay-plan.txt"
@@ -1394,9 +1996,88 @@ def validate_candidate(args, output, manifest, cases, admitted, buckets, selecte
     return report
 
 
-def ensure_external_output(path: Path) -> None:
-    if path == ROOT or ROOT in path.parents:
-        raise ValueError("gold and candidate artifacts must be outside the repository")
+def validate_candidate(args, output, manifest, cases, admitted, buckets, selected):
+    """Validate and always release live RPU ownership before returning."""
+    lifecycle = {}
+    report = None
+    primary_error = None
+    try:
+        report = _validate_candidate_body(
+            args, output, manifest, cases, admitted, buckets, selected,
+            lifecycle,
+        )
+    except BaseException as error:
+        primary_error = error
+
+    state = lifecycle.get("state")
+    if state is None:
+        teardown = {
+            "attempted": False,
+            "passed": True,
+            "reason": "candidate installation did not publish live ownership",
+        }
+    else:
+        try:
+            teardown = teardown_candidate(state)
+        except BaseException as error:
+            teardown = {
+                "attempted": True,
+                "passed": False,
+                "fatal_error": repr(error),
+            }
+    write_json(output / "teardown.json", teardown)
+
+    if primary_error is not None:
+        if not teardown["passed"]:
+            raise RuntimeError(
+                "candidate validation failed and teardown also failed: "
+                f"validation={primary_error!r}, teardown={teardown!r}"
+            ) from primary_error
+        raise primary_error.with_traceback(primary_error.__traceback__)
+
+    report["teardown"] = teardown
+    report["hard_gates_passed"] &= bool(teardown["passed"])
+    report["passed"] = all(
+        report[name]
+        for name in (
+            "hard_gates_passed", "numeric_gates_passed",
+            "graph_gates_passed", "coverage_gates_passed",
+        )
+    )
+    return report
+
+
+def ensure_campaign_artifact_path(path: Path) -> None:
+    root = CAMPAIGN_TMP_ROOT.resolve(strict=True)
+    resolved = Path(path).expanduser().resolve()
+    source_root = ROOT.resolve()
+    if (
+        resolved == root
+        or root not in resolved.parents
+        or resolved == source_root
+        or source_root in resolved.parents
+    ):
+        raise ValueError(
+            "--gold and --output must resolve to strict subdirectories of "
+            f"{root} outside the source tree; got {resolved}"
+        )
+
+
+def validate_campaign_artifact_paths(
+    command: str, output: Path, gold: Path | None,
+) -> None:
+    ensure_campaign_artifact_path(output)
+    if gold is not None:
+        ensure_campaign_artifact_path(gold)
+    if command != "candidate":
+        return
+    if gold is None or not gold.is_dir():
+        raise ValueError("candidate --gold must already exist as a directory")
+    if output == gold or output in gold.parents or gold in output.parents:
+        raise ValueError(
+            "candidate --gold and --output must be distinct, non-nested "
+            "directories"
+        )
 
 
 def main() -> int:
@@ -1432,9 +2113,7 @@ def main() -> int:
         if value is not None:
             setattr(args, name, value.expanduser().resolve())
     try:
-        ensure_external_output(args.output)
-        if args.gold is not None:
-            ensure_external_output(args.gold)
+        validate_campaign_artifact_paths(args.command, args.output, args.gold)
     except ValueError as error:
         parser.error(str(error))
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -1451,6 +2130,8 @@ def main() -> int:
         "command": args.command,
         "run_id": uuid.uuid4().hex,
         "pid": os.getpid(),
+        "boot_id": boot_id(),
+        "board_used": args.command == "candidate",
         "argv": sys.argv,
         "started_unix_ns": time.time_ns(),
         "buckets": list(buckets),
@@ -1475,6 +2156,17 @@ def main() -> int:
                 args, args.output, manifest, cases, admitted, buckets, selected
             ))
     except BaseException as error:
+        teardown_path = args.output / "teardown.json"
+        if teardown_path.is_file():
+            try:
+                receipt["teardown"] = json.loads(
+                    teardown_path.read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeError, json.JSONDecodeError) as teardown_error:
+                receipt["teardown"] = {
+                    "passed": False,
+                    "receipt_error": repr(teardown_error),
+                }
         receipt.update({
             "passed": False,
             "error_type": type(error).__name__,

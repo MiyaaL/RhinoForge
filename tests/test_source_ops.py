@@ -552,7 +552,6 @@ def test_lang_source_feature_probe_and_kernel_inventory():
     candidate_names = (
         "kcache_insert_d256_f16",
         "vcache_insert_d256_f16",
-        "causal_sdpa_d256_f16",
         "rmsnorm_f16",
         "causal_depthwise_conv1d_prefill_f16",
         "causal_depthwise_conv1d_step_f16",
@@ -569,9 +568,13 @@ def test_lang_source_feature_probe_and_kernel_inventory():
         "causal_sdpa_prefix_spm_d256_f16",
         "vcache_insert_staged_d256_f16",
     )
-    assert len(candidate_names) == 18
+    assert len(candidate_names) == 17
     for name in candidate_names:
         assert cache.count(f'"{name}"') == 1
+    # The rejected ordinary D256 SDPA candidate must never replace the release
+    # implementation when the language cache selector is enabled.  Only the
+    # bounded resident-attention SDPA remains source-routed.
+    assert 'std::make_pair("causal_sdpa_d256_f16"' not in cache
     for name in (
         "lang_qkv", "lang_qkv_zba", "lang_gateup", "lang_o", "lang_down",
         "all_reduce_residual", "fill_f16", "rope_f16",

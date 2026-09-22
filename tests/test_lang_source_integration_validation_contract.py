@@ -1,6 +1,9 @@
+import ast
 import importlib.util
 import math
 from pathlib import Path
+from types import SimpleNamespace
+from collections import Counter
 
 import pytest
 
@@ -27,6 +30,12 @@ def test_bucket_contract_defaults_to_full_envelope_and_requires_core_pair():
     for value in ("", "384,320", "320,320,384", "64,384", "320,400"):
         with pytest.raises(ValueError):
             validation.parse_buckets(value)
+
+    assert validation.case_logical_length(320, "a") == 299
+    assert validation.case_logical_length(320, "b") == 313
+    assert validation.case_logical_length(384, "a") == 321
+    assert validation.case_logical_length(384, "b") == 383
+    assert validation.case_logical_length(256, "a") == 256
 
 
 def test_process_selectors_are_strict_and_all_excludes_compact_qkv():
@@ -85,23 +94,79 @@ def test_fp32_metric_rejects_scale_drift_and_handles_near_zero_rows():
     )["passed"]
 
 
-def test_plan_parser_and_conv_coverage_require_prefill_and_decode():
+def test_plan_parser_and_conv_coverage_require_exact_prefill_and_decode_counts():
     validation = _load_module()
-    plan = "\n".join((
-        "kind=Kernel grid=1 kernel=causal_depthwise_conv1d_prefill_f16",
-        "kind=Kernel grid=1 kernel=causal_depthwise_conv1d_prefill_f16",
-        "kind=Kernel grid=1 kernel=unrelated_reference",
-    ))
+    plan = "\n".join(
+        ["kind=Kernel grid=1 kernel=causal_depthwise_conv1d_prefill_f16"] * 54
+        + ["kind=Kernel grid=1 kernel=unrelated_reference"]
+    )
     prefill = validation.parse_plan_kernels(plan)
-    assert prefill["causal_depthwise_conv1d_prefill_f16"] == 2
+    assert prefill["causal_depthwise_conv1d_prefill_f16"] == 54
 
     missing = validation.source_coverage(("conv",), 320, prefill, {})
     assert not missing["passed"]
     complete = validation.source_coverage(
         ("conv",), 320, prefill,
-        {"causal_depthwise_conv1d_step_f16": 1},
+        {"causal_depthwise_conv1d_step_f16": 54},
     )
     assert complete["passed"]
+    too_many = validation.source_coverage(
+        ("conv",), 320,
+        {"causal_depthwise_conv1d_prefill_f16": 55},
+        {"causal_depthwise_conv1d_step_f16": 54},
+    )
+    assert not too_many["passed"]
+
+
+def test_exact_source_counts_encode_full_gdn_mlp_topology():
+    validation = _load_module()
+    m320 = validation.source_kernel_exact_counts(320)
+    assert m320["rmsnorm"]["prefill"] == {"rmsnorm_f16": 79}
+    assert m320["qkv"]["prefill"] == {"lang_qkv": 6}
+    assert m320["qkv_zba"]["prefill"] == {"lang_qkv_zba": 18}
+    assert m320["gateup"]["prefill"] == {"lang_gateup": 24}
+    assert m320["o"]["prefill"] == {"lang_o": 24}
+    assert m320["down"]["prefill"] == {"lang_down": 24}
+    assert m320["allreduce"]["prefill"] == {"all_reduce_residual": 48}
+    assert m320["fill"]["prefill"] == {"fill_f16": 144}
+    assert m320["rope"]["prefill"] == {"rope_f16": 12}
+    assert m320["silu"]["prefill"] == {"silu_mul_fp16": 42}
+    assert m320["bmm"]["prefill"] == {
+        "bmm_fp16_spm_128x128x64_colcol": 90,
+        "bmm_fp16_spm_64x64x128_rowrow": 108,
+        "bmm_fp16_spm_64x128x64_rowcol": 126,
+        "bmm_fp16_spm_64x128x128_rowcol": 180,
+    }
+    m384 = validation.source_kernel_exact_counts(384)
+    assert m384["bmm"]["prefill"] == {
+        "bmm_fp16_spm_128x128x64_colcol": 108,
+        "bmm_fp16_spm_64x64x128_rowrow": 126,
+        "bmm_fp16_spm_64x128x64_rowcol": 144,
+        "bmm_fp16_spm_64x128x128_rowcol": 216,
+    }
+
+
+def _selected_counts(validation, selected, bucket):
+    prefill = Counter()
+    decode = Counter()
+    exact = validation.source_kernel_exact_counts(bucket)
+    for op in selected:
+        if op in {"cache", "resident_attention"}:
+            continue
+        prefill.update(exact[op].get("prefill", {}))
+        decode.update(exact[op].get("decode", {}))
+    if bucket == 384 and "resident_attention" in selected:
+        prefill.update({
+            "kcache_insert_d256_f16": 6,
+            "vcache_insert_staged_d256_f16": 6,
+            "causal_sdpa_prefix_spm_d256_f16": 6,
+        })
+    elif bucket == 384 and "cache" in selected:
+        prefill.update({
+            "kcache_insert_d256_f16": 6,
+            "vcache_insert_d256_f16": 6,
+        })
+    return prefill, decode
 
 
 def test_cache_and_resident_coverage_are_bucket_exact():
@@ -113,32 +178,187 @@ def test_cache_and_resident_coverage_are_bucket_exact():
     assert "fallback" in fallback["operators"]["cache"]["decision"]
 
     out_of_envelope = validation.source_coverage(
-        selected, 320, {"kcache_insert_d256_f16": 1}, {}
+        selected, 320, {"kcache_insert_d256_f16": 6}, {}
     )
     assert not out_of_envelope["passed"]
 
-    resident_counts = {
-        name: 1 for name in validation.CATALOG_KERNELS["resident_attention"]
-    }
-    resident = validation.source_coverage(selected, 384, resident_counts, {})
+    resident_counts, resident_decode = _selected_counts(
+        validation, selected, 384
+    )
+    resident = validation.source_coverage(
+        selected, 384, resident_counts, resident_decode
+    )
     assert resident["passed"]
     assert resident["operators"]["resident_attention"]["eligible"]
     assert resident["operators"]["cache"]["passed"]
 
-    cache_counts = {
-        name: 1 for name in validation.CATALOG_KERNELS["cache"]
-    }
+    cache_counts, cache_decode = _selected_counts(
+        validation, ("cache",), 384
+    )
     assert "causal_sdpa_d256_f16" not in cache_counts
-    cache_only = validation.source_coverage(("cache",), 384, cache_counts, {})
+    cache_only = validation.source_coverage(
+        ("cache",), 384, cache_counts, cache_decode
+    )
     assert cache_only["passed"]
-    assert "ordinary SDPA remains" in cache_only["operators"]["cache"]["decision"]
+    assert "ordinary SDPA" in cache_only["operators"]["cache"]["decision"]
+    assert "reference" in cache_only["operators"]["cache"]["decision"]
+    assert cache_only["ordinary_sdpa_route"][
+        "source_kernel_cache_override_disabled"
+    ]
+
+    bad_resident = resident_counts.copy()
+    bad_resident[validation.ORDINARY_SDPA_KERNEL] = 1
+    assert not validation.source_coverage(
+        selected, 384, bad_resident, resident_decode
+    )["passed"]
+    assert not validation.source_coverage(
+        ("cache",), 384, cache_counts, cache_decode,
+        ordinary_override_disabled=False,
+    )["passed"]
 
 
-def test_artifacts_cannot_be_written_inside_source_tree():
+def test_all_selector_requires_exact_counts_and_unselected_zero():
     validation = _load_module()
-    with pytest.raises(ValueError, match="outside"):
-        validation.ensure_external_output(ROOT / "evidence")
-    validation.ensure_external_output(Path("/mnt/miyaa/tmp/evidence"))
+    selected = validation.DEFAULT_ALL_OPS
+    prefill, decode = _selected_counts(validation, selected, 384)
+    assert validation.source_coverage(selected, 384, prefill, decode)["passed"]
+    prefill["bmm_fp16_spm"] = 1
+    assert not validation.source_coverage(selected, 384, prefill, decode)["passed"]
+
+
+def test_ordinary_sdpa_source_override_is_absent():
+    validation = _load_module()
+    assert validation.ordinary_sdpa_source_override_disabled()
+    assert not validation.ordinary_sdpa_source_override_disabled(
+        'std::make_pair("causal_sdpa_d256_f16", true)'
+    )
+
+
+def test_artifacts_must_be_strict_campaign_subdirectories():
+    validation = _load_module()
+    validation.ensure_campaign_artifact_path(Path("/mnt/miyaa/tmp/evidence"))
+    for path in (
+        Path("/mnt/miyaa/tmp"), ROOT / "evidence",
+        Path("/mnt/miyaa/not-campaign"),
+    ):
+        with pytest.raises(ValueError, match="strict subdirectories"):
+            validation.ensure_campaign_artifact_path(path)
+
+
+def test_candidate_artifact_paths_require_existing_disjoint_gold(tmp_path):
+    validation = _load_module()
+    assert Path("/mnt/miyaa/tmp") in (tmp_path, *tmp_path.parents)
+    gold = tmp_path / "gold"
+    output = tmp_path / "candidate"
+    gold.mkdir()
+    validation.validate_campaign_artifact_paths("candidate", output, gold)
+
+    with pytest.raises(ValueError, match="must already exist"):
+        validation.validate_campaign_artifact_paths(
+            "candidate", output, tmp_path / "missing-gold"
+        )
+    for nested_output, nested_gold in (
+        (gold, gold),
+        (gold / "candidate", gold),
+        (tmp_path, gold),
+    ):
+        with pytest.raises(ValueError, match="distinct, non-nested"):
+            validation.validate_campaign_artifact_paths(
+                "candidate", nested_output, nested_gold
+            )
+
+
+def test_source_identity_disables_optional_git_locks(tmp_path, monkeypatch):
+    validation = _load_module()
+    calls = []
+
+    def check_output(command, **kwargs):
+        calls.append((command, kwargs))
+        return "" if kwargs.get("text") else b""
+
+    monkeypatch.setattr(validation.subprocess, "check_output", check_output)
+    identity = validation.source_identity(tmp_path)
+    assert identity["root"] == str(tmp_path.resolve())
+    assert len(calls) == 4
+    assert all(
+        kwargs["env"]["GIT_OPTIONAL_LOCKS"] == "0"
+        for _command, kwargs in calls
+    )
+
+
+def test_candidate_wrapper_tears_down_on_failure_and_records_sidecar(
+    tmp_path, monkeypatch,
+):
+    validation = _load_module()
+    state = object()
+    teardown = {"attempted": True, "passed": True}
+
+    def fail(*args):
+        args[-1]["state"] = state
+        raise ValueError("injected validation failure")
+
+    monkeypatch.setattr(validation, "_validate_candidate_body", fail)
+    monkeypatch.setattr(
+        validation, "teardown_candidate",
+        lambda actual: teardown if actual is state else None,
+    )
+    with pytest.raises(ValueError, match="injected validation failure"):
+        validation.validate_candidate(
+            None, tmp_path, None, None, None, (), (),
+        )
+    assert validation.json.loads(
+        (tmp_path / "teardown.json").read_text(encoding="utf-8")
+    ) == teardown
+
+
+def test_teardown_failure_overrides_a_validation_failure(tmp_path, monkeypatch):
+    validation = _load_module()
+
+    def fail(*args):
+        args[-1]["state"] = object()
+        raise ValueError("primary")
+
+    monkeypatch.setattr(validation, "_validate_candidate_body", fail)
+    monkeypatch.setattr(
+        validation, "teardown_candidate",
+        lambda _state: {"attempted": True, "passed": False, "errors": ["leak"]},
+    )
+    with pytest.raises(RuntimeError, match="teardown also failed") as raised:
+        validation.validate_candidate(
+            None, tmp_path, None, None, None, (), (),
+        )
+    assert isinstance(raised.value.__cause__, ValueError)
+
+
+def test_validation_harness_is_valid_python_ast():
+    ast.parse(MODULE_PATH.read_text(encoding="utf-8"), filename=str(MODULE_PATH))
+
+
+def test_wall_cache_capacity_contract_requires_780_and_49_blocks():
+    validation = _load_module()
+
+    class Tensor:
+        def __init__(self, shape):
+            self.shape = shape
+
+    layer_types = [
+        "full_attention" if (index + 1) % 4 == 0 else "linear_attention"
+        for index in range(24)
+    ]
+    tensors = [Tensor((0,)) for _ in range(24)]
+    for index in (3, 7, 11, 15, 19, 23):
+        tensors[index] = Tensor((1, 57, 1, 16, 8, 16, 16))
+    cache = SimpleNamespace(
+        max_seq_len=780, allocated_max_seq_len=912,
+        k_caches=tensors, v_caches=list(tensors),
+    )
+    state = SimpleNamespace(max_seq_len=780)
+    assert validation.validate_wall_cache_capacity(
+        state, cache, layer_types
+    )["passed"]
+    cache.k_caches[3] = Tensor((1, 48, 1, 16, 8, 16, 16))
+    with pytest.raises(RuntimeError, match="capacity contract"):
+        validation.validate_wall_cache_capacity(state, cache, layer_types)
 
 
 def test_contract_names_fp32_as_truth_and_reference_as_nonnumeric():
@@ -150,3 +370,10 @@ def test_contract_names_fp32_as_truth_and_reference_as_nonnumeric():
     assert "release operators are never numerical truth" in source
     assert "first_failing_layer" in source
     assert "dump_replay_plan" in source
+    assert '"boot_id": boot_id()' in source
+    assert '"board_used": args.command == "candidate"' in source
+    assert validation.boot_id()
+    assert "a1_build_ascending" in source
+    assert "b_replay_descending" in source
+    assert "a2_replay_ascending" in source
+    assert "teardown_candidate(state)" in source
