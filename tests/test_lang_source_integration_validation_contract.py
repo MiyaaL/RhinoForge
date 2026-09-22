@@ -499,6 +499,11 @@ def test_mapped_rhino_launch_requires_one_live_expected_inode(tmp_path):
     assert identity["inode"] == target.stat().st_ino
     assert identity["mapping_count"] == 2
     assert identity["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+    assert identity["maps_device"] == {
+        "major": os.major(target.stat().st_dev),
+        "minor": os.minor(target.stat().st_dev),
+    }
+    assert identity["stat_device"] == identity["maps_device"]
 
     with pytest.raises(RuntimeError, match="exactly one"):
         validation.mapped_rhino_launch_identity(launch_root, maps_text="")
@@ -511,9 +516,17 @@ def test_mapped_rhino_launch_requires_one_live_expected_inode(tmp_path):
             launch_root,
             maps_text=_maps_line(target, inode=target.stat().st_ino + 1),
         )
-    with pytest.raises(RuntimeError, match="path/inode differs"):
+    with pytest.raises(RuntimeError, match="stable device identity"):
         validation.mapped_rhino_launch_identity(
-            launch_root, maps_text=_maps_line(target, device="ff:ff"),
+            launch_root, maps_text=_maps_line(target, device="00:00"),
+        )
+    with pytest.raises(RuntimeError, match="inconsistent device identities"):
+        validation.mapped_rhino_launch_identity(
+            launch_root,
+            maps_text="\n".join((
+                _maps_line(target, device="08:2a"),
+                _maps_line(target, offset="00001000", device="08:2b"),
+            )),
         )
     with pytest.raises(RuntimeError, match="deleted after load"):
         validation.mapped_rhino_launch_identity(
@@ -535,6 +548,35 @@ def test_mapped_rhino_launch_requires_one_live_expected_inode(tmp_path):
         validation.mapped_rhino_launch_identity(
             launch_root, maps_text=old_maps,
         )
+
+
+def test_mapped_rhino_launch_accepts_mount_view_device_mismatch(
+    tmp_path, monkeypatch,
+):
+    validation = _load_module()
+    launch_root = tmp_path / "launch"
+    launch_root.mkdir()
+    target = launch_root / "librhino_launch.so.1.0.0"
+    target.write_bytes(b"launch-library")
+    (launch_root / "librhino_launch.so").symlink_to(target.name)
+    maps = "\n".join(
+        _maps_line(target, offset=f"{offset:08x}", device="08:2a")
+        for offset in range(0, 0x4000, 0x1000)
+    )
+
+    # Reproduce the board's NFS/mount view: /proc reports backing device 08:2a
+    # while stat(2) reports the process namespace's mount device 00:18.
+    monkeypatch.setattr(validation.os, "major", lambda _device: 0)
+    monkeypatch.setattr(validation.os, "minor", lambda _device: 24)
+    identity = validation.mapped_rhino_launch_identity(
+        launch_root, maps_text=maps,
+    )
+
+    assert identity["path"] == str(target.resolve())
+    assert identity["inode"] == target.stat().st_ino
+    assert identity["mapping_count"] == 4
+    assert identity["maps_device"] == {"major": 8, "minor": 42}
+    assert identity["stat_device"] == {"major": 0, "minor": 24}
 
 
 def test_candidate_wrapper_tears_down_on_failure_and_records_sidecar(

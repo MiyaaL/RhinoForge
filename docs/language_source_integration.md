@@ -114,8 +114,12 @@ extension hash, every packaged Python source hash, and the final clean
 RhinoForge Git HEAD/workspace hash. The verifier compares the packaged Python
 tree file by file with `python/rpu_backend` in the reviewed worktree. It also
 reads `/proc/self/maps`: exactly one live `librhino_launch.so*` identity may be
-mapped, and its canonical path, device major/minor, and inode must match
-`RHINO_LAUNCH_LIB_DIR/librhino_launch.so`.
+mapped. Its canonical path and inode must match the live regular file resolved
+from `RHINO_LAUNCH_LIB_DIR/librhino_launch.so`. Every mapping segment must
+report the same valid, nonzero device pair. The receipt records both that maps
+device and the device returned by `stat(2)`; it does not require the two device
+pairs to be equal because NFS and mount namespace views can report the backing
+mapping device differently from `st_dev` for the same resolved path and inode.
 
 ## Reproduce
 

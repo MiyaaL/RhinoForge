@@ -593,6 +593,12 @@ def mapped_rhino_launch_identity(
             raise RuntimeError("mapped Rhino Launch metadata is malformed") from error
         if maps_inode <= 0:
             raise RuntimeError("mapped Rhino Launch has no stable inode")
+        try:
+            maps_device = os.makedev(device_major, device_minor)
+        except (OverflowError, ValueError) as error:
+            raise RuntimeError("mapped Rhino Launch device is malformed") from error
+        if device_major < 0 or device_minor < 0 or maps_device == 0:
+            raise RuntimeError("mapped Rhino Launch has no stable device identity")
         raw_path = Path(candidate)
         try:
             actual = raw_path.resolve(strict=True)
@@ -608,8 +614,6 @@ def mapped_rhino_launch_identity(
             or actual_stat.st_ino != maps_inode
             or actual_stat.st_ino != expected_stat.st_ino
             or actual_stat.st_dev != expected_stat.st_dev
-            or os.major(actual_stat.st_dev) != device_major
-            or os.minor(actual_stat.st_dev) != device_minor
         ):
             raise RuntimeError(
                 "mapped Rhino Launch path/inode differs from "
@@ -622,10 +626,22 @@ def mapped_rhino_launch_identity(
             "device_minor": device_minor,
             "inode": maps_inode,
         })
+    if not rows:
+        raise RuntimeError(
+            "candidate process must map exactly one unambiguous Rhino Launch "
+            "library identity; found 0"
+        )
+    devices = {
+        (row["device_major"], row["device_minor"])
+        for row in rows
+    }
+    if len(devices) != 1:
+        raise RuntimeError(
+            "mapped Rhino Launch segments have inconsistent device identities"
+        )
     unique = {
         (
-            row["raw_path"], row["path"], row["device_major"],
-            row["device_minor"], row["inode"],
+            row["raw_path"], row["path"], row["inode"],
         )
         for row in rows
     }
@@ -638,8 +654,14 @@ def mapped_rhino_launch_identity(
     return {
         "path": row["path"],
         "sha256": sha256(expected),
-        "device_major": row["device_major"],
-        "device_minor": row["device_minor"],
+        "maps_device": {
+            "major": row["device_major"],
+            "minor": row["device_minor"],
+        },
+        "stat_device": {
+            "major": os.major(expected_stat.st_dev),
+            "minor": os.minor(expected_stat.st_dev),
+        },
         "inode": row["inode"],
         "mapping_count": len(rows),
     }
