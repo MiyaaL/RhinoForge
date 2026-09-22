@@ -56,6 +56,12 @@ constexpr int64_t balanced_conv_segment_first(
         + std::min<int64_t>(segment, rows % segments);
 }
 
+constexpr int64_t front_loaded_conv_segment_first(
+    int64_t rows, int64_t segments, int64_t segment) {
+    return segment == 0 ? 0
+                        : rows % segments + segment * (rows / segments);
+}
+
 static_assert(balanced_conv_segment_first(299, 8, 1) == 38);
 static_assert(balanced_conv_segment_first(299, 8, 2) == 76);
 static_assert(balanced_conv_segment_first(313, 8, 1) == 40);
@@ -63,6 +69,11 @@ static_assert(balanced_conv_segment_first(321, 8, 1) == 41);
 static_assert(balanced_conv_segment_first(383, 8, 1) == 48);
 static_assert(balanced_conv_segment_first(383, 8, 2) == 96);
 static_assert(balanced_conv_segment_first(383, 8, 7) == 336);
+static_assert(front_loaded_conv_segment_first(299, 8, 1) == 40);
+static_assert(front_loaded_conv_segment_first(313, 8, 1) == 40);
+static_assert(front_loaded_conv_segment_first(321, 8, 1) == 41);
+static_assert(front_loaded_conv_segment_first(383, 8, 1) == 54);
+static_assert(front_loaded_conv_segment_first(383, 8, 7) == 336);
 
 constexpr int64_t kWallActionNumLayers = 24;
 constexpr int64_t kWallActionHiddenSize = 1024;
@@ -1516,6 +1527,11 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         rpu_launch_eltwise_unary_spm_kernel(cs_v + (uint32_t)((Kc - 1) * lval * 2), D("gdn_c_value"), lval, ValuOpType::SILU, false, nc);
     } else {
         const int64_t N_seg = (Lv >= 32) ? 8 : 1;
+        bool balanced_halo = false;
+#ifdef RPU_HAS_SOURCE_LANG
+        balanced_halo = qwen35_lang_source::selected(
+            rpu_source_ops::LangOp::Conv, action_mode_);
+#endif
         // pad[0:hist] = prev-chunk conv carry, copied from gdn_cs (loaded from the DDR cache at
         // setup; fresh chunk 0 = 0 since the cache inits to 0). gdn_cs is path-major, SAME offsets
         // as decode's cs_q/cs_k/cs_v (q@+0, k@+Kc·lkey, v@+Kc·2lkey). The conv below writes the NEW
@@ -1525,19 +1541,22 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_cs") + (uint32_t)(Kc * lkey * 2),     D("gdn_cs") + (uint32_t)(Kc * lkey * 2),     D("gdn_c_k_pad"), hist * lkey, ValuOpType::MAX, c10::Half(1.0f), nc);
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2), D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2), D("gdn_c_v_pad"), hist * lval, ValuOpType::MAX, c10::Half(1.0f), nc);
         if (N_seg > 1) {
-            // The source kernel balances the remainder over the first segments:
-            //   first(s) = s * base + min(s, rem).
+            // The source kernel balances the remainder over the first segments,
+            // while the release kernel puts the full remainder before segment 1.
+            // Select the matching boundary formula without changing Graph topology.
             // Copy each of the seven nonzero segment halos with a fixed-size
             // multi-core SPM copy.  This keeps node count and grid dimensions
             // identical for every logical length in a prefix bucket while the
-            // replay-updated addresses select the exact balanced boundaries.
+            // replay-updated addresses select the matching segment boundaries.
             // Segment 0 reads pad directly and never consumes halo[0].
             auto emit_halo = [&](const char* pad_n, const char* halo_n,
                                  int64_t l) {
                 for (int64_t segment = 1; segment < N_seg; ++segment) {
+                    const int64_t first = balanced_halo
+                        ? balanced_conv_segment_first(Lv, N_seg, segment)
+                        : front_loaded_conv_segment_first(Lv, N_seg, segment);
                     const uint32_t source =
-                        D(pad_n) + (uint32_t)(balanced_conv_segment_first(
-                            Lv, N_seg, segment) * l * 2);
+                        D(pad_n) + (uint32_t)(first * l * 2);
                     const uint32_t destination =
                         D(halo_n) + (uint32_t)(segment * hist * l * 2);
                     rpu_launch_eltwise_binary_spm_kernel(
