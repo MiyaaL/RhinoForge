@@ -7,7 +7,7 @@
 namespace rpu_source_ops {
 struct Configuration {
     bool gelu = false, layernorm = false, rmsnorm = false, vision = false;
-    bool action_prefix = false, embedding = false;
+    bool action = false, action_prefix = false, embedding = false;
 };
 inline Configuration parse(const char* value) {
     Configuration config;
@@ -21,10 +21,14 @@ inline Configuration parse(const char* value) {
         else if (token == "layernorm") config.layernorm = true;
         else if (token == "rmsnorm") config.rmsnorm = true;
         else if (token == "vision") config.vision = true;
+        else if (token == "action") {
+            config.action = true;
+            config.action_prefix = true;
+        }
         else if (token == "action_prefix") config.action_prefix = true;
         else if (token == "embedding") config.embedding = true;
         else throw std::invalid_argument(
-            "RPU_SOURCE_OPS accepts only gelu,layernorm,rmsnorm,vision,action_prefix,embedding or an empty value");
+            "RPU_SOURCE_OPS accepts only gelu,layernorm,rmsnorm,vision,action,action_prefix,embedding or an empty value");
         if (comma == std::string::npos) break;
         start = comma + 1;
     }

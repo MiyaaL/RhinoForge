@@ -51,7 +51,8 @@ the recorded master-arm absolute trajectory. It never commands a robot.
 
 WALL_QWEN35_OPT=1 (default): Vision 1 + Language/Prefill 1 + Action 1 Graph.
 It also enables padded on-device embedding, caching allocation, and the
-Graph-integrated Action Prefix source kernel for the live Wall policy. The
+Graph-integrated Action source kernels, including Action Prefix copy, for the
+live Wall policy. The
 default embedding kernel remains the release implementation.
 WALL_QWEN35_OPT=0: Vision 3 + Language/Prefill 3 + Action 10 Graphs on this episode.
 It retains the legacy embedding path and leaves allocator selection unchanged.
@@ -365,7 +366,7 @@ else
     # diagnostic override, and discard stale selectors supplied by ENV_SH.
     unset RPU_SOURCE_OPS
     if ((WALL_QWEN35_OPT)); then
-        EFFECTIVE_RPU_SOURCE_OPS=action_prefix
+        EFFECTIVE_RPU_SOURCE_OPS=action
     else
         EFFECTIVE_RPU_SOURCE_OPS=''
     fi

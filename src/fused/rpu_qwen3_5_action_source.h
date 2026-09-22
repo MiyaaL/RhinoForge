@@ -1,0 +1,186 @@
+#pragma once
+
+// Source-operator adapters for the exact Wall Qwen3.5 Action profile.  The
+// model owns SPM/DDR storage and Graph lifetime; this file only validates the
+// fixed geometry, binds the public rpu_ops ABI, and enqueues named programs.
+#include "rpu_source_ops.h"
+#include "rpu_ops.h"
+
+#ifdef RPU_HAS_SOURCE_ACTION
+#include <rpu_ops/causal_attention_abi.hpp>
+#include <rpu_ops/kernel_abi.hpp>
+#endif
+
+namespace qwen35_action_source {
+
+inline bool enabled() { return rpu_source_ops::configuration().action; }
+
+#ifdef RPU_HAS_SOURCE_ACTION
+namespace abi = rpu_ops::abi;
+
+inline std::uint32_t offset(std::uint32_t address) {
+    return abi::local_spm_offset(address);
+}
+
+inline void launch(const abi::LaunchPlan& plan) {
+    static_assert(abi::version >= 10,
+                  "Wall Action source integration requires rpu_ops ABI 10");
+    TORCH_CHECK(plan.cores == 1 || plan.cores == 8,
+                "Wall Action source program requires one or eight cores");
+    auto* kernel = GET_KERNEL(std::string(abi::name(plan.entry)));
+    TORCH_CHECK(kernel != nullptr, "Wall Action source program is unavailable: ",
+                abi::name(plan.entry));
+    const auto rc = abi::apply(*kernel, plan);
+    TORCH_CHECK(rc == 0, "Wall Action source parameter binding failed for ",
+                abi::name(plan.entry), ": rc=", rc);
+    auto* queue = GET_QUEUE(plan.cores);
+    queue->set_broadcast_mode(true);
+    if (plan.cores == 1) {
+        queue->enqueu_kernel(*kernel,
+                            {plan.grid[0], plan.grid[1], plan.grid[2]}, {0});
+    } else {
+        queue->enqueu_kernel(*kernel,
+                            {plan.grid[0], plan.grid[1], plan.grid[2]},
+                            {0, 1, 2, 3, 4, 5, 6, 7});
+    }
+}
+
+inline std::uint64_t ddr(const at::Tensor& tensor, const char* role) {
+    TORCH_CHECK(tensor.defined() && tensor.device().type() == at::kPrivateUse1 &&
+                    tensor.scalar_type() == at::kHalf && tensor.is_contiguous(),
+                role, " must be a contiguous FP16 RPU tensor");
+    const auto address =
+        ::rhino_lkn::RpuGetDevAddr(tensor.data_ptr<c10::Half>());
+    TORCH_CHECK((address & 0xffU) == 0,
+                role, " requires a 256-byte aligned DDR address");
+    return address;
+}
+
+inline void linear(std::uint32_t input, const at::Tensor& weight,
+                   std::uint32_t output, std::int64_t m, std::int64_t n,
+                   std::int64_t k, int partition, int cores,
+                   std::uint32_t bias, bool scale_input_projection = false) {
+    TORCH_CHECK(m == 32, "Wall Action source GEMM requires M=32");
+    abi::ActionGemmKind kind;
+    if (partition == 1 && cores == 8 && n == 2048 && k == 1024 && bias == 0) {
+        kind = abi::ActionGemmKind::ColumnParallel;
+    } else if (partition == 0 && cores == 8 && n == 1024 && k == 2048 &&
+               bias == 0) {
+        kind = abi::ActionGemmKind::RowParallel;
+    } else if (partition == 1 && cores == 1 && n == 1024 && k == 64 &&
+               bias != 0) {
+        kind = scale_input_projection
+            ? abi::ActionGemmKind::InputProjectionScaled
+            : abi::ActionGemmKind::InputProjection;
+    } else if (partition == 1 && cores == 1 && n == 64 && k == 1024 &&
+               bias != 0 && !scale_input_projection) {
+        kind = abi::ActionGemmKind::OutputProjection;
+    } else {
+        TORCH_CHECK(false, "unsupported Wall Action source GEMM M/N/K/partition/cores: ",
+                    m, "/", n, "/", k, "/", partition, "/", cores);
+    }
+    launch(abi::action_gemm({kind, offset(output), offset(input),
+                             ddr(weight, "Wall Action GEMM weight"),
+                             bias == 0 ? 0U : offset(bias)}));
+}
+
+inline void adaptive_rmsnorm(std::uint32_t input, std::uint32_t output,
+                             std::uint32_t modulation, float epsilon) {
+    launch(abi::action_adaptive_rmsnorm(
+        {offset(output), offset(input), offset(modulation), epsilon}));
+}
+
+inline void residual_gate(std::uint32_t branch, std::uint32_t residual,
+                          std::uint32_t gate, std::uint32_t output) {
+    launch(abi::action_residual_gate(
+        {offset(output), offset(branch), offset(residual), offset(gate)}));
+}
+
+inline void silu_mul(std::uint32_t gate, std::uint32_t up,
+                     std::uint32_t output) {
+    launch(abi::silu_mul(
+        {offset(output), offset(gate), offset(up), 32U * 256U, 8}));
+}
+
+inline void reduce(std::uint32_t input, std::uint32_t output) {
+    launch(abi::all_reduce_residual(
+        {offset(output), offset(input), 0, 32, 0, 1024, false}));
+}
+
+inline void qk_rmsnorm_mrope(std::uint32_t input, std::uint32_t output,
+                             std::uint32_t weight, const at::Tensor& cosine,
+                             const at::Tensor& sine, std::uint32_t position,
+                             float epsilon) {
+    TORCH_CHECK(cosine.dim() == 2 && cosine.size(1) == 32 &&
+                    cosine.sizes() == sine.sizes(),
+                "Wall Action source M-RoPE tables must match [rows,32]");
+    launch(abi::action_qk_rmsnorm_mrope(
+        {offset(output), offset(input), offset(weight),
+         ddr(cosine, "Wall Action M-RoPE cosine"),
+         ddr(sine, "Wall Action M-RoPE sine"),
+         static_cast<std::uint32_t>(cosine.size(0)), position, epsilon}));
+}
+
+inline void cache_insert(std::uint32_t input, const at::Tensor& cache,
+                         std::uint32_t position, bool value) {
+    launch(abi::causal_cache_insert(
+        {offset(input), 32, position,
+         ddr(cache, value ? "Wall Action value cache"
+                          : "Wall Action key cache"), value}));
+}
+
+inline void masked_sdpa(std::uint32_t query, std::uint32_t output,
+                        std::uint32_t mask, const at::Tensor& key_cache,
+                        const at::Tensor& value_cache,
+                        std::uint32_t kv_length) {
+    launch(abi::action_masked_sdpa(
+        {offset(output), offset(query), offset(mask),
+         ddr(key_cache, "Wall Action key cache"),
+         ddr(value_cache, "Wall Action value cache"), kv_length}));
+}
+
+inline void sigmoid_mul(std::uint32_t gate, std::uint32_t value,
+                        std::uint32_t output) {
+    launch(abi::action_sigmoid_mul(
+        {offset(output), offset(gate), offset(value)}));
+}
+
+inline void euler_update(std::uint32_t action, std::uint32_t velocity,
+                         std::uint32_t keep_mask,
+                         std::uint32_t padding_velocity, float delta_t) {
+    launch(abi::action_euler_update(
+        {offset(action), offset(velocity), offset(keep_mask),
+         offset(padding_velocity), delta_t}));
+}
+#else
+[[noreturn]] inline void unavailable() {
+    TORCH_CHECK(false,
+                "Wall Action source operators require the ABI 10 rpu_ops SDK");
+}
+inline void linear(std::uint32_t, const at::Tensor&, std::uint32_t,
+                   std::int64_t, std::int64_t, std::int64_t, int, int,
+                   std::uint32_t, bool = false) { unavailable(); }
+inline void adaptive_rmsnorm(std::uint32_t, std::uint32_t, std::uint32_t,
+                             float) { unavailable(); }
+inline void residual_gate(std::uint32_t, std::uint32_t, std::uint32_t,
+                          std::uint32_t) { unavailable(); }
+inline void silu_mul(std::uint32_t, std::uint32_t, std::uint32_t) {
+    unavailable();
+}
+inline void reduce(std::uint32_t, std::uint32_t) { unavailable(); }
+inline void qk_rmsnorm_mrope(std::uint32_t, std::uint32_t, std::uint32_t,
+                             const at::Tensor&, const at::Tensor&,
+                             std::uint32_t, float) { unavailable(); }
+inline void cache_insert(std::uint32_t, const at::Tensor&, std::uint32_t,
+                         bool) { unavailable(); }
+inline void masked_sdpa(std::uint32_t, std::uint32_t, std::uint32_t,
+                        const at::Tensor&, const at::Tensor&,
+                        std::uint32_t) { unavailable(); }
+inline void sigmoid_mul(std::uint32_t, std::uint32_t, std::uint32_t) {
+    unavailable();
+}
+inline void euler_update(std::uint32_t, std::uint32_t, std::uint32_t,
+                         std::uint32_t, float) { unavailable(); }
+#endif
+
+}  // namespace qwen35_action_source

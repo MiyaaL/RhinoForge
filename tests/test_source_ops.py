@@ -43,6 +43,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     package = types.ModuleType("vision_loader_test")
     extension = types.ModuleType("vision_native_test")
     extension._source_vision_enabled = lambda: True
+    extension._source_action_enabled = lambda: True
     extension._source_action_prefix_enabled = lambda: True
     extension._source_embedding_enabled = lambda: True
     extension._unrelated_private = object()
@@ -57,6 +58,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     native, loaded = loader.load_cpp_extension(package.__name__)
 
     assert loaded and native._source_vision_enabled()
+    assert native._source_action_enabled()
     assert native._source_action_prefix_enabled()
     assert native._source_embedding_enabled()
     assert native._source_ops_effective_selector == ""
@@ -130,8 +132,8 @@ def test_native_loader_normalizes_source_ops_request(monkeypatch, raw, requested
     ("wall", "selector", "expected", "origin", "present"),
     [
         (None, None, "", "unset", False),
-        ("1", None, "action_prefix", "wall_qwen35_opt", True),
-        ("true", None, "action_prefix", "wall_qwen35_opt", True),
+        ("1", None, "action", "wall_qwen35_opt", True),
+        ("true", None, "action", "wall_qwen35_opt", True),
         ("0", None, "", "wall_qwen35_opt", False),
         ("false", None, "", "wall_qwen35_opt", False),
         ("1", "", "", "explicit", True),
@@ -514,6 +516,7 @@ def test_native_source_preflight_bindings_match_frozen_configuration():
 
     for symbol, field in (
         ("_source_vision_enabled", "vision"),
+        ("_source_action_enabled", "action"),
         ("_source_action_prefix_enabled", "action_prefix"),
         ("_source_embedding_enabled", "embedding"),
     ):
@@ -556,10 +559,12 @@ int main() {
   assert(parse("vision").vision && !parse("vision").gelu && !parse("vision").layernorm);
   assert(parse("vision,rmsnorm").vision && parse("vision,rmsnorm").rmsnorm);
   assert(parse("action_prefix").action_prefix && !parse("action_prefix").vision);
+  assert(parse("action").action && parse("action").action_prefix);
   assert(parse("embedding").embedding && !parse("embedding").vision);
   assert(parse("vision,embedding").vision && parse("vision,embedding").embedding);
   for (auto value : {"all", "rope", "GELU", "gelu,", ",gelu", "gelu,unknown",
-                     "vision,action_prefix", "action_prefix,vision"}) {
+                     "vision,action", "action,vision", "vision,action_prefix",
+                     "action_prefix,vision"}) {
     bool rejected = false;
     try { parse(value); } catch (const std::invalid_argument&) { rejected = true; }
     assert(rejected);
@@ -581,7 +586,7 @@ def test_action_prefix_native_contract_is_gated_and_graph_safe():
     pybind = (ROOT / "src/graph/graph_pybind.cpp").read_text()
     body = source.split("void rpu_qwen3_5_copy_physical_prefix(", 1)[1]
 
-    assert "static_assert(rpu_ops::abi::version == 6)" in cmake
+    assert "static_assert(rpu_ops::abi::version >= 6)" in cmake
     assert "RPU_HAS_SOURCE_ACTION_PREFIX=1" in cmake
     assert "check_direct_immediate_dma_allowed" not in body
     assert body.index("copy_physical_prefix_f16(args)") < body.index(

@@ -358,12 +358,12 @@ void KernelCache::initialize() {
     const auto& source = rpu_source_ops::configuration();
 #ifndef RPU_HAS_SOURCE_OPS
     TORCH_CHECK(!source.gelu && !source.layernorm && !source.rmsnorm &&
-                    !source.vision && !source.action_prefix &&
+                    !source.vision && !source.action && !source.action_prefix &&
                     !source.embedding,
                 "RPU_SOURCE_OPS requires a RhinoForge build linked with rpu_ops; configure rpu_ops_DIR");
 #else
     if (source.gelu || source.layernorm || source.rmsnorm || source.vision ||
-        source.action_prefix || source.embedding) {
+        source.action || source.action_prefix || source.embedding) {
         TORCH_CHECK(rpu_ops::library_abi_version() == rpu_ops::abi::version,
                     "rpu_ops host library/header ABI mismatch");
     }
@@ -378,6 +378,10 @@ void KernelCache::initialize() {
 #ifndef RPU_HAS_SOURCE_ACTION_PREFIX
     TORCH_CHECK(!source.action_prefix,
                 "RPU_SOURCE_OPS=action_prefix requires the Action Prefix ABI 6 SDK and a rebuilt RhinoForge");
+#endif
+#ifndef RPU_HAS_SOURCE_ACTION
+    TORCH_CHECK(!source.action,
+                "RPU_SOURCE_OPS=action requires the Wall Action ABI 10 SDK and a rebuilt RhinoForge");
 #endif
 #ifndef RPU_HAS_SOURCE_EMBEDDING
     TORCH_CHECK(!source.embedding,
@@ -477,9 +481,12 @@ void KernelCache::initialize() {
     // Distinct source names preserve the existing reference cache and ABI.
     // Graph capture obtains these Programs through its existing named-kernel path.
     TORCH_CHECK((!source.vision && !source.action_prefix && !source.embedding) ||
-                    rpu_ops::library_abi_version() == 6,
+                    rpu_ops::library_abi_version() >= 6,
                 "Vision, Action Prefix, and Embedding source operators require "
-                "rpu_ops ABI 6 and a rebuilt RhinoForge");
+                "rpu_ops ABI 6 or newer and a rebuilt RhinoForge");
+    TORCH_CHECK(!source.action || rpu_ops::library_abi_version() >= 10,
+                "Wall Action source operators require rpu_ops ABI 10 or newer "
+                "and a rebuilt RhinoForge");
     for (const auto& item : {std::make_pair("gelu_f16", source.gelu || source.vision),
                              std::make_pair("layernorm_f16", source.layernorm || source.vision),
                              std::make_pair("rmsnorm_f16", source.rmsnorm),
@@ -497,9 +504,35 @@ void KernelCache::initialize() {
                              std::make_pair("vision_add_f16", source.vision),
                              std::make_pair("fill_f16", source.vision),
                              std::make_pair("all_gather_f16", source.vision),
-                             std::make_pair("all_reduce_residual", source.vision),
+                             std::make_pair("all_reduce_residual",
+                                            source.vision || source.action),
                              std::make_pair("copy_physical_prefix_f16",
                                             source.action_prefix),
+                             std::make_pair("silu_mul_fp16", source.action),
+                             std::make_pair("kcache_insert_d256_f16", source.action),
+                             std::make_pair("vcache_insert_d256_f16", source.action),
+                             std::make_pair("gemm_ddr_col_m32n256k1024_acc32",
+                                            source.action),
+                             std::make_pair("gemm_ddr_row_m32n1024k256_acc32",
+                                            source.action),
+                             std::make_pair("gemm_ddr_bias_m32n1024k64_acc32",
+                                            source.action),
+                             std::make_pair("gemm_ddr_bias_m32n64k1024_acc32",
+                                            source.action),
+                             std::make_pair("gemm_ddr_bias_scale_m32n1024k64_acc32",
+                                            source.action),
+                             std::make_pair("adaptive_rmsnorm_m32h1024_f16",
+                                            source.action),
+                             std::make_pair("residual_gate_m32h1024_f16",
+                                            source.action),
+                             std::make_pair("sigmoid_mul_m32d256_f16",
+                                            source.action),
+                             std::make_pair("euler_update_m32d64_f16",
+                                            source.action),
+                             std::make_pair("qk_rmsnorm_mrope_m32d256_f16",
+                                            source.action),
+                             std::make_pair("sdpa_masked_m32d256_f16",
+                                            source.action),
                              std::make_pair("gather_embedding_f16",
                                             source.embedding)}) {
         if (!item.second) continue;

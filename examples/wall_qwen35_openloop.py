@@ -573,7 +573,8 @@ def _source_operator_selection() -> dict[str, Any]:
         )
     tokens = [] if effective == "" else effective.split(",")
     allowed = {
-        "gelu", "layernorm", "rmsnorm", "vision", "action_prefix", "embedding"
+        "gelu", "layernorm", "rmsnorm", "vision", "action", "action_prefix",
+        "embedding"
     }
     if any(not token or token not in allowed for token in tokens):
         raise RuntimeError(
@@ -599,9 +600,9 @@ def _source_operator_selection() -> dict[str, Any]:
         None,
     )
     if not callable(action_query):
-        if "action_prefix" in normalized:
+        if "action_prefix" in normalized or "action" in normalized:
             raise RuntimeError(
-                "RPU_SOURCE_OPS=action_prefix requires a rebuilt RhinoForge "
+                "RPU_SOURCE_OPS=action/action_prefix requires a rebuilt RhinoForge "
                 "package that can report the effective Action Prefix selection"
             )
         # Older Vision-source builds predate the optional Action Prefix source
@@ -610,7 +611,25 @@ def _source_operator_selection() -> dict[str, Any]:
         action_prefix_enabled = False
     else:
         action_prefix_enabled = bool(action_query())
-    if action_prefix_enabled != ("action_prefix" in normalized):
+    if action_prefix_enabled != (
+        "action_prefix" in normalized or "action" in normalized
+    ):
+        raise RuntimeError(
+            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+        )
+    action_impl_query = getattr(
+        getattr(rpu_backend, "_cpp_ext", None), "_source_action_enabled", None
+    )
+    if not callable(action_impl_query):
+        if "action" in normalized:
+            raise RuntimeError(
+                "RPU_SOURCE_OPS=action requires a rebuilt RhinoForge package "
+                "that can report the effective Action selection"
+            )
+        action_enabled = False
+    else:
+        action_enabled = bool(action_impl_query())
+    if action_enabled != ("action" in normalized):
         raise RuntimeError(
             "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
         )
@@ -640,6 +659,7 @@ def _source_operator_selection() -> dict[str, Any]:
         "action_prefix_implementation": (
             "source" if action_prefix_enabled else "reference"
         ),
+        "action_implementation": "source" if action_enabled else "reference",
         "embedding_implementation": "source" if embedding_enabled else "reference",
         "artifact_role": (
             "local-source-diagnostic" if normalized else "release-reference"

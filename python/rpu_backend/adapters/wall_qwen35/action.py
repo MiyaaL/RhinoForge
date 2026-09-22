@@ -1008,7 +1008,9 @@ def _source_action_prefix_selected() -> bool:
     """Match Python policy to the immutable native source-op selection."""
     import rpu_backend
 
-    selected = "action_prefix" in os.environ.get("RPU_SOURCE_OPS", "").split(",")
+    tokens = os.environ.get("RPU_SOURCE_OPS", "").split(",")
+    selected_action = "action" in tokens
+    selected = selected_action or "action_prefix" in tokens
     query = getattr(
         getattr(rpu_backend, "_cpp_ext", None),
         "_source_action_prefix_enabled",
@@ -1017,8 +1019,8 @@ def _source_action_prefix_selected() -> bool:
     if not callable(query):
         if selected:
             raise RuntimeError(
-                "RPU_SOURCE_OPS=action_prefix requires a rebuilt RhinoForge "
-                "linked with the Action Prefix ABI 6 rpu_ops SDK"
+                "RPU_SOURCE_OPS=action/action_prefix requires a rebuilt "
+                "RhinoForge linked with the required rpu_ops SDK"
             )
         return False
     native_selected = bool(query())
@@ -1026,6 +1028,17 @@ def _source_action_prefix_selected() -> bool:
         raise RuntimeError(
             "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
         )
+    if selected_action:
+        action_query = getattr(
+            getattr(rpu_backend, "_cpp_ext", None),
+            "_source_action_enabled",
+            None,
+        )
+        if not callable(action_query) or not bool(action_query()):
+            raise RuntimeError(
+                "RPU_SOURCE_OPS=action requires a rebuilt RhinoForge linked "
+                "with the Wall Action ABI 10 rpu_ops SDK"
+            )
     return selected
 
 

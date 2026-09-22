@@ -25,6 +25,7 @@
 #include "rpu_helpers.h"
 #include "rpu_profile.h"         // rpu_ddr_flush
 #include "rpu_runtime_state.h"   // diagnostic-only hidden-state export
+#include "rpu_qwen3_5_action_source.h"
 
 #include <c10/util/Half.h>
 #include <algorithm>
@@ -720,6 +721,7 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
     // first use; pre-reduce mode supplies the real residual directly and never
     // reads this bridge, so it skips the otherwise-useless memset launch.
     if (wall_action_mode_ &&
+        !qwen35_action_source::enabled() &&
         !wall_action_prereduce_residual_gate_enabled() &&
         layer_idx == 0) {
         rpu_launch_memset_spm_multicore(
@@ -765,6 +767,12 @@ void Qwen3_5Model::launch_linear(
     uint32_t input, const at::Tensor& weight, uint32_t output,
     int64_t m, int64_t n, int64_t k, int partition, int num_cores,
     uint32_t bias_spm_addr, int tile_override_n) {
+    if (wall_action_mode_ && qwen35_action_source::enabled()) {
+        qwen35_action_source::linear(
+            input, weight, output, m, n, k, partition, num_cores,
+            bias_spm_addr);
+        return;
+    }
     if (wall_action_mode_) {
         // Explicit argument is useful for future in-tree experiments; the
         // environment remains the only way to opt into a cold tile search.
@@ -799,6 +807,11 @@ void Qwen3_5Model::apply_adaptive_norm(
     const int64_t h = hidden_size();
     const uint32_t modulation = addr(0, "adaptive_mod");
     const uint32_t shift = modulation + static_cast<uint32_t>(h * DWIDTH);
+    if (wall_action_mode_ && qwen35_action_source::enabled()) {
+        qwen35_action_source::adaptive_rmsnorm(
+            input, output, modulation, static_cast<float>(action_residual_eps_));
+        return;
+    }
     rpu_launch_rmsnorm_spm_kernel(
         input, output, modulation, chunk.len, h,
         wall_action_mode_ ? action_residual_eps_ : eps_);
@@ -834,6 +847,10 @@ void Qwen3_5Model::apply_wall_residual_gate(
     const int64_t h = hidden_size();
     const uint32_t gate = addr(0, "adaptive_mod")
         + static_cast<uint32_t>(2 * h * DWIDTH);
+    if (qwen35_action_source::enabled()) {
+        qwen35_action_source::residual_gate(output, residual, gate, output);
+        return;
+    }
     // Wall's certified FP16 ABI keeps the mixed branch separate until after
     // gating.  This avoids the add→sub cancellation used by the legacy G0.5
     // path and implements residual + (gate/4) * branch directly.
@@ -852,7 +869,8 @@ void Qwen3_5Model::emit_wall_mlp_pipeline(
     const int64_t is = intermediate_size();
     const int64_t local_elems = chunk.len * (is / NUM_CORES);
     const bool fused_silu_mul = use_silu_ &&
-        wall_action_fused_silu_mul_enabled();
+        (qwen35_action_source::enabled() ||
+         wall_action_fused_silu_mul_enabled());
 
     launch_linear(
         addr(0, "residual1"), gate_w, addr(0, "gate"),
@@ -870,9 +888,14 @@ void Qwen3_5Model::emit_wall_mlp_pipeline(
         // launch.  Pass the gate projection as x and the up projection as y;
         // this preserves the Wall SwiGLU ordering while removing the
         // standalone SILU launch and its intermediate read/write.
-        rpu_launch_silu_mul_spm_kernel(
-            addr(0, "gate"), addr(0, "up"), addr(0, "gate"),
-            local_elems, NUM_CORES);
+        if (qwen35_action_source::enabled()) {
+            qwen35_action_source::silu_mul(
+                addr(0, "gate"), addr(0, "up"), addr(0, "gate"));
+        } else {
+            rpu_launch_silu_mul_spm_kernel(
+                addr(0, "gate"), addr(0, "up"), addr(0, "gate"),
+                local_elems, NUM_CORES);
+        }
     } else {
         rpu_launch_eltwise_binary_spm_kernel(
             addr(0, "gate"), addr(0, "up"), addr(0, "gate"),
@@ -881,7 +904,12 @@ void Qwen3_5Model::emit_wall_mlp_pipeline(
     launch_linear(
         addr(0, "gate"), down_w, addr(0, "down"),
         chunk.len, h, is, /*partition=*/0, NUM_CORES);
-    if (wall_action_prereduce_residual_gate_enabled()) {
+    if (qwen35_action_source::enabled()) {
+        qwen35_action_source::reduce(
+            addr(0, "down"), addr(0, "residual1"));
+        apply_wall_residual_gate(
+            addr(0, "residual1"), addr(0, "residual2"), chunk);
+    } else if (wall_action_prereduce_residual_gate_enabled()) {
         // gate * sum(partial_i) == sum(gate * partial_i): adaptive_mod is
         // replicated on all eight cores, so gate each row-partitioned down
         // partial before the ring and let the ring's residual epilogue add the
@@ -919,12 +947,21 @@ void Qwen3_5Model::emit_action_input_projection() {
                 action_len_ * action_dim_pad_, addr(0, "action_padding_velocity"), 1);
         }
     }
-    launch_linear(
-        addr(0, "action_input"), action_input_w_,
-        addr(0, "action_hidden"), action_len_, hidden_size(),
-        action_dim_pad_, /*partition=*/1, /*num_cores=*/1,
-        addr(0, "action_input_bias"));
-    if (wall_action_mode_) {
+    if (wall_action_mode_ && qwen35_action_source::enabled()) {
+        qwen35_action_source::linear(
+            addr(0, "action_input"), action_input_w_,
+            addr(0, "action_hidden"), action_len_, hidden_size(),
+            action_dim_pad_, /*partition=*/1, /*cores=*/1,
+            addr(0, "action_input_bias"),
+            /*scale_input_projection=*/true);
+    } else {
+        launch_linear(
+            addr(0, "action_input"), action_input_w_,
+            addr(0, "action_hidden"), action_len_, hidden_size(),
+            action_dim_pad_, /*partition=*/1, /*num_cores=*/1,
+            addr(0, "action_input_bias"));
+    }
+    if (wall_action_mode_ && !qwen35_action_source::enabled()) {
         // FP16 projection output, then the sole /4 residual-stream boundary.
         rpu_launch_eltwise_binary_scalar_spm_kernel(
             addr(0, "action_hidden"), c10::Half(0.25f), addr(0, "action_hidden"),
@@ -959,22 +996,30 @@ void Qwen3_5Model::emit_action_output_projection() {
     if (wall_action_mode_) {
         // Each operation writes FP16. Inactive action dimensions follow the
         // original padding velocity; packed mask/padding columns never update.
-        rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(
-            addr(0, "action_keep_mask"), addr(0, "action_velocity"),
-            addr(0, "action_velocity"), action_len_, action_dim_pad_,
-            c10::Half(1.0f), ValuOpType::MUL, false, /*num_cores=*/1);
-        rpu_launch_eltwise_binary_spm_kernel(
-            addr(0, "action_velocity"), addr(0, "action_padding_velocity"),
-            addr(0, "action_velocity"), action_len_ * action_dim_pad_,
-            ValuOpType::ADD, c10::Half(1.0f), 1);
-        rpu_launch_eltwise_binary_scalar_spm_kernel(
-            addr(0, "action_velocity"), action_euler_scale_,
-            addr(0, "action_velocity"), action_len_ * action_dim_pad_,
-            ValuOpType::MUL, 1);
-        rpu_launch_eltwise_binary_spm_kernel(
-            addr(0, "action_input"), addr(0, "action_velocity"),
-            addr(0, "action_input"), action_len_ * action_dim_pad_,
-            ValuOpType::ADD, c10::Half(1.0f), 1);
+        if (qwen35_action_source::enabled()) {
+            qwen35_action_source::euler_update(
+                addr(0, "action_input"), addr(0, "action_velocity"),
+                addr(0, "action_keep_mask"),
+                addr(0, "action_padding_velocity"),
+                static_cast<float>(action_euler_scale_));
+        } else {
+            rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(
+                addr(0, "action_keep_mask"), addr(0, "action_velocity"),
+                addr(0, "action_velocity"), action_len_, action_dim_pad_,
+                c10::Half(1.0f), ValuOpType::MUL, false, /*num_cores=*/1);
+            rpu_launch_eltwise_binary_spm_kernel(
+                addr(0, "action_velocity"), addr(0, "action_padding_velocity"),
+                addr(0, "action_velocity"), action_len_ * action_dim_pad_,
+                ValuOpType::ADD, c10::Half(1.0f), 1);
+            rpu_launch_eltwise_binary_scalar_spm_kernel(
+                addr(0, "action_velocity"), action_euler_scale_,
+                addr(0, "action_velocity"), action_len_ * action_dim_pad_,
+                ValuOpType::MUL, 1);
+            rpu_launch_eltwise_binary_spm_kernel(
+                addr(0, "action_input"), addr(0, "action_velocity"),
+                addr(0, "action_input"), action_len_ * action_dim_pad_,
+                ValuOpType::ADD, c10::Half(1.0f), 1);
+        }
     } else {
         rpu_launch_eltwise_binary_spm_kernel(
             addr(0, "action_input"), addr(0, "action_velocity"),
@@ -996,6 +1041,8 @@ void Qwen3_5Model::emit_action_output_projection() {
 //    M-RoPE and the attention output gate. Qwen3.5 has no DeepStack. ──────────
 void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     const auto& lw = layer_weights_[layer_idx];
+    const bool source_action =
+        wall_action_mode_ && qwen35_action_source::enabled();
     int64_t seq_len = chunk.len;
     int64_t cos_sin_start =
         action_mode_ ? chunk.offset : ctx().position + chunk.offset;
@@ -1036,8 +1083,10 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     // ⇒ fall back to cos_ (text-only interleaved == arange, so identical there).
     const bool use_prefill_rope = (seq_len > 1) && has_mrope_
                                   && prefill_cos_.defined() && prefill_cos_.numel() > 0;
-    c10::Half* cos_ptr = (use_prefill_rope ? prefill_cos_ : cos_).data_ptr<c10::Half>();
-    c10::Half* sin_ptr = (use_prefill_rope ? prefill_sin_ : sin_).data_ptr<c10::Half>();
+    const at::Tensor& rope_cos = use_prefill_rope ? prefill_cos_ : cos_;
+    const at::Tensor& rope_sin = use_prefill_rope ? prefill_sin_ : sin_;
+    c10::Half* cos_ptr = rope_cos.data_ptr<c10::Half>();
+    c10::Half* sin_ptr = rope_sin.data_ptr<c10::Half>();
     // W2: DECODE after an image indexes the static cos_/sin_ at position + rope_delta
     // (HF compute_3d_position_ids). PREFILL uses prefill_cos_ which already bakes the
     // shifted per-token positions from get_rope_index, so the delta must NOT double-apply
@@ -1066,11 +1115,20 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         // Q: norm + partial RoPE stay in-place because the partial kernels write
         // only the rotary span. The legacy full-RoPE path remains out-of-place.
         if (has_mrope_) {
-            rpu_launch_rmsnorm_spm_kernel(
-                addr(0, "q"), addr(0, "q"),
-                layer_addr(layer_idx, 0, "q_norm_w"),
-                seq_len * local_q_heads, hd, eps_);
-            emit_partial_rope(addr(0, "q"), local_q_heads);
+            if (source_action) {
+                qwen35_action_source::qk_rmsnorm_mrope(
+                    addr(0, "q"), addr(0, "q"),
+                    layer_addr(layer_idx, 0, "q_norm_w"),
+                    rope_cos, rope_sin,
+                    static_cast<std::uint32_t>(cos_sin_start),
+                    static_cast<float>(eps_));
+            } else {
+                rpu_launch_rmsnorm_spm_kernel(
+                    addr(0, "q"), addr(0, "q"),
+                    layer_addr(layer_idx, 0, "q_norm_w"),
+                    seq_len * local_q_heads, hd, eps_);
+                emit_partial_rope(addr(0, "q"), local_q_heads);
+            }
         } else {
             rpu_launch_rmsnorm_spm_kernel(
                 addr(0, "q"), addr(0, "output"),
@@ -1086,11 +1144,20 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         // The >0 guard is belt-and-suspenders for any nkv % tp != 0 edge case.
         if (local_kv_heads > 0) {
             if (has_mrope_) {
-                rpu_launch_rmsnorm_spm_kernel(
-                    addr(0, "k"), addr(0, "k"),
-                    layer_addr(layer_idx, 0, "k_norm_w"),
-                    seq_len * local_kv_heads, hd, eps_);
-                emit_partial_rope(addr(0, "k"), local_kv_heads);
+                if (source_action) {
+                    qwen35_action_source::qk_rmsnorm_mrope(
+                        addr(0, "k"), addr(0, "k"),
+                        layer_addr(layer_idx, 0, "k_norm_w"),
+                        rope_cos, rope_sin,
+                        static_cast<std::uint32_t>(cos_sin_start),
+                        static_cast<float>(eps_));
+                } else {
+                    rpu_launch_rmsnorm_spm_kernel(
+                        addr(0, "k"), addr(0, "k"),
+                        layer_addr(layer_idx, 0, "k_norm_w"),
+                        seq_len * local_kv_heads, hd, eps_);
+                    emit_partial_rope(addr(0, "k"), local_kv_heads);
+                }
             } else {
                 rpu_launch_rmsnorm_spm_kernel(
                     addr(0, "k"), addr(0, "input_norm"),
@@ -1116,12 +1183,21 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     const int64_t kv_insert_pos =
         (action_mode_ ? action_prefix_lens_[layer_idx] : ctx().position)
         + chunk.offset;
-    rpu_launch_insert_kcache_spm_unified(
-        k_cache, kv_insert_pos, addr_offset("k").value,
-        seq_len, nkv, hd, tp);
-    rpu_launch_insert_vcache_spm_unified(
-        v_cache, kv_insert_pos, addr_offset("v").value,
-        seq_len, nkv, hd, tp);
+    if (source_action) {
+        qwen35_action_source::cache_insert(
+            addr(0, "k"), k_cache,
+            static_cast<std::uint32_t>(kv_insert_pos), /*value=*/false);
+        qwen35_action_source::cache_insert(
+            addr(0, "v"), v_cache,
+            static_cast<std::uint32_t>(kv_insert_pos), /*value=*/true);
+    } else {
+        rpu_launch_insert_kcache_spm_unified(
+            k_cache, kv_insert_pos, addr_offset("k").value,
+            seq_len, nkv, hd, tp);
+        rpu_launch_insert_vcache_spm_unified(
+            v_cache, kv_insert_pos, addr_offset("v").value,
+            seq_len, nkv, hd, tp);
+    }
 
     int64_t kv_seq_len = action_mode_
         ? action_prefix_lens_[layer_idx] + ctx().seq_len
@@ -1135,21 +1211,36 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
                             seq_len, kv_seq_len, tp);
     }
     // SDPA on tp cores; virtual_num_cores=NUM_CORES governs the KV-cache 7D swizzle.
-    rpu_launch_sdpa_spm_dispatch(
-        sdpa_kernel_, k_cache, v_cache, mask_type, c10::nullopt,
-        addr_offset("q").value, addr_offset("output").value,
-        addr_offset("sdpa_tmp").value, mask_off,
-        seq_len, nq, nkv, hd, kv_seq_len, tp, NUM_CORES);
+    if (source_action) {
+        TORCH_CHECK(mask_type == 4,
+                    "Wall Action source SDPA requires the bucket mask");
+        qwen35_action_source::masked_sdpa(
+            addr(0, "q"), addr(0, "output"),
+            addr(0, "action_prefix_mask"), k_cache, v_cache,
+            static_cast<std::uint32_t>(kv_seq_len));
+    } else {
+        rpu_launch_sdpa_spm_dispatch(
+            sdpa_kernel_, k_cache, v_cache, mask_type, c10::nullopt,
+            addr_offset("q").value, addr_offset("output").value,
+            addr_offset("sdpa_tmp").value, mask_off,
+            seq_len, nq, nkv, hd, kv_seq_len, tp, NUM_CORES);
+    }
 
     // Gated-attention output gate (Qwen3.5 attn_output_gate=true):
     //   output = sigmoid(gate) ⊙ output, before o_proj.
     {
         int64_t gate_elems = seq_len * (nq / tp) * hd;
-        rpu_launch_eltwise_unary_spm_kernel(
-            addr(0, "attn_gate"), addr(0, "attn_gate"),
-            gate_elems, ValuOpType::SIGMOID, /*is_gelu=*/false, tp);
-        rpu_launch_eltwise_mul_spm_kernel(
-            addr(0, "attn_gate"), addr(0, "output"), addr(0, "output"), gate_elems);
+        if (source_action) {
+            qwen35_action_source::sigmoid_mul(
+                addr(0, "attn_gate"), addr(0, "output"),
+                addr(0, "output"));
+        } else {
+            rpu_launch_eltwise_unary_spm_kernel(
+                addr(0, "attn_gate"), addr(0, "attn_gate"),
+                gate_elems, ValuOpType::SIGMOID, /*is_gelu=*/false, tp);
+            rpu_launch_eltwise_mul_spm_kernel(
+                addr(0, "attn_gate"), addr(0, "output"), addr(0, "output"), gate_elems);
+        }
     }
     // O-proj row-partition over tp cores; reduce back to NUM_CORES below.
     rpu_prepare_ring_all_reduce_input(
@@ -1161,7 +1252,7 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     // In the diagnostic Wall arm, gate each row-partitioned partial before the
     // ring so its existing residual epilogue can absorb the final ADD.  The
     // default keeps the certified reduce-then-gate ordering.
-    const bool wall_prereduce_gate = wall_action_mode_ &&
+    const bool wall_prereduce_gate = wall_action_mode_ && !source_action &&
         wall_action_prereduce_residual_gate_enabled();
     if (wall_prereduce_gate) {
         const uint32_t residual_gate = addr(0, "adaptive_mod")
@@ -1171,12 +1262,17 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
             seq_len, h, c10::Half(1.0), ValuOpType::MUL,
             /*is_bopa=*/false);
     }
-    rpu_launch_all_reduce_sum_residual_kernel(
-        addr(0, "oproj"),
-        (wall_action_mode_ && !wall_prereduce_gate)
-            ? addr(0, "zero_resid") : addr(0, "residual1"),
-        addr(0, "residual2"), seq_len, h,
-        tp, NUM_CORES);
+    if (source_action) {
+        qwen35_action_source::reduce(
+            addr(0, "oproj"), addr(0, "residual2"));
+    } else {
+        rpu_launch_all_reduce_sum_residual_kernel(
+            addr(0, "oproj"),
+            (wall_action_mode_ && !wall_prereduce_gate)
+                ? addr(0, "zero_resid") : addr(0, "residual1"),
+            addr(0, "residual2"), seq_len, h,
+            tp, NUM_CORES);
+    }
     if (wall_action_mode_ && !wall_prereduce_gate) {
         apply_wall_residual_gate(
             addr(0, "residual2"), addr(0, "residual1"), chunk);

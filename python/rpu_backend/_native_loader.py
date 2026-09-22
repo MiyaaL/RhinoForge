@@ -158,7 +158,8 @@ def _apply_wall_action_prefix_default() -> tuple[str, str]:
     ``RPU_SOURCE_OPS`` remains an exact diagnostic override, including an
     explicitly empty value.  The production Wall switch needs no second
     selector: an explicitly enabled ``WALL_QWEN35_OPT`` selects the Action
-    Prefix source implementation before KernelCache freezes its configuration.
+    source implementation before KernelCache freezes its configuration.  The
+    ``action`` selector includes the Action Prefix copy program.
     A generic package import with no Wall switch keeps source operators off.
     """
 
@@ -169,8 +170,8 @@ def _apply_wall_action_prefix_default() -> tuple[str, str]:
         return "", "unset"
     value = raw.lower()
     if value in _TRUE_VALUES:
-        os.environ["RPU_SOURCE_OPS"] = "action_prefix"
-        return "action_prefix", "wall_qwen35_opt"
+        os.environ["RPU_SOURCE_OPS"] = "action"
+        return "action", "wall_qwen35_opt"
     if value in _FALSE_VALUES:
         return "", "wall_qwen35_opt"
     raise ImportError("WALL_QWEN35_OPT must be boolean (1 or 0)")
@@ -408,6 +409,7 @@ def load_cpp_extension(
         for name in dir(extension):
             if not name.startswith("_") or name in {
                 "_source_vision_enabled",
+                "_source_action_enabled",
                 "_source_action_prefix_enabled",
                 "_source_embedding_enabled",
             }:

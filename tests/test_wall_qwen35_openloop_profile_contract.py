@@ -255,36 +255,44 @@ def test_openloop_metadata_uses_fresh_cryptographic_run_id(openloop_namespace) -
 
 @pytest.mark.parametrize(
     (
-        "selector", "vision_enabled", "action_enabled", "embedding_enabled",
-        "normalized", "vision_arm", "action_arm", "embedding_arm",
+        "selector", "vision_enabled", "action_enabled", "full_action_enabled",
+        "embedding_enabled", "normalized", "vision_arm", "action_arm",
+        "full_action_arm", "embedding_arm",
     ),
     [
-        ("", False, False, False, [], "reference", "reference", "reference"),
+        ("", False, False, False, False, [], "reference", "reference",
+         "reference", "reference"),
         (
-            "action_prefix", False, True, False, ["action_prefix"],
-            "reference", "source", "reference",
+            "action_prefix", False, True, False, False, ["action_prefix"],
+            "reference", "source", "reference", "reference",
         ),
         (
-            "vision", True, False, False, ["vision"],
-            "source", "reference", "reference",
+            "action", False, True, True, False, ["action"],
+            "reference", "source", "source", "reference",
+        ),
+        (
+            "vision", True, False, False, False, ["vision"],
+            "source", "reference", "reference", "reference",
         ),
         (
             "vision,gelu",
             True,
             False,
             False,
+            False,
             ["gelu", "vision"],
             "source",
             "reference",
             "reference",
+            "reference",
         ),
         (
-            "embedding", False, False, True, ["embedding"],
-            "reference", "reference", "source",
+            "embedding", False, False, False, True, ["embedding"],
+            "reference", "reference", "reference", "source",
         ),
         (
-            "vision,embedding", True, False, True, ["embedding", "vision"],
-            "source", "reference", "source",
+            "vision,embedding", True, False, False, True,
+            ["embedding", "vision"], "source", "reference", "reference", "source",
         ),
     ],
 )
@@ -294,10 +302,12 @@ def test_source_operator_selection_records_effective_vision_arm(
     selector: str,
     vision_enabled: bool,
     action_enabled: bool,
+    full_action_enabled: bool,
     embedding_enabled: bool,
     normalized: list[str],
     vision_arm: str,
     action_arm: str,
+    full_action_arm: str,
     embedding_arm: str,
 ) -> None:
     import rpu_backend
@@ -307,6 +317,12 @@ def test_source_operator_selection_records_effective_vision_arm(
         rpu_backend._cpp_ext,
         "_source_vision_enabled",
         lambda: vision_enabled,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_action_enabled",
+        lambda: full_action_enabled,
         raising=False,
     )
     monkeypatch.setattr(
@@ -339,6 +355,7 @@ def test_source_operator_selection_records_effective_vision_arm(
         "normalized": normalized,
         "vision_implementation": vision_arm,
         "action_prefix_implementation": action_arm,
+        "action_implementation": full_action_arm,
         "embedding_implementation": embedding_arm,
         "artifact_role": (
             "local-source-diagnostic" if normalized else "release-reference"
@@ -356,6 +373,12 @@ def test_source_operator_selection_rejects_environment_native_mismatch(
     monkeypatch.setattr(
         rpu_backend._cpp_ext,
         "_source_vision_enabled",
+        lambda: False,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_action_enabled",
         lambda: False,
         raising=False,
     )
@@ -400,6 +423,9 @@ def test_source_operator_selection_accepts_legacy_reference_action_prefix(
         raising=False,
     )
     monkeypatch.delattr(
+        rpu_backend._cpp_ext, "_source_action_enabled", raising=False
+    )
+    monkeypatch.delattr(
         rpu_backend._cpp_ext, "_source_action_prefix_enabled", raising=False
     )
     monkeypatch.setattr(
@@ -426,6 +452,7 @@ def test_source_operator_selection_accepts_legacy_reference_action_prefix(
         "normalized": ["vision"],
         "vision_implementation": "source",
         "action_prefix_implementation": "reference",
+        "action_implementation": "reference",
         "embedding_implementation": "reference",
         "artifact_role": "local-source-diagnostic",
         "release_eligible": False,

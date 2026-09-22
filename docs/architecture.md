@@ -37,8 +37,8 @@ library, alongside the complete reference asset. Builds locate it with
 `rpu_ops_DIR`; an installed SDK is discovered through `rpu_ops.get_prefix()`.
 `RPU_SOURCE_OPS` explicitly selects source wrappers and remains an exact
 override, including an explicitly empty reference selection. In a source-linked
-build, an explicit `WALL_QWEN35_OPT=1` with no `RPU_SOURCE_OPS` selects only the
-Wall Action Prefix source wrapper; a generic import with neither setting keeps
+build, an explicit `WALL_QWEN35_OPT=1` with no `RPU_SOURCE_OPS` selects the
+bounded Wall Action source path, including its prefix copy; a generic import with neither setting keeps
 source operators off. Shape, aliasing, address and core-count guards run before
 selection. The separate `rmsnorm` selector is a diagnostic eight-core candidate:
 it requires a capable SDK and rejects unsupported calls, so a stability test
@@ -83,6 +83,16 @@ prefix length before the stable model suffix is skipped, so same-address content
 updates and address migration remain ordered with their consumers. The fallback
 Action path keeps its existing host-orchestrated copies. Source Action Prefix
 does not modify the combined `.ref`/`.kernels` asset and is not release-eligible.
+
+`RPU_SOURCE_OPS=action` includes that prefix operation and requires ABI 10. For
+the exact 24-layer, horizon-32 Wall Action profile it selects source programs
+for the four transformer projection shapes, adaptive RMSNorm plus shift,
+residual gates, SwiGLU, Q/K RMSNorm plus partial M-RoPE, D256 K/V insertion,
+masked SDPA, attention output gates, pure TP8 reduction, and Euler update. The
+framework continues to own DMA, barriers, SPM allocation, and retained Graph
+lifetime. Unsupported geometry fails at the source ABI instead of mixing a
+reference compute kernel into the selected Action graph. The explicit
+`action_prefix` selector remains available when only prefix copy is desired.
 
 ## Runtime layers
 
