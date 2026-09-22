@@ -1,6 +1,9 @@
 import ast
+import hashlib
 import importlib.util
+import json
 import math
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from collections import Counter
@@ -10,11 +13,21 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "tests/lang_source_integration_validation.py"
+GENERATOR_PATH = ROOT / "scripts/generate_rhinoforge_build_identity.py"
 
 
 def _load_module():
     spec = importlib.util.spec_from_file_location(
         "_lang_source_integration_validation_contract", MODULE_PATH
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_generator():
+    spec = importlib.util.spec_from_file_location(
+        "_rhinoforge_build_identity_generator", GENERATOR_PATH
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -284,6 +297,244 @@ def test_source_identity_disables_optional_git_locks(tmp_path, monkeypatch):
         kwargs["env"]["GIT_OPTIONAL_LOCKS"] == "0"
         for _command, kwargs in calls
     )
+    root = str(tmp_path.resolve())
+    assert all(
+        command[:5] == [
+            "git", "-c", f"safe.directory={root}", "-C", root,
+        ]
+        for command, _kwargs in calls
+    )
+
+
+def _fake_build_identity(tmp_path, validation):
+    source_root = tmp_path / "source"
+    source_package = source_root / "python/rpu_backend"
+    package_root = tmp_path / "package/rpu_backend"
+    source_package.mkdir(parents=True)
+    package_root.mkdir(parents=True)
+    sources = {
+        "__init__.py": "from .feature import VALUE\n",
+        "feature.py": "VALUE = 7\n",
+    }
+    for name, contents in sources.items():
+        (source_package / name).write_text(contents, encoding="utf-8")
+        (package_root / name).write_text(contents, encoding="utf-8")
+    native = package_root / "rpu_backend.so"
+    native.write_bytes(b"audited-native-extension")
+    source = {
+        "root": str(source_root),
+        "head": "1" * 40,
+        "workspace_sha256": "2" * 64,
+        "file_count": 17,
+        "status": [],
+    }
+    manifest = {
+        "schema": validation.RHINOFORGE_BUILD_IDENTITY_SCHEMA,
+        "rhinoforge_source": {
+            name: source[name]
+            for name in ("head", "workspace_sha256", "file_count", "status")
+        },
+        "native_extension": {
+            "relative_path": native.relative_to(package_root).as_posix(),
+            "sha256": validation.sha256(native),
+        },
+        "python_sources": validation.python_source_identity(source_package),
+    }
+    manifest_path = package_root / validation.RHINOFORGE_BUILD_IDENTITY_NAME
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    backend = SimpleNamespace(
+        __file__=str(package_root / "__init__.py"),
+        _cpp_ext=SimpleNamespace(__file__=str(native)),
+    )
+    return source_root, package_root, native, source, manifest_path, backend
+
+
+def test_packaged_build_identity_binds_source_python_and_native(
+    tmp_path, monkeypatch,
+):
+    validation = _load_module()
+    source_root, package_root, native, source, manifest_path, backend = (
+        _fake_build_identity(tmp_path, validation)
+    )
+    monkeypatch.setenv("PYTHONPATH", str(package_root.parent))
+    identity = validation.imported_package_identity(
+        backend, source_root=source_root, rhinoforge_source=source,
+    )
+    assert identity["build_identity"]["rhinoforge_source"]["head"] == "1" * 40
+    assert identity["build_identity"]["native_extension"]["sha256"] == (
+        validation.sha256(native)
+    )
+
+    original_native = native.read_bytes()
+    native.write_bytes(b"stale-native-extension")
+    with pytest.raises(RuntimeError, match="native extension differs"):
+        validation.imported_package_identity(
+            backend, source_root=source_root, rhinoforge_source=source,
+        )
+    native.write_bytes(original_native)
+
+    feature = package_root / "feature.py"
+    feature.write_text("VALUE = 8\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Python sources differ"):
+        validation.imported_package_identity(
+            backend, source_root=source_root, rhinoforge_source=source,
+        )
+
+    feature.write_text("VALUE = 7\n", encoding="utf-8")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["rhinoforge_source"]["workspace_sha256"] = "3" * 64
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="reviewed RhinoForge worktree"):
+        validation.imported_package_identity(
+            backend, source_root=source_root, rhinoforge_source=source,
+        )
+
+
+def test_packaged_build_identity_is_required_and_strict(tmp_path, monkeypatch):
+    validation = _load_module()
+    source_root, package_root, _native, source, manifest_path, backend = (
+        _fake_build_identity(tmp_path, validation)
+    )
+    monkeypatch.setenv("PYTHONPATH", str(package_root.parent))
+    source["status"] = [" M src/core/rpu_kernel_cache.inc"]
+    with pytest.raises(RuntimeError, match="must be clean"):
+        validation.validate_rhinoforge_build_identity(
+            package_root, package_root / "rpu_backend.so", source_root, source,
+        )
+    source["status"] = []
+    manifest_path.unlink()
+    with pytest.raises(RuntimeError, match="lacks a valid"):
+        validation.imported_package_identity(
+            backend, source_root=source_root, rhinoforge_source=source,
+        )
+
+
+def test_build_identity_generator_matches_verifier_algorithms(tmp_path, monkeypatch):
+    validation = _load_module()
+    generator = _load_generator()
+    assert generator.SCHEMA == validation.RHINOFORGE_BUILD_IDENTITY_SCHEMA
+    assert generator.MANIFEST_NAME == validation.RHINOFORGE_BUILD_IDENTITY_NAME
+    package = tmp_path / "rpu_backend"
+    package.mkdir()
+    (package / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    assert generator.python_source_identity(package) == (
+        validation.python_source_identity(package)
+    )
+
+    calls = []
+
+    def check_output(command, **kwargs):
+        calls.append((command, kwargs))
+        return "" if kwargs.get("text") else b""
+
+    monkeypatch.setattr(generator.subprocess, "check_output", check_output)
+    generator.source_identity(tmp_path)
+    root = str(tmp_path.resolve())
+    assert len(calls) == 4
+    assert all(
+        command[:5] == [
+            "git", "-c", f"safe.directory={root}", "-C", root,
+        ]
+        and kwargs["env"]["GIT_OPTIONAL_LOCKS"] == "0"
+        for command, kwargs in calls
+    )
+
+
+def test_build_identity_generator_binds_assembled_package(tmp_path, monkeypatch):
+    generator = _load_generator()
+    source_root = tmp_path / "source"
+    source_package = source_root / "python/rpu_backend"
+    package = tmp_path / "package/rpu_backend"
+    source_package.mkdir(parents=True)
+    package.mkdir(parents=True)
+    for root in (source_package, package):
+        (root / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    native = package / "rpu_backend.so"
+    native.write_bytes(b"native")
+    clean_source = {
+        "root": str(source_root), "head": "1" * 40,
+        "workspace_sha256": "2" * 64, "file_count": 5, "status": [],
+    }
+    monkeypatch.setattr(generator, "source_identity", lambda _root: clean_source)
+    manifest = generator.make_manifest(source_root, package, native)
+    assert manifest["native_extension"]["sha256"] == generator.sha256(native)
+    assert manifest["python_sources"] == generator.python_source_identity(
+        source_package
+    )
+
+    (package / "__init__.py").write_text("VALUE = 2\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Python sources differ"):
+        generator.make_manifest(source_root, package, native)
+
+
+def _maps_line(path: Path, *, inode: int | None = None,
+               offset: str = "00000000", device: str | None = None) -> str:
+    metadata = path.resolve().stat()
+    device = device or f"{os.major(metadata.st_dev):x}:{os.minor(metadata.st_dev):x}"
+    # /proc/self/maps preserves the loader's pathname spelling. Keep a symlink
+    # alias in the synthetic row while deriving inode/device from its target.
+    escaped = str(path.absolute()).replace(" ", r"\040")
+    return (
+        f"1000-2000 r-xp {offset} {device} "
+        f"{metadata.st_ino if inode is None else inode} {escaped}"
+    )
+
+
+def test_mapped_rhino_launch_requires_one_live_expected_inode(tmp_path):
+    validation = _load_module()
+    launch_root = tmp_path / "launch dir"
+    launch_root.mkdir()
+    target = launch_root / "librhino_launch.so.1.0.0"
+    target.write_bytes(b"launch-library-v1")
+    (launch_root / "librhino_launch.so.1").symlink_to(target.name)
+    (launch_root / "librhino_launch.so").symlink_to("librhino_launch.so.1")
+    maps = "\n".join([
+        _maps_line(target), _maps_line(target, offset="00001000"),
+        "3000-4000 r-xp 00000000 00:00 1 /lib/libfoo.so.1",
+    ])
+    identity = validation.mapped_rhino_launch_identity(
+        launch_root, maps_text=maps,
+    )
+    assert identity["path"] == str(target.resolve())
+    assert identity["inode"] == target.stat().st_ino
+    assert identity["mapping_count"] == 2
+    assert identity["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+
+    with pytest.raises(RuntimeError, match="exactly one"):
+        validation.mapped_rhino_launch_identity(launch_root, maps_text="")
+    with pytest.raises(RuntimeError, match="stable inode"):
+        validation.mapped_rhino_launch_identity(
+            launch_root, maps_text=_maps_line(target, inode=0),
+        )
+    with pytest.raises(RuntimeError, match="path/inode differs"):
+        validation.mapped_rhino_launch_identity(
+            launch_root,
+            maps_text=_maps_line(target, inode=target.stat().st_ino + 1),
+        )
+    with pytest.raises(RuntimeError, match="path/inode differs"):
+        validation.mapped_rhino_launch_identity(
+            launch_root, maps_text=_maps_line(target, device="ff:ff"),
+        )
+    with pytest.raises(RuntimeError, match="deleted after load"):
+        validation.mapped_rhino_launch_identity(
+            launch_root, maps_text=_maps_line(target) + " (deleted)",
+        )
+
+    alias = launch_root / "librhino_launch.so.1"
+    with pytest.raises(RuntimeError, match="exactly one"):
+        validation.mapped_rhino_launch_identity(
+            launch_root,
+            maps_text="\n".join((_maps_line(target), _maps_line(alias))),
+        )
+
+    old_maps = _maps_line(target)
+    replacement = launch_root / "replacement"
+    replacement.write_bytes(b"launch-library-v2")
+    replacement.replace(target)
+    with pytest.raises(RuntimeError, match="path/inode differs"):
+        validation.mapped_rhino_launch_identity(
+            launch_root, maps_text=old_maps,
+        )
 
 
 def test_candidate_wrapper_tears_down_on_failure_and_records_sidecar(

@@ -109,6 +109,13 @@ finalizer. The receipt also binds the imported Python package tree, native
 extension, source-operator library and manifests, release kernel asset and its
 `.kernels` manifest, executable, runtime paths, environment, and Linux boot ID.
 Imports from `site-packages` or outside an explicit `PYTHONPATH` root fail.
+The packaged `rpu_backend/rhinoforge_build_identity.json` must bind the native
+extension hash, every packaged Python source hash, and the final clean
+RhinoForge Git HEAD/workspace hash. The verifier compares the packaged Python
+tree file by file with `python/rpu_backend` in the reviewed worktree. It also
+reads `/proc/self/maps`: exactly one live `librhino_launch.so*` identity may be
+mapped, and its canonical path, device major/minor, and inode must match
+`RHINO_LAUNCH_LIB_DIR/librhino_launch.so`.
 
 ## Reproduce
 
@@ -124,10 +131,24 @@ python tests/lang_source_integration_validation.py gold \
   --output /mnt/miyaa/tmp/wall-lang-gold
 ```
 
-Run the candidate in a fresh process through the board lease. The installed
-RhinoForge package and `librpu_ops` must come from the reviewed worktrees, and
+After the final commit, perform a clean native rebuild and assemble the package
+outside the source tree. Generate the deterministic package identity only after
+copying the rebuilt extension and exact `python/rpu_backend` tree into the
+package. The generator rejects a dirty source worktree, a native extension
+outside the package, and any packaged Python source mismatch.
+
+```bash
+python scripts/generate_rhinoforge_build_identity.py \
+  --source-root /path/to/final/RhinoForge/worktree \
+  --package-dir /mnt/miyaa/tmp/lang-artifact/package/rpu_backend \
+  --native-extension \
+    /mnt/miyaa/tmp/lang-artifact/package/rpu_backend/rpu_backend.so
+```
+
+Run the candidate in a fresh process through the board lease. The package,
+`librpu_ops`, Rhino Launch, and operator asset must use explicit paths.
 `--rpu-ops-root` must name the exact source tree recorded by the installed
-`build.json`.
+`build.json`; another checkout with the same branch name is insufficient.
 
 ```bash
 TMPDIR=/mnt/miyaa/tmp \
@@ -135,7 +156,7 @@ MPLCONFIGDIR=/mnt/miyaa/tmp/wall-lang-mplconfig \
 PYTHONPATH=/path/to/reviewed/artifact/package \
 LD_LIBRARY_PATH=/path/to/rpu_ops/install/lib:/path/to/rhino/launch/lib \
 RPU_KERNEL_LIB_PATH=/path/to/release/kernel.ref \
-RPU_OPS_LIBRARY=/path/to/rpu_ops/install/lib/librpu_ops.so.1 \
+RPU_OPS_LIBRARY=/path/to/rpu_ops/install/lib/librpu_ops.so.7 \
 RHINO_LAUNCH_LIB_DIR=/path/to/rhino/launch/lib \
 RPU_SOURCE_OPS=lang RPU_QWEN35_LANG_SOURCE_OPS=all \
 RPU_GRAPH_MAX_SEGMENT_ENTRIES=32768 \

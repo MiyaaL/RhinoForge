@@ -62,6 +62,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -89,6 +90,9 @@ CASE_LOGICAL_LENGTHS = {
 GOLD_SCHEMA = "rhinoforge-wall-lang-fp32-gold-v1"
 RECEIPT_SCHEMA = "rhinoforge-wall-lang-source-validation-v1"
 EVIDENCE_VERSION = "wall-qwen35-language-component-v1"
+RHINOFORGE_BUILD_IDENTITY_SCHEMA = "rhinoforge-build-identity-v1"
+RHINOFORGE_BUILD_IDENTITY_NAME = "rhinoforge_build_identity.json"
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 ROW_COSINE_MEAN_MIN = 0.999
 THRESHOLDS = {
@@ -396,16 +400,25 @@ def source_untracked_path(name: str) -> bool:
     )
 
 
+def _git_command(root: Path, *arguments: str) -> list[str]:
+    # Board leases execute the verifier as root against a user-owned reviewed
+    # worktree. Scope Git's ownership exception to this exact repository and do
+    # not mutate process-global or user-global configuration.
+    return [
+        "git", "-c", f"safe.directory={root}", "-C", str(root), *arguments,
+    ]
+
+
 def source_identity(root: Path | str) -> dict:
     root = Path(root).resolve(strict=True)
     git_environment = dict(os.environ)
     git_environment["GIT_OPTIONAL_LOCKS"] = "0"
     tracked = subprocess.check_output(
-        ["git", "-C", str(root), "ls-files", "-z", "--cached"],
+        _git_command(root, "ls-files", "-z", "--cached"),
         env=git_environment,
     ).decode().split("\0")
     untracked = subprocess.check_output(
-        ["git", "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"],
+        _git_command(root, "ls-files", "-z", "--others", "--exclude-standard"),
         env=git_environment,
     ).decode().split("\0")
     names = tracked + [name for name in untracked if source_untracked_path(name)]
@@ -421,14 +434,14 @@ def source_identity(root: Path | str) -> dict:
     return {
         "root": str(root),
         "head": subprocess.check_output(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            _git_command(root, "rev-parse", "HEAD"),
             text=True,
             env=git_environment,
         ).strip(),
         "workspace_sha256": json_hash(rows),
         "file_count": len(rows),
         "status": subprocess.check_output(
-            ["git", "-C", str(root), "status", "--short"],
+            _git_command(root, "status", "--short"),
             text=True,
             env=git_environment,
         ).splitlines(),
@@ -540,6 +553,98 @@ def runtime_files_identity() -> dict[str, str]:
     return {str(path): sha256(path) for path in sorted(files)}
 
 
+def _decode_proc_maps_path(value: str) -> str:
+    return re.sub(
+        r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value
+    )
+
+
+def mapped_rhino_launch_identity(
+    launch_root: Path | str, *, maps_text: str | None = None,
+) -> dict:
+    launch_root = Path(launch_root).resolve(strict=True)
+    expected = (launch_root / "librhino_launch.so").resolve(strict=True)
+    expected_stat = expected.stat()
+    if expected.parent != launch_root or not stat.S_ISREG(expected_stat.st_mode):
+        raise RuntimeError(
+            "RHINO_LAUNCH_LIB_DIR does not own a regular librhino_launch.so"
+        )
+    if maps_text is None:
+        maps_text = Path("/proc/self/maps").read_text(encoding="utf-8")
+
+    rows = []
+    for line in maps_text.splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) != 6 or not fields[5].startswith("/"):
+            continue
+        decoded = _decode_proc_maps_path(fields[5])
+        deleted = decoded.endswith(" (deleted)")
+        candidate = decoded.removesuffix(" (deleted)")
+        if re.fullmatch(r"librhino_launch\.so(?:\.[0-9]+)*", Path(candidate).name) is None:
+            continue
+        if deleted:
+            raise RuntimeError("mapped Rhino Launch library was deleted after load")
+        try:
+            major_raw, minor_raw = fields[3].split(":", 1)
+            device_major = int(major_raw, 16)
+            device_minor = int(minor_raw, 16)
+            maps_inode = int(fields[4])
+        except (ValueError, TypeError) as error:
+            raise RuntimeError("mapped Rhino Launch metadata is malformed") from error
+        if maps_inode <= 0:
+            raise RuntimeError("mapped Rhino Launch has no stable inode")
+        raw_path = Path(candidate)
+        try:
+            actual = raw_path.resolve(strict=True)
+            actual_stat = actual.stat()
+        except OSError as error:
+            raise RuntimeError(
+                "mapped Rhino Launch path cannot be resolved after load"
+            ) from error
+        if (
+            actual != expected
+            or actual.parent != launch_root
+            or not stat.S_ISREG(actual_stat.st_mode)
+            or actual_stat.st_ino != maps_inode
+            or actual_stat.st_ino != expected_stat.st_ino
+            or actual_stat.st_dev != expected_stat.st_dev
+            or os.major(actual_stat.st_dev) != device_major
+            or os.minor(actual_stat.st_dev) != device_minor
+        ):
+            raise RuntimeError(
+                "mapped Rhino Launch path/inode differs from "
+                "RHINO_LAUNCH_LIB_DIR/librhino_launch.so"
+            )
+        rows.append({
+            "raw_path": candidate,
+            "path": str(actual),
+            "device_major": device_major,
+            "device_minor": device_minor,
+            "inode": maps_inode,
+        })
+    unique = {
+        (
+            row["raw_path"], row["path"], row["device_major"],
+            row["device_minor"], row["inode"],
+        )
+        for row in rows
+    }
+    if len(unique) != 1:
+        raise RuntimeError(
+            "candidate process must map exactly one unambiguous Rhino Launch "
+            f"library identity; found {len(unique)}"
+        )
+    row = rows[0]
+    return {
+        "path": row["path"],
+        "sha256": sha256(expected),
+        "device_major": row["device_major"],
+        "device_minor": row["device_minor"],
+        "inode": row["inode"],
+        "mapping_count": len(rows),
+    }
+
+
 def boot_id() -> str:
     value = Path("/proc/sys/kernel/random/boot_id").read_text(
         encoding="ascii"
@@ -572,7 +677,123 @@ def _tree_identity(root: Path) -> dict:
     }
 
 
-def imported_package_identity(backend) -> dict:
+def python_source_identity(root: Path | str) -> dict:
+    root = Path(root).resolve(strict=True)
+    rows = []
+    for path in sorted(root.rglob("*.py")):
+        if "__pycache__" in path.parts or not path.is_file():
+            continue
+        if path.is_symlink():
+            raise RuntimeError(f"Python package identity rejects symlinks: {path}")
+        rows.append((path.relative_to(root).as_posix(), sha256(path)))
+    if not rows:
+        raise RuntimeError(f"Python package contains no .py sources: {root}")
+    return {
+        "file_count": len(rows),
+        "tree_sha256": json_hash(rows),
+        "files": dict(rows),
+    }
+
+
+def _require_sha256(value, label: str) -> str:
+    if not isinstance(value, str) or SHA256_RE.fullmatch(value) is None:
+        raise RuntimeError(f"{label} must be a lowercase SHA-256 digest")
+    return value
+
+
+def validate_rhinoforge_build_identity(
+    package_root: Path, native: Path, source_root: Path,
+    rhinoforge_source: dict,
+) -> dict:
+    manifest_path = package_root / RHINOFORGE_BUILD_IDENTITY_NAME
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            "candidate package lacks a valid RhinoForge build identity"
+        ) from error
+    if not isinstance(manifest, dict) or set(manifest) != {
+        "schema", "rhinoforge_source", "native_extension", "python_sources",
+    }:
+        raise RuntimeError("RhinoForge build identity has an invalid top-level schema")
+    if manifest["schema"] != RHINOFORGE_BUILD_IDENTITY_SCHEMA:
+        raise RuntimeError("RhinoForge build identity schema is incompatible")
+
+    expected_source = {
+        name: rhinoforge_source[name]
+        for name in ("head", "workspace_sha256", "file_count", "status")
+    }
+    if expected_source["status"]:
+        raise RuntimeError(
+            "candidate RhinoForge source worktree must be clean: "
+            f"{expected_source['status']}"
+        )
+    if manifest["rhinoforge_source"] != expected_source:
+        raise RuntimeError(
+            "candidate package was not bound to the reviewed RhinoForge worktree"
+        )
+
+    native_identity = manifest["native_extension"]
+    if not isinstance(native_identity, dict) or set(native_identity) != {
+        "relative_path", "sha256",
+    }:
+        raise RuntimeError("RhinoForge native build identity is malformed")
+    try:
+        native_relative = native.relative_to(package_root).as_posix()
+    except ValueError as error:
+        raise RuntimeError(
+            "candidate native extension is outside the imported package"
+        ) from error
+    if (
+        native_identity["relative_path"] != native_relative
+        or _require_sha256(
+            native_identity.get("sha256"), "native_extension.sha256"
+        ) != sha256(native)
+    ):
+        raise RuntimeError(
+            "candidate native extension differs from its packaged build identity"
+        )
+
+    packaged_python = python_source_identity(package_root)
+    source_python = python_source_identity(source_root / "python/rpu_backend")
+    declared_python = manifest["python_sources"]
+    if not isinstance(declared_python, dict) or set(declared_python) != {
+        "file_count", "tree_sha256", "files",
+    }:
+        raise RuntimeError("RhinoForge Python build identity is malformed")
+    _require_sha256(
+        declared_python.get("tree_sha256"), "python_sources.tree_sha256"
+    )
+    files = declared_python.get("files")
+    if not isinstance(files, dict) or any(
+        not isinstance(name, str)
+        or not name
+        or Path(name).is_absolute()
+        or ".." in Path(name).parts
+        or _require_sha256(digest, f"python_sources.files[{name!r}]") != digest
+        for name, digest in files.items()
+    ):
+        raise RuntimeError("RhinoForge Python source file identity is malformed")
+    if declared_python != packaged_python or packaged_python != source_python:
+        raise RuntimeError(
+            "candidate packaged Python sources differ from the reviewed worktree"
+        )
+    return {
+        "path": str(manifest_path.resolve(strict=True)),
+        "sha256": sha256(manifest_path),
+        "schema": manifest["schema"],
+        "rhinoforge_source": expected_source,
+        "native_extension": native_identity,
+        "python_sources": {
+            "file_count": packaged_python["file_count"],
+            "tree_sha256": packaged_python["tree_sha256"],
+        },
+    }
+
+
+def imported_package_identity(
+    backend, *, source_root: Path = ROOT, rhinoforge_source: dict | None = None,
+) -> dict:
     package_init = Path(backend.__file__).resolve(strict=True)
     package_root = package_init.parent
     forbidden = {"site-packages", "dist-packages"}
@@ -599,10 +820,17 @@ def imported_package_identity(backend) -> dict:
         raise RuntimeError(
             f"candidate native extension is outside imported package: {native}"
         )
+    if rhinoforge_source is None:
+        rhinoforge_source = source_identity(source_root)
+    build_identity = validate_rhinoforge_build_identity(
+        package_root, native, Path(source_root).resolve(strict=True),
+        rhinoforge_source,
+    )
     return {
         "package": _tree_identity(package_root),
         "package_init": {"path": str(package_init), "sha256": sha256(package_init)},
         "native_extension": {"path": str(native), "sha256": sha256(native)},
+        "build_identity": build_identity,
         "pythonpath_roots": [str(path) for path in pythonpath_roots],
     }
 
@@ -1462,7 +1690,11 @@ def candidate_execution_identity(args, backend, loaded_ops) -> dict:
             "LD_LIBRARY_PATH does not bind the loaded rpu_ops and Rhino Launch "
             f"directories: roots={ld_roots}"
         )
-    package_identity = imported_package_identity(backend)
+    launch_identity = mapped_rhino_launch_identity(launch_root)
+    rhinoforge_identity = source_identity(ROOT)
+    package_identity = imported_package_identity(
+        backend, source_root=ROOT, rhinoforge_source=rhinoforge_identity,
+    )
     environment = {}
     for key in (
         "TMPDIR", "RPU_SOURCE_OPS", "RPU_QWEN35_LANG_SOURCE_OPS",
@@ -1474,9 +1706,10 @@ def candidate_execution_identity(args, backend, loaded_ops) -> dict:
         if key in os.environ:
             environment[key] = os.environ[key]
     return {
-        "rhinoforge": source_identity(ROOT),
+        "rhinoforge": rhinoforge_identity,
         "rpu_ops": source_identity(args.rpu_ops_root),
         "loaded_rpu_ops": loaded_ops,
+        "loaded_rhino_launch": launch_identity,
         "imported_package": package_identity,
         "kernel_asset": kernel_asset_identity(),
         "runtime_files": runtime_files_identity(),
@@ -1487,6 +1720,8 @@ def candidate_execution_identity(args, backend, loaded_ops) -> dict:
             "pythonpath_bound_package": True,
             "ld_library_path_bound_rpu_ops": True,
             "ld_library_path_bound_rhino_launch": True,
+            "mapped_rhino_launch_bound_to_directory_and_inode": True,
+            "package_native_and_python_bound_to_rhinoforge_source": True,
             "mplconfigdir": str(mplconfigdir),
             "passed": True,
         },
