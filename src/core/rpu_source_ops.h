@@ -114,6 +114,11 @@ inline LangConfiguration parse_lang(const char* value, bool lang_enabled) {
         throw std::invalid_argument(
             "RPU_QWEN35_LANG_SOURCE_OPS cannot select qkv and compact_qkv together");
     }
+    if (config.selected(LangOp::ResidentAttention) &&
+        !config.selected(LangOp::Cache)) {
+        throw std::invalid_argument(
+            "RPU_QWEN35_LANG_SOURCE_OPS=resident_attention requires cache");
+    }
     return config;
 }
 

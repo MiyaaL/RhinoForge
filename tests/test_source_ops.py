@@ -494,7 +494,7 @@ int main() {
   assert(lang_selected(all.lang_ops, "all"));
 
   const auto compact = parse_configuration(
-      "lang", "compact_qkv,qkv_zba,resident_attention");
+      "lang", "compact_qkv,qkv_zba,cache,resident_attention");
   assert(compact.lang_ops.selected(LangOp::CompactQkv));
   assert(!compact.lang_ops.selected(LangOp::Qkv));
 
@@ -504,7 +504,8 @@ int main() {
            {"lang", "unknown"}, {"lang", "qkv,"},
            {"lang", ",qkv"}, {"lang", "qkv,,o"},
            {"lang", "qkv,qkv"}, {"lang", "all,o"},
-           {"lang", "qkv,compact_qkv"}}) {
+           {"lang", "qkv,compact_qkv"},
+           {"lang", "resident_attention"}}) {
     bool rejected = false;
     try {
       (void)parse_configuration(invalid.first, invalid.second);
@@ -532,6 +533,9 @@ def test_lang_source_feature_probe_and_kernel_inventory():
 
     assert "RPU_OPS_HAS_LANG_FEATURES" in cmake
     assert "RPU_HAS_SOURCE_LANG=1" in cmake
+    assert "&rpu_ops::abi::partial_rope_tp8" in cmake
+    assert "&rpu_ops::abi::causal_value_cache_insert_staged" in cmake
+    assert "&rpu_ops::abi::causal_sdpa_prefix_spm" in cmake
     assert "static_assert(rpu_ops::abi::version ==" not in cmake
     assert "abi::version == 6" not in vision_source
     assert "rpu_ops::library_abi_version() == abi::version" in vision_source
@@ -782,3 +786,113 @@ int main() {
         check=True, capture_output=True, text=True,
     )
     subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+
+
+def test_lang_rope_and_resident_attention_abi7_plans(tmp_path):
+    include = Path(
+        os.environ.get("RPU_OPS_INCLUDE_DIR", ROOT.parent / "rpu_ops/include")
+    )
+    if not (include / "rpu_ops/causal_attention_abi.hpp").is_file():
+        pytest.skip("language source SDK not selected")
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("C++ compiler unavailable")
+    cpp = tmp_path / "lang_attention_abi.cpp"
+    cpp.write_text(r'''
+#include <rpu_ops/causal_attention_abi.hpp>
+#include <rpu_ops/kernel_abi.hpp>
+#include <cassert>
+#include <stdexcept>
+
+int main() {
+  namespace abi = rpu_ops::abi;
+  static_assert(abi::version == 7);
+
+  const auto rope = abi::partial_rope_tp8({
+      0x00000, 0x00000, 0x30000, 0x36000,
+      384, 1, 256, 64, 384, 0});
+  assert(rope.entry == abi::Entry::Rope);
+  assert(rope.cores == 8 && rope.register_count == 14);
+  assert(rope.grid[0] == 24 && rope.regs[8] == 384);
+  assert(rope.regs[9] == 1 && rope.regs[10] == 256 && rope.regs[11] == 64);
+
+  const auto staged = abi::causal_value_cache_insert_staged({
+      0x60000, 0x90000, 0x100000, 384, 0});
+  assert(staged.entry == abi::Entry::VcacheInsertStagedD256);
+  assert(staged.cores == 8 && staged.register_count == 8);
+  assert(staged.grid[0] == 24 && staged.regs[4] == 0x1000);
+  assert(staged.regs[5] == 0 && staged.regs[6] == 384 && staged.regs[7] == 0);
+
+  const auto resident = abi::causal_sdpa_prefix_spm({
+      0x90000, 0x00000, 0x30000, 0x60000, 384, 384});
+  assert(resident.entry == abi::Entry::CausalSdpaPrefixSpmD256);
+  assert(resident.cores == 8 && resident.register_count == 10);
+  assert(resident.grid[0] == 8);
+
+  bool rejected = false;
+  try {
+    (void)abi::partial_rope_tp8({
+        0, 0, 0x30000, 0x36000, 383, 1, 256, 64, 384, 0});
+  } catch (const std::invalid_argument&) { rejected = true; }
+  assert(rejected);
+
+  rejected = false;
+  try {
+    (void)abi::causal_sdpa_prefix_spm({
+        0, 0, 0x30000, 0x60000, 384, 384});
+  } catch (const std::invalid_argument&) { rejected = true; }
+  assert(rejected);
+}
+''')
+    exe = tmp_path / "lang_attention_abi"
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-I",
+            str(include),
+            str(cpp),
+            "-o",
+            str(exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+
+
+def test_wall_lang_rope_cache_resident_dispatch_contract():
+    model = (ROOT / "src/fused/rpu_qwen3_5_model.cpp").read_text()
+    source = (
+        ROOT / "src/fused/rpu_qwen3_5_lang_attention_source.h"
+    ).read_text()
+    cache = (ROOT / "src/ops/rpu_llama_kvcache.cpp").read_text()
+
+    assert '"source_rope_cos"' in model and '"source_rope_sin"' in model
+    assert "StorageClass::Persistent" in model
+    assert "rpu_launch_ddr_broadcast_spm_dma(" in model
+    assert "lang_ops.mask" in model and "detail::layout_mix" in model
+    assert "!action_mode_" in model
+
+    full_attention = model.split(
+        "void Qwen3_5Model::build_full_attention", 1
+    )[1].split("void Qwen3_5Model::build_gdn", 1)[0]
+    assert full_attention.count("rpu_launch_insert_vcache_spm_unified(") == 1
+    assert "staged_value_cache_insert(" in full_attention
+    assert "resident_attention(" in full_attention
+    assert 'addr(0, "q")' in full_attention
+    assert 'addr(0, "k")' in full_attention
+    assert 'addr(0, "resident_v")' in full_attention
+
+    assert "GraphDdrRegisterRole::ValueCache" in source
+    assert "GraphDdrRegisterAccess::Write" in source
+    assert "4, 5" in source
+    assert "abi::partial_rope_tp8" in source
+    assert "abi::causal_value_cache_insert_staged" in source
+    assert "abi::causal_sdpa_prefix_spm" in source
+    assert "program is unavailable" in source
+    assert "parameter binding failed" in source
+
+    assert "source.causal_cache ||" in cache
+    assert "LangOp::Cache" in cache

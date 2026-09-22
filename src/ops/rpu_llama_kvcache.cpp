@@ -514,7 +514,11 @@ static void validate_kvinsert_spm_rows(int64_t seq_len, int64_t spm_rows) {
 static bool source_causal_cache_exact_profile(
         int64_t position, int64_t rows, int64_t num_kv_heads,
         int64_t head_dim, int num_cores) {
-    return rpu_source_ops::configuration().causal_cache &&
+    const auto& source = rpu_source_ops::configuration();
+    const bool enabled = source.causal_cache ||
+        (source.lang &&
+         source.lang_ops.selected(rpu_source_ops::LangOp::Cache));
+    return enabled &&
         position == 0 && rows == 384 && num_kv_heads == 8 &&
         head_dim == 256 && num_cores == 8;
 }

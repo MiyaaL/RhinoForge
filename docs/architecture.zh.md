@@ -74,10 +74,12 @@ release `llama_gather_embedding` 搬运有效行并在 SPM 写 bitwise 正零尾
 
 `RPU_SOURCE_OPS=lang` 建立进程启动时固定的 Wall Qwen3.5 language 候选集合。
 `RPU_QWEN35_LANG_SOURCE_OPS` 必须非空并接受严格解析，只加载明确选择的具名 Program；
-空、未知、重复 token，以及同时启用 ordinary QKV 与 compact QKV 都会 fail closed。
-`all` 选择 ordinary-QKV 集合，compact QKV 必须在新的进程中显式启用。native module
-提供冻结 bitmask 和按名称查询。该边界目前只负责加载，不会改写 Qwen3.5 模型 dispatch；
-dispatch 与支持准入仍需独立的精确 profile 修改和 E2E 证据。
+空、未知、重复 token、同时启用 ordinary QKV 与 compact QKV，以及未启用 cache 却选择
+resident attention，都会 fail closed。`all` 选择 ordinary-QKV 集合，compact QKV 必须在
+新的进程中显式启用。native module 提供冻结 bitmask 和按名称查询。base prefill 已有有界
+dispatch：physical M64..M384 的 source partial RoPE、M384/position=0 的 source K/V cache
+insert，以及 M384 staged-V/resident-attention 链路。source mask 纳入 allocation identity；
+Action 和非精确调用保留 reference。该诊断路径仍需 E2E 证据后才能获得支持准入。
 
 ### Python API 与 adapter
 

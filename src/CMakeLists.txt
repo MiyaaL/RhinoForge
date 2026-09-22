@@ -218,8 +218,11 @@ int main() {
       Entry::VcacheInsertStagedD256, Entry::SiluMulFp16};
   auto conv = &rpu_ops::abi::causal_depthwise_conv1d_prefill;
   auto cache = &rpu_ops::abi::causal_cache_insert;
+  auto rope = &rpu_ops::abi::partial_rope_tp8;
+  auto staged = &rpu_ops::abi::causal_value_cache_insert_staged;
   auto resident = &rpu_ops::abi::causal_sdpa_prefix_spm;
-  return rpu_ops::abi::name(entries[0]) && conv && cache && resident ? 0 : 1;
+  return rpu_ops::abi::name(entries[0]) && conv && cache && rope && staged &&
+         resident ? 0 : 1;
 }" RPU_OPS_HAS_LANG_FEATURES)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 #include <array>

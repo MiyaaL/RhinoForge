@@ -20,6 +20,7 @@
 #include "rpu_qwen3_5_model.h"
 #include "rpu_qwen3_5_lang_source.h"
 #include "rpu_qwen3_5_lang_packed_source.h"
+#include "rpu_qwen3_5_lang_attention_source.h"
 
 #include "model_handle_registry.h"
 #include "rpu_ops.h"
@@ -1089,6 +1090,16 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     // ctx().position+chunk.offset), so shifting it here does not disturb the KV slot.
     if (!use_prefill_rope) cos_sin_start += mrope_pos_delta_;
 
+    // The source candidate is deliberately narrower than the reference
+    // operator: one complete physical prefix bucket, one D256 head per core,
+    // rotary64, TP8, initial base prefill only. Non-matching requests retain
+    // the reference path below. Once exact, launch/ABI rejection is fatal.
+    const bool source_partial_rope =
+        use_prefill_rope && has_qk_norm_ && has_mrope_ && h == 2048 &&
+        qwen35_lang_attention_source::rope_exact_profile(
+            action_mode_, ctx().position, ctx().seq_len, chunk.offset,
+            seq_len, nq, nkv, hd, rotary_dim_, tp);
+
     // Partial rotary, split by phase according to the operator-asset contract:
     //   DECODE  (seq_len==1) → partial_rope_1d  (grid NUM_ELT_PER_WRP=512, grid_y=num_tokens)
     //   PREFILL (seq_len >1) → partial_mrope    (grid 64,                 grid_y=ceil(/64))
@@ -1097,7 +1108,15 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     // writes only that span, so input/output aliasing preserves the remaining values.
     // Text-only tables coincide (T==H==W); multimodal prefill needs cos_for_mrope.
     auto emit_partial_rope = [&](uint32_t buf, int64_t heads) {
-        if (seq_len <= 1)
+        if (source_partial_rope) {
+            TORCH_CHECK(heads == 1,
+                        "Wall language source partial RoPE requires one "
+                        "complete head per core");
+            qwen35_lang_attention_source::partial_rope(
+                buf, addr(0, "source_rope_cos"),
+                addr(0, "source_rope_sin"), seq_len, ctx().seq_len,
+                chunk.offset);
+        } else if (seq_len <= 1)
             rpu_launch_partial_rope_1d_spm_kernel(
                 buf, buf, cos_ptr, sin_ptr, cos_sin_start, seq_len, heads, hd, rotary_dim_, tp);
         else
@@ -1163,27 +1182,44 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     rpu_launch_insert_kcache_spm_unified(
         k_cache, kv_insert_pos, addr_offset("k").value,
         seq_len, nkv, hd, tp);
-    rpu_launch_insert_vcache_spm_unified(
-        v_cache, kv_insert_pos, addr_offset("v").value,
-        seq_len, nkv, hd, tp);
 
     int64_t kv_seq_len = action_mode_
         ? action_prefix_lens_[layer_idx] + ctx().seq_len
         : chunk.kv_seq_len;
+    const bool resident_attention =
+        h == 2048 &&
+        qwen35_lang_attention_source::resident_attention_exact_profile(
+            action_mode_, ctx().position, ctx().seq_len, chunk.offset,
+            seq_len, kv_seq_len, nq, nkv, hd, tp, ctx().is_causal);
     bool sdpa_causal = ctx().is_causal && (seq_len > 1);
     const int mask_type = action_mode_ ? action_sdpa_mask_type() : (sdpa_causal ? 1 : 0);
     uint32_t mask_off = 0;
-    if (mask_type == 4) {
-        mask_off = addr_offset("action_prefix_mask").value;
-        sdpa_dma_mask_to_spm({action_prefix_mask_, 4}, mask_off,
-                            seq_len, kv_seq_len, tp);
+    if (resident_attention) {
+        // K was inserted by the exact source route above. The staged V node
+        // preserves the canonical DDR cache and also publishes a transposed
+        // resident handoff. The consumer sees four disjoint fixed SPM ranges.
+        qwen35_lang_attention_source::staged_value_cache_insert(
+            v_cache, addr(0, "v"), addr(0, "resident_v"),
+            seq_len, kv_insert_pos);
+        qwen35_lang_attention_source::resident_attention(
+            addr(0, "output"), addr(0, "q"), addr(0, "k"),
+            addr(0, "resident_v"), seq_len, kv_seq_len);
+    } else {
+        rpu_launch_insert_vcache_spm_unified(
+            v_cache, kv_insert_pos, addr_offset("v").value,
+            seq_len, nkv, hd, tp);
+        if (mask_type == 4) {
+            mask_off = addr_offset("action_prefix_mask").value;
+            sdpa_dma_mask_to_spm({action_prefix_mask_, 4}, mask_off,
+                                seq_len, kv_seq_len, tp);
+        }
+        // SDPA on tp cores; virtual_num_cores=NUM_CORES governs the KV-cache 7D swizzle.
+        rpu_launch_sdpa_spm_dispatch(
+            sdpa_kernel_, k_cache, v_cache, mask_type, c10::nullopt,
+            addr_offset("q").value, addr_offset("output").value,
+            addr_offset("sdpa_tmp").value, mask_off,
+            seq_len, nq, nkv, hd, kv_seq_len, tp, NUM_CORES);
     }
-    // SDPA on tp cores; virtual_num_cores=NUM_CORES governs the KV-cache 7D swizzle.
-    rpu_launch_sdpa_spm_dispatch(
-        sdpa_kernel_, k_cache, v_cache, mask_type, c10::nullopt,
-        addr_offset("q").value, addr_offset("output").value,
-        addr_offset("sdpa_tmp").value, mask_off,
-        seq_len, nq, nkv, hd, kv_seq_len, tp, NUM_CORES);
 
     // Gated-attention output gate (Qwen3.5 attn_output_gate=true):
     //   output = sigmoid(gate) ⊙ output, before o_proj.
@@ -1935,10 +1971,62 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
         decls.push_back({
             "zero_resid", res, 1, 8, StorageClass::Persistent, 0, nullptr});
     }
+    const bool source_rope_layout =
+        !action_mode_ && has_mrope_ && rotary_dim_ == 64 && h == 2048 &&
+        nq == 8 && nkv == 8 && hd == 256 && tp == 8 &&
+        qwen35_lang_attention_source::selected(
+            rpu_source_ops::LangOp::Rope, action_mode_);
+    if (source_rope_layout) {
+        constexpr int64_t kMaxRows = 384;
+        constexpr int64_t kTableCols = 32;
+        const int64_t active_elements =
+            qwen35_lang_attention_source::physical_prefill_bucket(cs)
+                ? cs * kTableCols : 0;
+        auto make_source_rope_table = [&](const char* name, bool cosine) {
+            BufferDecl d{
+                name, A(kMaxRows * kTableCols * DWIDTH), 0, layer_end,
+                StorageClass::Persistent, 0, nullptr};
+            d.preload_callback =
+                [this, active_elements, cs, cosine](
+                    FusedModelBase&, int, uint32_t core0_addr) {
+                    if (active_elements == 0) return;
+                    const auto& table = cosine ? prefill_cos_ : prefill_sin_;
+                    TORCH_CHECK(
+                        table.defined() &&
+                            table.device().type() == at::kPrivateUse1 &&
+                            table.scalar_type() == at::kHalf &&
+                            table.is_contiguous() && table.dim() == 2 &&
+                            table.size(0) == 384 && table.size(1) == 32,
+                        "Wall language source RoPE requires stable FP16 RPU ",
+                        cosine ? "cos" : "sin",
+                        " table [384,32] before Graph execution (bucket ",
+                        cs, ")");
+                    rpu_launch_ddr_broadcast_spm_dma(
+                        table, /*src_offset_elements=*/0, active_elements,
+                        core0_addr, /*num_cores=*/8);
+                };
+            return d;
+        };
+        decls.push_back(make_source_rope_table("source_rope_cos", true));
+        decls.push_back(make_source_rope_table("source_rope_sin", false));
+    }
     decls.push_back({"q",          q,    2, 5, StorageClass::Temp, 0, nullptr});
     decls.push_back({"k",          kv,   2, 4, StorageClass::Temp, 0, nullptr});
     decls.push_back({"v",          kv,   2, 4, StorageClass::Temp, 0, nullptr});
     decls.push_back({"output",     q,    3, 5, StorageClass::Temp, 0, nullptr});
+    const bool source_resident_layout =
+        !action_mode_ && cs == 384 && h == 2048 && nq == 8 && nkv == 8 &&
+        hd == 256 && tp == 8 &&
+        qwen35_lang_attention_source::selected(
+            rpu_source_ops::LangOp::Cache, action_mode_) &&
+        qwen35_lang_attention_source::selected(
+            rpu_source_ops::LangOp::ResidentAttention, action_mode_);
+    if (source_resident_layout) {
+        // Overlaps q/k/v/output at phase 4 so the allocator must assign an
+        // independent fixed range for the staged transposed V handoff.
+        decls.push_back({
+            "resident_v", kv, 4, 5, StorageClass::Temp, 0, nullptr});
+    }
     decls.push_back({"attn_gate",  q,    2, 5, StorageClass::Temp, 0, nullptr});
     decls.push_back({"oproj",      res,  5, 5, StorageClass::Temp, 0, nullptr});
     decls.push_back({"sdpa_tmp",   tmp,  5, 5, StorageClass::Temp, 0, nullptr});
@@ -2167,16 +2255,17 @@ int64_t Qwen3_5Model::subclass_layout_hash() const {
     const int64_t io_hash = action_input_w_.defined()
         ? (action_dim_pad_ << 16) ^ (action_len_ << 2) ^ int64_t(wall_action_mode_) ^ 2
         : int64_t(wall_action_mode_);
-    int64_t hash = detail::layout_mix(
-        io_hash,
-        action_prefix_mask_.defined() ? (int64_t(1) << 40) : 0);
-    // The selection changes the emitted graph even when tensor geometry is
-    // identical. It is process-immutable but still belongs in the layout key
-    // so a model cannot reuse a reference plan as a source plan.
-    hash = detail::layout_mix(
-        hash,
-        static_cast<int64_t>(
-            rpu_source_ops::configuration().lang_ops.mask));
+    int64_t hash =
+        io_hash ^ (action_prefix_mask_.defined() ? (int64_t(1) << 40) : 0);
+    // Source selection changes the base Graph program and, for RoPE/resident
+    // attention, its allocation layout. Action owns no language source route,
+    // so preserve its established layout identity byte-for-byte.
+    if (!action_mode_ && rpu_source_ops::configuration().lang) {
+        hash = detail::layout_mix(
+            hash,
+            static_cast<int64_t>(
+                rpu_source_ops::configuration().lang_ops.mask));
+    }
     return hash;
 }
 
@@ -2282,6 +2371,31 @@ void Qwen3_5Model::set_prefill_rope(const at::Tensor& cos, const at::Tensor& sin
                 "set_prefill_rope: cos/sin shapes must match");
     TORCH_CHECK(cos.is_contiguous() && sin.is_contiguous(),
                 "set_prefill_rope: cos/sin must be contiguous");
+    // Source RoPE uses fixed-address Graph DMAs. Keep one maximum Wall table
+    // allocation and refresh only the active physical bucket so all retained
+    // M64..M384 Graph signatures observe the same DDR owners and addresses.
+    // The unused suffix is never included in the DMA or ABI table_rows.
+    if (!action_mode_ &&
+        qwen35_lang_attention_source::selected(
+            rpu_source_ops::LangOp::Rope, action_mode_) &&
+        cos.size(0) >= 64 && cos.size(0) <= 384 &&
+        cos.size(0) % 64 == 0 && cos.size(1) == 32) {
+        constexpr int64_t kMaxRows = 384;
+        constexpr int64_t kTableCols = 32;
+        if (!prefill_cos_.defined() || prefill_cos_.dim() != 2 ||
+            prefill_cos_.size(0) != kMaxRows ||
+            prefill_cos_.size(1) != kTableCols) {
+            prefill_cos_ = keep_256b_aligned_rpu_copy(
+                at::zeros({kMaxRows, kTableCols}, cos.options()),
+                "set_prefill_rope: stable source cos");
+            prefill_sin_ = keep_256b_aligned_rpu_copy(
+                at::zeros({kMaxRows, kTableCols}, sin.options()),
+                "set_prefill_rope: stable source sin");
+        }
+        prefill_cos_.narrow(0, 0, cos.size(0)).copy_(cos);
+        prefill_sin_.narrow(0, 0, sin.size(0)).copy_(sin);
+        return;
+    }
     if (prefill_cos_.defined() && prefill_cos_.sizes() == cos.sizes()) {
         // Retain the DDR addresses baked into an existing action GraphCache
         // entry. Text prefill also benefits from reusing the aligned backing.

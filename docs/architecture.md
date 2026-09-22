@@ -78,11 +78,14 @@ do not replace a release-owner-admitted combined operator asset.
 candidate set. `RPU_QWEN35_LANG_SOURCE_OPS` is mandatory and strictly parsed;
 it controls the exact named Programs loaded from `rpu_ops`. Empty, unknown and
 duplicate selectors fail closed, as do simultaneous ordinary and compact QKV
-layouts. The `all` shorthand selects the ordinary-QKV set and leaves compact
-QKV for an explicit fresh-process run. The native module exposes the frozen
-selection as a bit mask and per-name query. This loading boundary does not
-reroute Qwen3.5 model execution; dispatch and support admission require their
-own exact-profile changes and E2E evidence.
+layouts or resident attention without its cache producer. The `all` shorthand
+selects the ordinary-QKV set and leaves compact QKV for an explicit
+fresh-process run. The native module exposes the frozen selection as a bit
+mask and per-name query. Base prefill has bounded dispatch for source partial
+RoPE at physical M64..M384, source K/V cache insert at M384/position zero, and
+the M384 staged-V/resident-attention chain. Their source mask is part of the
+allocation identity; Action and non-exact calls remain on the reference path.
+This diagnostic dispatch still requires E2E evidence before support admission.
 
 ## Runtime layers
 

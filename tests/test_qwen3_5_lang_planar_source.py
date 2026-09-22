@@ -179,7 +179,7 @@ def test_prefill_only_fail_closed_and_graph_identity_contracts():
         CPP.index("int64_t Qwen3_5Model::subclass_layout_hash() const"):
         CPP.index("ModelStaticConfig Qwen3_5Model::static_config()")
     ]
-    assert "configuration().lang_ops.mask" in layout
+    assert "lang_ops.mask" in layout
 
 
 def test_adapter_prepares_before_swizzle_and_sets_before_drop():
