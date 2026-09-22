@@ -1324,7 +1324,7 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         (wall_action_mode_ && !wall_prereduce_gate)
             ? addr(0, "zero_resid") : addr(0, "residual1"),
         addr(0, "residual2"), seq_len, h,
-        tp, NUM_CORES, action_mode_);
+        tp, NUM_CORES, 2u * static_cast<unsigned>(layer_idx), action_mode_);
     if (wall_action_mode_ && !wall_prereduce_gate) {
         apply_wall_residual_gate(
             addr(0, "residual2"), addr(0, "residual1"), chunk);
@@ -1827,7 +1827,8 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     // AllReduce the out_proj partials + h_in residual → post-mixer stream (== HF `mixer_out`).
     qwen35_lang_source::all_reduce(
         m_buf, addr(0, "residual1"),
-        D("residual2"), L, hidden, nc, NUM_CORES, action_mode_);
+        D("residual2"), L, hidden, nc, NUM_CORES,
+        2u * static_cast<unsigned>(layer_idx), action_mode_);
     return;
 }
 
@@ -1846,7 +1847,7 @@ at::Tensor* Qwen3_5Model::conv_state_for_layer(int layer_idx) {
 
 void Qwen3_5Model::emit_lang_mlp_pipeline(
     const at::Tensor& gate_w, const at::Tensor& up_w,
-    const at::Tensor& down_w, int64_t seq_len) {
+    const at::Tensor& down_w, int layer_idx, int64_t seq_len) {
     const int64_t h = hidden_size();
     const int64_t intermediate = intermediate_size();
     const int64_t local_elements =
@@ -1884,7 +1885,8 @@ void Qwen3_5Model::emit_lang_mlp_pipeline(
         seq_len, h, intermediate, /*partition=*/0, NUM_CORES);
     qwen35_lang_source::all_reduce(
         addr(0, "down"), addr(0, "residual2"), addr(0, "residual1"),
-        seq_len, h, NUM_CORES, NUM_CORES, action_mode_);
+        seq_len, h, NUM_CORES, NUM_CORES,
+        2u * static_cast<unsigned>(layer_idx) + 1u, action_mode_);
 }
 
 // Post-mixer layer tail, shared by full-attn and GDN (HF: residual add is fused into
@@ -1917,7 +1919,7 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
                 rpu_source_ops::LangOp::GateUp);
         if (!source_gateup) {
             emit_lang_mlp_pipeline(
-                lw.gate_w, lw.up_w, lw.down_w, seq_len);
+                lw.gate_w, lw.up_w, lw.down_w, layer_idx, seq_len);
         } else {
             require_source_lang_prefill_profile(
                 "lang_gateup", seq_len, /*require_gdn=*/false);
@@ -1963,7 +1965,8 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
             qwen35_lang_source::all_reduce(
                 addr(0, "down"), addr(0, "residual2"),
                 addr(0, "residual1"), seq_len, h,
-                NUM_CORES, NUM_CORES, action_mode_);
+                NUM_CORES, NUM_CORES,
+                2u * static_cast<unsigned>(layer_idx) + 1u, action_mode_);
         }
     } else {
         // Decode and action retain the established reference MLP path.

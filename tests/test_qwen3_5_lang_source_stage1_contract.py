@@ -114,6 +114,27 @@ def test_stage1_exact_dispatch_is_fail_closed_and_other_shapes_fall_back():
         assert fallback in source
 
 
+def test_all_reduce_occurrences_use_monotonic_layer_epochs():
+    source = _text(HEADER)
+    model = _text(MODEL)
+    model_header = _text(MODEL_HEADER)
+
+    # The source ABI carries a stable occurrence number into the launch plan.
+    # The reference fallback ignores it and retains its established ABI.
+    assert "unsigned sync_epoch, bool action_mode" in source
+    assert "static_cast<unsigned>(cols), true, sync_epoch" in source
+
+    mixer_epoch = "2u * static_cast<unsigned>(layer_idx), action_mode_"
+    mlp_epoch = "2u * static_cast<unsigned>(layer_idx) + 1u, action_mode_"
+    assert model.count(mixer_epoch) == 2
+    assert model.count(mlp_epoch) == 2
+
+    # Both ordinary and packed GateUp MLP paths share the same MLP occurrence.
+    assert "const at::Tensor& down_w, int layer_idx, int64_t seq_len" in model
+    assert "const at::Tensor& down_w, int layer_idx, int64_t seq_len" in model_header
+    assert "lw.gate_w, lw.up_w, lw.down_w, layer_idx, seq_len" in model
+
+
 def test_model_routes_every_stage1_family_through_the_local_seam():
     model = _text(MODEL)
     model_header = _text(MODEL_HEADER)

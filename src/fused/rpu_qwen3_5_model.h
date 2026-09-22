@@ -179,7 +179,7 @@ private:
     void emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk);
     void emit_lang_mlp_pipeline(
         const at::Tensor& gate_w, const at::Tensor& up_w,
-        const at::Tensor& down_w, int64_t seq_len);
+        const at::Tensor& down_w, int layer_idx, int64_t seq_len);
     void load_adaptive_mod_row(int64_t row);
     void apply_adaptive_norm(
         uint32_t input, uint32_t output, const ChunkInfo& chunk);

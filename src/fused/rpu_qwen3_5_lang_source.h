@@ -157,7 +157,8 @@ inline void rmsnorm(std::uint32_t input, std::uint32_t output,
 
 inline void all_reduce(std::uint32_t input, std::uint32_t residual,
                        std::uint32_t output, int64_t rows, int64_t cols,
-                       int input_cores, int output_cores, bool action_mode) {
+                       int input_cores, int output_cores,
+                       unsigned sync_epoch, bool action_mode) {
 #ifdef RPU_HAS_SOURCE_LANG
     if (selected(rpu_source_ops::LangOp::AllReduce, action_mode) &&
         prefill_rows(rows) && cols == 2048) {
@@ -167,7 +168,7 @@ inline void all_reduce(std::uint32_t input, std::uint32_t residual,
         launch(abi::all_reduce_residual({
                    offset(output), offset(input), offset(residual),
                    static_cast<std::uint32_t>(rows), 0,
-                   static_cast<unsigned>(cols), true}),
+                   static_cast<unsigned>(cols), true, sync_epoch}),
                "all-reduce residual");
         return;
     }
