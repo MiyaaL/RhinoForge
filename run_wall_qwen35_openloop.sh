@@ -50,7 +50,10 @@ camera frames at each chunk start, and compares decoded RPU predictions with
 the recorded master-arm absolute trajectory. It never commands a robot.
 
 WALL_QWEN35_OPT=1 (default): Vision 1 + Language/Prefill 1 + Action 1 Graph.
+It also enables padded on-device embedding and caching allocation for the live
+Wall policy; the default embedding kernel remains the release implementation.
 WALL_QWEN35_OPT=0: Vision 3 + Language/Prefill 3 + Action 10 Graphs on this episode.
+It retains the legacy embedding path and leaves allocator selection unchanged.
 Both arms use FP16 Action I/O/Euler with FP32 GEMM accumulation; time/Ada
 conditioning remains a one-time CPU FP32 precompute. Optimized Prefill executes
 its entire 64..384-row prefix bucket in one outer chunk; the internal 64-row

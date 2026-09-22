@@ -69,6 +69,9 @@ _SWIZZLE_LOCK = threading.Lock()
 _WALL_CACHE_ONLY_MARKER = "_wall_qwen35_cache_only_no_lm_head"
 _WALL_CACHE_ONLY_ADMITTED = "_wall_qwen35_cache_only_admitted"
 _WALL_QWEN35_VOCAB_SIZE = 256277
+_WALL_QWEN35_HIDDEN_SIZE = 2048
+_WALL_QWEN35_MAX_PREFIX_ROWS = 384
+_WALL_QWEN35_PREFIX_BUCKETS = (64, 128, 192, 256, 320, 384)
 
 
 _QWEN3_5_TEXT_STATE_ATTRS = (
@@ -138,6 +141,116 @@ def _is_admitted_wall_cache_only(model) -> bool:
         and getattr(model, _WALL_CACHE_ONLY_ADMITTED, False) is True
         and getattr(model, "_wall_qwen35_load_complete", False) is True
     )
+
+
+def _wall_qwen35_padded_embedding(text_model, input_ids):
+    """Gather one exact Wall prefix directly into its physical RPU bucket.
+
+    Installation publishes the model-owned FP16 vocabulary and one stable
+    384-element int32 staging allocation on the text runtime state.  Only the
+    valid prefix view is refreshed per request; the native op owns fresh output
+    allocation and writes positive-zero rows for the bucket tail.
+
+    Return ``None`` for ordinary Qwen3.5 state so the generic ``nn.Embedding``
+    path remains byte-for-byte unchanged.
+    """
+
+    state = getattr(text_model, "_rpu_qwen3_5", None)
+    names = (
+        "wall_embedding_vocab",
+        "wall_embedding_ids",
+        "wall_embedding_buckets",
+    )
+    available = tuple(hasattr(state, name) for name in names) if state is not None else ()
+    if not available or not any(available):
+        return None
+    if not all(available):
+        missing = [name for name, present in zip(names, available) if not present]
+        raise RuntimeError(
+            "Wall Qwen3.5 padded embedding state is incomplete: "
+            + ", ".join(missing)
+        )
+    if not isinstance(input_ids, torch.Tensor):
+        raise TypeError("Wall Qwen3.5 input_ids must be a Tensor")
+    if input_ids.device.type != "cpu":
+        raise ValueError("Wall Qwen3.5 padded embedding requires CPU input_ids")
+    if input_ids.dim() != 2 or int(input_ids.shape[0]) != 1:
+        raise ValueError(
+            "Wall Qwen3.5 padded embedding requires input_ids shape [1, N]"
+        )
+    if (
+        input_ids.dtype is torch.bool
+        or input_ids.dtype.is_floating_point
+        or input_ids.dtype.is_complex
+    ):
+        raise TypeError("Wall Qwen3.5 input_ids must have an integer dtype")
+
+    valid_rows = int(input_ids.shape[1])
+    buckets = tuple(int(value) for value in state.wall_embedding_buckets)
+    if buckets != _WALL_QWEN35_PREFIX_BUCKETS:
+        raise RuntimeError(
+            "Wall Qwen3.5 embedding buckets drifted from the exact profile: "
+            f"{buckets}"
+        )
+    output_rows = next((value for value in buckets if valid_rows <= value), None)
+    if valid_rows < 1 or output_rows is None:
+        raise ValueError(
+            "Wall Qwen3.5 prefix length must satisfy "
+            f"1 <= N <= {_WALL_QWEN35_MAX_PREFIX_ROWS}, got {valid_rows}"
+        )
+
+    vocab = state.wall_embedding_vocab
+    staging = state.wall_embedding_ids
+    if (
+        vocab.dtype != torch.float16
+        or vocab.dim() != 2
+        or tuple(vocab.shape) != (
+            _WALL_QWEN35_VOCAB_SIZE,
+            _WALL_QWEN35_HIDDEN_SIZE,
+        )
+        or not vocab.is_contiguous()
+        or vocab.storage_offset() != 0
+    ):
+        raise RuntimeError(
+            "Wall Qwen3.5 embedding vocabulary must be contiguous RPU FP16 "
+            f"[{_WALL_QWEN35_VOCAB_SIZE},{_WALL_QWEN35_HIDDEN_SIZE}]"
+        )
+    if (
+        staging.dtype != torch.int32
+        or staging.dim() != 1
+        or int(staging.numel()) != _WALL_QWEN35_MAX_PREFIX_ROWS
+        or not staging.is_contiguous()
+        or staging.device != vocab.device
+    ):
+        raise RuntimeError(
+            "Wall Qwen3.5 embedding ID staging must be contiguous int32 [384] "
+            "on the vocabulary device"
+        )
+
+    ids_cpu = input_ids.reshape(-1).contiguous()
+    minimum_value, maximum_value = torch.aminmax(ids_cpu)
+    minimum = int(minimum_value.item())
+    maximum = int(maximum_value.item())
+    if minimum < 0 or maximum >= _WALL_QWEN35_VOCAB_SIZE:
+        raise ValueError(
+            "Wall Qwen3.5 input_ids are outside the embedding vocabulary: "
+            f"min={minimum}, max={maximum}, vocab={_WALL_QWEN35_VOCAB_SIZE}"
+        )
+    ids = staging.narrow(0, 0, valid_rows)
+    ids.copy_(ids_cpu.to(dtype=torch.int32))
+    hidden = torch.ops.rpu.gather_embedding_padded(
+        vocab, ids, valid_rows, output_rows
+    )
+    if (
+        hidden.dtype != torch.float16
+        or tuple(hidden.shape) != (output_rows, _WALL_QWEN35_HIDDEN_SIZE)
+        or not hidden.is_contiguous()
+        or hidden.device != vocab.device
+    ):
+        raise RuntimeError(
+            "gather_embedding_padded returned an invalid Wall embedding tensor"
+        )
+    return hidden.unsqueeze(0), valid_rows
 
 
 def _qwen3_5_text_runtime_state(model):
@@ -606,22 +719,39 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
 
     # 1. embed (CPU→RPU prep stays OUTSIDE any capture scope).
     caller_embeds = inputs_embeds is not None
+    valid_input_len = None
     if caller_embeds:
         hidden = inputs_embeds.to(device="rpu", dtype=torch.float16).contiguous()
     else:
-        ids_rpu = (input_ids if input_ids.device.type == "rpu"
-                   else input_ids.to("rpu"))
-        hidden = inner.embed_tokens(ids_rpu).to(dtype=torch.float16).contiguous()
+        if cache_only:
+            # Covers CPU ID admission, the ~1.5 KiB staging upload, padded
+            # gather and its SPM→DDR handoff. Keep this outside Graph capture
+            # so the pre-Vision gain can be measured independently.
+            with torch.profiler.record_function("wall_qwen35_embedding"):
+                wall_embedding = _wall_qwen35_padded_embedding(inner, input_ids)
+        else:
+            wall_embedding = None
+        if wall_embedding is None:
+            ids_rpu = (input_ids if input_ids.device.type == "rpu"
+                       else input_ids.to("rpu"))
+            hidden = inner.embed_tokens(ids_rpu).to(dtype=torch.float16).contiguous()
+        else:
+            hidden, valid_input_len = wall_embedding
 
     if cache_position is not None:
         actual = cache_position.detach().to("cpu").reshape(-1).long()
+        logical_input_len = (
+            int(valid_input_len)
+            if valid_input_len is not None
+            else int(hidden.shape[1])
+        )
         expected = torch.arange(
-            int(cache.position), int(cache.position) + int(hidden.shape[1]))
+            int(cache.position), int(cache.position) + logical_input_len)
         if not torch.equal(actual, expected):
             raise ValueError(
                 f"Qwen3.5 cache_position={actual.tolist()} does not match "
                 f"cache position {int(cache.position)} and input length "
-                f"{int(hidden.shape[1])}.")
+                f"{logical_input_len}.")
 
     # A new text-only conversation must not inherit the decode offset installed
     # by an earlier image prefill on the same C++ model. Decode-after-image keeps
@@ -645,7 +775,7 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
     # 3. text decoder (RPU): returns [B, real_len, hidden].
     out = run_qwen3_5_text(
         inner, hidden, cache, attention_mask=attention_mask,
-        position_ids=position_ids)
+        position_ids=position_ids, valid_input_len=valid_input_len)
 
     # 4. lm_head runs on RPU with the swizzled weight. The exact Wall flow
     # cache-only exception returns an explicit empty-logit sentinel after the

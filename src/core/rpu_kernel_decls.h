@@ -541,6 +541,10 @@ void rpu_emit_gdn_recurrent_multihead_seq(
 
 // Wall-OSS on-device embed/cast helpers.
 at::Tensor rpu_gather_embedding(const at::Tensor& vocab, const at::Tensor& ids);
+at::Tensor rpu_gather_embedding_padded(const at::Tensor& vocab,
+                                       const at::Tensor& ids,
+                                       int64_t valid_rows,
+                                       int64_t output_rows);
 at::Tensor rpu_assemble_inputs_embeds(const at::Tensor& vocab, const at::Tensor& ids,
                                       const at::Tensor& merged, int64_t img_start);
 at::Tensor rpu_assemble_inputs_embeds_rev(const at::Tensor& vocab, const at::Tensor& ids,

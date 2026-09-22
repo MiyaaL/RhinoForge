@@ -6,16 +6,22 @@ Use an empty `RPU_SOURCE_OPS` value for the independent reference arm and exact
 Prefill and Action do not execute in this component comparison. Known
 downstream reference-path anomalies therefore do not decide Vision accuracy.
 
-This integration uses the `rpu_ops` ABI 4 SDK from `rpu_ops/main`. The packaged
+The current build uses the feature-branch `rpu_ops` ABI 6 SDK. The packaged
 RhinoForge extension records the exact SDK library SHA-256, ABI and SONAME.
 At import, the loader verifies and preloads that inode before executing the
 extension, then requires one unchanged mapped `librpu_ops` identity. A source
 selector fails closed when the identity sidecar, hash, SONAME, ABI or mapping is
 inconsistent.
 
-`vision` and `action_prefix` are separate validated selectors. Selecting both
-in one process is rejected because the combined execution profile has not been
-validated.
+The published v2 component observations predate this ABI migration and were
+collected with ABI 4. They remain historical diagnostic evidence only: their
+numerical conclusions and kernel identities are not automatically transferable
+to ABI 6. Re-run every numerical, hard-semantic and retained-Graph gate against
+the exact ABI 6 library before making a current support or performance claim.
+
+`vision` and `action_prefix` remain separate selectors. Selecting both in one
+process is rejected because neither their combined execution profile nor their
+prior individual ABI-4 evidence has been revalidated for this ABI-6 build.
 
 ## Exact component profile
 
@@ -79,7 +85,8 @@ with board-free contract tests in
 
 ## Build
 
-Install `rpu_ops/main` and point RhinoForge at its ABI 4 CMake package:
+Install the matching `feat/wall-qwen35-prevision-rpu-20260921` rpu_ops tree and
+point RhinoForge at its ABI 6 CMake package:
 
 ```bash
 cmake -S /path/to/rpu_ops -B /tmp/rpu-ops-build -G Ninja \
@@ -98,8 +105,8 @@ cmake -S . -B /tmp/rhinoforge-build -G Ninja \
 cmake --build /tmp/rhinoforge-build -j16
 ```
 
-The built `librpu_ops.so` must advertise `librpu_ops.so.4`. The installed CMake
-package exports `rpu_ops_ABI_VERSION=4`, which RhinoForge uses to generate its
+The built `librpu_ops.so` must advertise `librpu_ops.so.6`. The installed CMake
+package exports `rpu_ops_ABI_VERSION=6`, which RhinoForge uses to generate its
 package identity sidecar.
 
 ## Reproduce component validation
@@ -112,17 +119,17 @@ RPU_SOURCE_OPS= python tests/vision_source_integration_validation.py gold \
 ```
 
 Run source validation and layer capture in separate fresh processes with the
-ABI 4 SDK and exact selector:
+ABI 6 SDK and exact selector:
 
 ```bash
 RPU_SOURCE_OPS=vision \
-RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.4 \
+RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.6 \
 python tests/vision_source_integration_validation.py validate \
   --gold /private/path/vision-gold --threads 8 \
   --output /private/path/vision-validate
 
 RPU_SOURCE_OPS=vision \
-RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.4 \
+RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.6 \
 python tests/vision_source_integration_validation.py layers \
   --gold /private/path/vision-gold --threads 8 \
   --output /private/path/vision-layers

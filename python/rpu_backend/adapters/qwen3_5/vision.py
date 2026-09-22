@@ -728,7 +728,7 @@ def _install_qwen3_5_vision_for_rpu_impl(
     )
     if source_vision and (native_selection is None or not native_selection()):
         raise RuntimeError(
-            "Vision source operators require an ABI 4 native build and "
+            "Vision source operators require an ABI 6 native build and "
             "RPU_SOURCE_OPS=vision before import"
         )
     if not source_vision and native_selection is not None and native_selection():
@@ -1393,9 +1393,16 @@ def _resolve_prefill_position_ids(
             "Qwen3.5 vision fuse: mm_token_type_ids is required for M-RoPE "
             "when position_ids is not supplied."
         )
+    logical_hidden = (
+        hidden[:, :sequence_length]
+        if isinstance(hidden, torch.Tensor)
+        and hidden.dim() >= 2
+        and int(hidden.shape[1]) > sequence_length
+        else hidden
+    )
     computed = fusion.compute_3d_position_ids(
         input_ids=input_ids_cpu,
-        inputs_embeds=hidden,
+        inputs_embeds=logical_hidden,
         image_grid_thw=image_grid_thw.detach().cpu(),
         video_grid_thw=None,
         attention_mask=(
@@ -1405,6 +1412,27 @@ def _resolve_prefill_position_ids(
         mm_token_type_ids=mm_token_type_ids.to("cpu"),
     )  # [3, batch, seq]
     return computed[:, 0, :].contiguous()
+
+
+def _expand_visual_mask_for_hidden(visual_mask, hidden):
+    """Expand a logical image-token mask over a physical hidden bucket."""
+
+    hidden_rows = int(hidden.shape[1])
+    logical_rows = int(visual_mask.shape[1])
+    if hidden_rows < logical_rows:
+        raise RuntimeError(
+            "Qwen3.5 vision fuse received fewer hidden rows than input IDs"
+        )
+    if hidden_rows > logical_rows:
+        # Image locations and M-RoPE remain logical-input indexed. Extend only
+        # the diagnostic scatter mask with inert physical tail rows.
+        tail = torch.zeros(
+            (int(visual_mask.shape[0]), hidden_rows - logical_rows),
+            dtype=torch.bool,
+            device=visual_mask.device,
+        )
+        visual_mask = torch.cat((visual_mask, tail), dim=1)
+    return visual_mask.unsqueeze(-1).expand_as(hidden)
 
 
 def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
@@ -1458,7 +1486,14 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
     run_starts = _visual_run_starts(input_ids_cpu, image_token_id, split_sizes)
     direct_fusion = getattr(vision_model, "_rpu_vision_has_merger", False) and run_starts is not None
     if direct_fusion:
-        hidden = hidden.to(device="rpu", dtype=torch.float16).contiguous()
+        # The Wall padded gather already returns contiguous RPU FP16 storage.
+        # Avoid recording a misleading [1,N,2048] aten::to wrapper when no
+        # transfer or conversion is required; generic callers still normalize
+        # their destination here before the merger writes into it.
+        if hidden.device.type != "rpu" or hidden.dtype != torch.float16:
+            hidden = hidden.to(device="rpu", dtype=torch.float16)
+        if not hidden.is_contiguous():
+            hidden = hidden.contiguous()
         with torch.no_grad():
             vision_model(
                 pixel_values.type(vision_model.dtype), grid_thw=image_grid_thw,
@@ -1470,7 +1505,9 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
                 pixel_values, image_grid_thw, return_dict=True)
         image_embeds = torch.cat(list(image_outputs.pooler_output), dim=0)
         hidden_cpu = hidden.to("cpu", dtype=torch.float16)
-        visual_mask_expanded = visual_mask.unsqueeze(-1).expand_as(hidden_cpu)
+        visual_mask_expanded = _expand_visual_mask_for_hidden(
+            visual_mask, hidden_cpu
+        )
         hidden_cpu = hidden_cpu.masked_scatter(
             visual_mask_expanded, image_embeds.to("cpu", dtype=torch.float16))
         hidden = hidden_cpu.to(device="rpu", dtype=torch.float16).contiguous()

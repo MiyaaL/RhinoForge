@@ -30,7 +30,7 @@ Validate parameter/address units and fallback geometry before board runs;
 record standalone Launch-batch results separately from Graph BUILD/REPLAY and
 model quality. [Source-library boundary](concepts/launch-runtime.md).
 For the complete Wall Vision source path, select `RPU_SOURCE_OPS=vision` before
-import and verify ABI 4 before weight conversion. Use an empty selector for the
+import and verify ABI 6 before weight conversion. Use an empty selector for the
 Reference Vision arm so the component comparison changes only Vision.
 Check every retained Vision compute node against the source entry list; test
 aligned cache/weight ownership, expanded RoPE refresh, independent merger LN
@@ -39,6 +39,24 @@ immutable and report checkpoint-to-FP16 rounding separately. Keep downstream
 Prefill and Action stability outside the Vision component acceptance decision.
 The runnable verifier and build instructions are
 in [Vision source integration](../docs/vision_source_integration.md).
+For the Wall pre-Vision embedding path, inherit the cold
+`WALL_QWEN35_OPT` selection: optimized mode installs padded
+gather and enables caching allocation until close (also restored on install
+failure); disabled mode leaves embedding and allocator selection unchanged.
+Validate the int32 ID range on CPU, refresh the persistent RPU staging tensor,
+and invoke the private padded gather
+outside every Graph scope. Compare fresh-process `RPU_SOURCE_OPS=` and
+`RPU_SOURCE_OPS=embedding` arms with
+`tests/embedding_source_integration_validation.py`; require uint16-exact real
+rows, bitwise `0x0000` tails, retained-output independence, same-address changed
+contents and different-address equal contents. Treat generated source binaries
+and receipts as local diagnostics until the release owner admits and signs the
+ABI 6 program.
+Request receipts extracted from Torch profiles remain timing diagnostics even
+with complete metadata and five fresh processes. The comparison tool keeps
+performance admission pending and runtime selection on release until a reviewed
+profiler-off request producer/schema is available. Never relabel trace timings
+with a caller-supplied profiler flag to satisfy this gate.
 For Wall Vision FP16 quality, the component v2 contract gates relative L2 at
 `sqrt(2*(1-0.999))`, row-cosine mean at `0.999`, and minimum row cosine at
 `0.90`; reference rows with norm at most `1e-8` use maximum absolute error at

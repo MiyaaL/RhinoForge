@@ -21,7 +21,7 @@ inline std::uint32_t offset(std::uint32_t address) {
     return abi::local_spm_offset(address);
 }
 inline void launch(abi::LaunchPlan plan) {
-    TORCH_CHECK(abi::version == 4, "Vision source integration requires ABI 4");
+    TORCH_CHECK(abi::version == 6, "Vision source integration requires ABI 6");
     // LN, GELU and RoPE are core-local programs. Every core uses identical
     // local offsets, with its own activation/bias shard and a broadcast grid.
     plan.cores = 8;

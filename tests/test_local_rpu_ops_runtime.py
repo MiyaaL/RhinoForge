@@ -246,7 +246,7 @@ def test_sudo_explicitly_forwards_source_selection_and_pythonpath(wrapper_env, t
     if selectors:
         env_sh.write_text(env_sh.read_text() +
                           "export RPU_SOURCE_OPS=rmsnorm\n"
-                          "export RPU_OPS_LIBRARY=/local/sdk/librpu_ops.so.4\n"
+                          "export RPU_OPS_LIBRARY=/local/sdk/librpu_ops.so.6\n"
                           "export PYTHONPATH='/local/framework code'\n")
     result = run_wrapper(wrapper, env, sudo=True)
     assert result.returncode == 0, result.stderr
@@ -254,7 +254,7 @@ def test_sudo_explicitly_forwards_source_selection_and_pythonpath(wrapper_env, t
     assert f"TEST_LD_LIBRARY_PATH={runtime / 'launch/lib'}:" in result.stdout
     assert f"TEST_RPU_SOURCE_OPS={'rmsnorm' if selectors else '<unset>'}" in result.stdout
     assert f"TEST_PYTHONPATH={'/local/framework code' if selectors else '<unset>'}" in result.stdout
-    assert f"TEST_RPU_OPS_LIBRARY={'/local/sdk/librpu_ops.so.4' if selectors else '<unset>'}" in result.stdout
+    assert f"TEST_RPU_OPS_LIBRARY={'/local/sdk/librpu_ops.so.6' if selectors else '<unset>'}" in result.stdout
 
 
 def configure_launch(tmp_path, launch=None, *, extra_args=()):

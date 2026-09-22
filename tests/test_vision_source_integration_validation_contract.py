@@ -161,7 +161,7 @@ def test_source_ops_runtime_identity_binds_library_manifest_and_sources(tmp_path
     share.mkdir(parents=True)
     build = {
         "schema": "rpu-ops-build-v1",
-        "abi_version": 4,
+        "abi_version": 6,
         "sources": {
             "gemm/vision/vision_qkv.rc": {
                 "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
@@ -170,11 +170,11 @@ def test_source_ops_runtime_identity_binds_library_manifest_and_sources(tmp_path
         },
     }
     (share / "build.json").write_text(json.dumps(build))
-    (share / "catalog.json").write_text('{"abi_version": 4, "kernels": []}\n')
+    (share / "catalog.json").write_text('{"abi_version": 6, "kernels": []}\n')
     loaded = {
         "schema": "rhinoforge-rpu-ops-identity-v1",
-        "abi_version": 4,
-        "soname": "librpu_ops.so.4",
+        "abi_version": 6,
+        "soname": "librpu_ops.so.6",
         "sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
         "path": str(library),
     }
@@ -206,7 +206,7 @@ def test_source_ops_runtime_identity_rejects_manifest_path_escape(tmp_path):
     share.mkdir(parents=True)
     build = {
         "schema": "rpu-ops-build-v1",
-        "abi_version": 4,
+        "abi_version": 6,
         "sources": {
             "../CMakeLists.txt": {
                 "sha256": hashlib.sha256(escaped.read_bytes()).hexdigest(),
@@ -214,11 +214,11 @@ def test_source_ops_runtime_identity_rejects_manifest_path_escape(tmp_path):
         },
     }
     (share / "build.json").write_text(json.dumps(build))
-    (share / "catalog.json").write_text('{"abi_version": 4, "kernels": []}\n')
+    (share / "catalog.json").write_text('{"abi_version": 6, "kernels": []}\n')
     loaded = {
         "schema": "rhinoforge-rpu-ops-identity-v1",
-        "abi_version": 4,
-        "soname": "librpu_ops.so.4",
+        "abi_version": 6,
+        "soname": "librpu_ops.so.6",
         "sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
         "path": str(library),
     }

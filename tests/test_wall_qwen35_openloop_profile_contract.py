@@ -254,15 +254,25 @@ def test_openloop_metadata_uses_fresh_cryptographic_run_id(openloop_namespace) -
 
 
 @pytest.mark.parametrize(
-    ("selector", "vision_enabled", "normalized", "vision_arm"),
+    (
+        "selector", "vision_enabled", "embedding_enabled", "normalized",
+        "vision_arm", "embedding_arm",
+    ),
     [
-        ("", False, [], "reference"),
-        ("vision", True, ["vision"], "source"),
+        ("", False, False, [], "reference", "reference"),
+        ("vision", True, False, ["vision"], "source", "reference"),
         (
             "vision,gelu",
             True,
+            False,
             ["gelu", "vision"],
             "source",
+            "reference",
+        ),
+        ("embedding", False, True, ["embedding"], "reference", "source"),
+        (
+            "vision,embedding", True, True, ["embedding", "vision"],
+            "source", "source",
         ),
     ],
 )
@@ -271,8 +281,10 @@ def test_source_operator_selection_records_effective_vision_arm(
     monkeypatch: pytest.MonkeyPatch,
     selector: str,
     vision_enabled: bool,
+    embedding_enabled: bool,
     normalized: list[str],
     vision_arm: str,
+    embedding_arm: str,
 ) -> None:
     import rpu_backend
 
@@ -289,10 +301,17 @@ def test_source_operator_selection_records_effective_vision_arm(
         lambda: False,
         raising=False,
     )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_embedding_enabled",
+        lambda: embedding_enabled,
+        raising=False,
+    )
     assert openloop_namespace["_source_operator_selection"]() == {
         "normalized": normalized,
         "vision_implementation": vision_arm,
         "action_prefix_implementation": "reference",
+        "embedding_implementation": embedding_arm,
     }
 
 
@@ -311,6 +330,12 @@ def test_source_operator_selection_rejects_environment_native_mismatch(
     monkeypatch.setattr(
         rpu_backend._cpp_ext,
         "_source_action_prefix_enabled",
+        lambda: False,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_embedding_enabled",
         lambda: False,
         raising=False,
     )
@@ -333,10 +358,17 @@ def test_source_operator_selection_accepts_legacy_reference_action_prefix(
     monkeypatch.delattr(
         rpu_backend._cpp_ext, "_source_action_prefix_enabled", raising=False
     )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_embedding_enabled",
+        lambda: False,
+        raising=False,
+    )
     assert openloop_namespace["_source_operator_selection"]() == {
         "normalized": ["vision"],
         "vision_implementation": "source",
         "action_prefix_implementation": "reference",
+        "embedding_implementation": "reference",
     }
 
 
@@ -354,6 +386,37 @@ def test_source_operator_selection_requires_native_action_prefix_query_when_sele
     )
     monkeypatch.delattr(
         rpu_backend._cpp_ext, "_source_action_prefix_enabled", raising=False
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_embedding_enabled",
+        lambda: False,
+        raising=False,
+    )
+    with pytest.raises(RuntimeError, match="requires a rebuilt RhinoForge package"):
+        openloop_namespace["_source_operator_selection"]()
+
+
+def test_source_operator_selection_requires_native_embedding_query_when_selected(
+    openloop_namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rpu_backend
+
+    monkeypatch.setenv("RPU_SOURCE_OPS", "embedding")
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_vision_enabled",
+        lambda: False,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_action_prefix_enabled",
+        lambda: False,
+        raising=False,
+    )
+    monkeypatch.delattr(
+        rpu_backend._cpp_ext, "_source_embedding_enabled", raising=False
     )
     with pytest.raises(RuntimeError, match="requires a rebuilt RhinoForge package"):
         openloop_namespace["_source_operator_selection"]()
@@ -873,6 +936,12 @@ def test_backend_model_stage_scope_is_visible_to_kineto() -> None:
 
     names = (
         "wall_qwen35_preprocess",
+        "wall_qwen35_preprocess_resize",
+        "wall_qwen35_preprocess_fp16_normalize_patch_pack",
+        "wall_qwen35_preprocess_tokenizer",
+        "wall_qwen35_preprocess_mrope",
+        "wall_qwen35_preprocess_state_preparation",
+        "wall_qwen35_embedding",
         "wall_qwen35_vision_text_prefill",
         "wall_qwen35_action_denoise_loop",
         "wall_qwen35_action_decoder",

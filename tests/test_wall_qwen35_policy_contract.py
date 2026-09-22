@@ -396,8 +396,9 @@ def test_runtime_rejects_conflicting_cold_multi_handle_setting(
     assert os.environ[key] == "0"
 
 
+@pytest.mark.parametrize("allocator_initial", [False, True])
 def test_runtime_restores_owned_cold_environment_after_install_failure(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, allocator_initial,
 ) -> None:
     from rpu_backend.adapters.wall_qwen35 import runtime as wall_runtime
     from rpu_backend.adapters.qwen3_5 import vision as vision_adapter
@@ -407,6 +408,9 @@ def test_runtime_restores_owned_cold_environment_after_install_failure(
     monkeypatch.setattr(action, "require_wall_fp16_loop_runtime", lambda: None)
 
     coexist = "RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN"
+    allocator_calls = []
+    monkeypatch.setattr(torch.rpu, "get_caching_allocator", lambda: allocator_initial, raising=False)
+    monkeypatch.setattr(torch.rpu, "set_caching_allocator", allocator_calls.append, raising=False)
     vision = "QWEN3_5_VISION_ALLOW_NUMERIC_BLOCKED"
     monkeypatch.delenv(coexist, raising=False)
     monkeypatch.delenv(vision, raising=False)
@@ -427,6 +431,9 @@ def test_runtime_restores_owned_cold_environment_after_install_failure(
     assert vision not in os.environ
     assert entries not in os.environ
     assert runtime._closed is True
+    assert allocator_calls == [True, allocator_initial]
+    runtime.close()
+    assert allocator_calls == [True, allocator_initial]
 
 
 def test_runtime_rejects_old_vision_native_before_loading(monkeypatch):
@@ -466,6 +473,9 @@ def test_runtime_graph_labels_pass_real_install_attribute_validation(monkeypatch
     monkeypatch.setattr(execution, "configure_wall_qwen35_execution", lambda opt: None)
     monkeypatch.setattr(vision, "_require_packed_spatial_vision_native", lambda: None)
     monkeypatch.setattr(action, "require_wall_fp16_loop_runtime", lambda: None)
+    allocator_calls = []
+    monkeypatch.setattr(torch.rpu, "get_caching_allocator", lambda: False, raising=False)
+    monkeypatch.setattr(torch.rpu, "set_caching_allocator", allocator_calls.append, raising=False)
     chunk_calls = []
     for name in ("qwen3_5_set_chunk_size_cap", "qwen3_5_set_chunk_envelope",
                  "qwen3_5_set_prefill_chunk_size"):
@@ -484,6 +494,8 @@ def test_runtime_graph_labels_pass_real_install_attribute_validation(monkeypatch
     model.model.language_model = torch.nn.Module()
     monkeypatch.setattr(wall_runtime, "_load_processor", lambda *a, **kw: object())
     monkeypatch.setattr(wall_runtime, "_load_base_model", lambda *a, **kw: model)
+    embedding_calls = []
+    monkeypatch.setattr(wall_runtime, "_configure_padded_embedding", lambda *a: embedding_calls.append(a))
     installs = []
 
     class Adapter:
@@ -516,6 +528,8 @@ def test_runtime_graph_labels_pass_real_install_attribute_validation(monkeypatch
         assert runtime.install() is runtime
         assert runtime.install() is runtime
         assert len(installs) == 1
+        assert len(embedding_calls) == int(opt)
+        assert allocator_calls == ([True] if opt else [])
         assert chunk_calls == ([
             ("qwen3_5_set_chunk_size_cap", (42, 0)),
             ("qwen3_5_set_chunk_envelope", (42, 384, 384)),
@@ -535,6 +549,7 @@ def test_runtime_graph_labels_pass_real_install_attribute_validation(monkeypatch
             validate_preinstall(stale)
     finally:
         runtime.close()
+    assert allocator_calls == ([True, False] if opt else [])
 
 
 class _PredictRuntime:

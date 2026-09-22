@@ -59,6 +59,41 @@ def _configure_prefill_chunks(text_state, *, optimized: bool) -> None:
     torch.ops.rpu.qwen3_5_set_prefill_chunk_size(handle, maximum)
 
 
+def _configure_padded_embedding(text_owner, text_state) -> None:
+    """Bind the exact Wall vocabulary and stable per-request ID staging."""
+
+    try:
+        op = torch.ops.rpu.gather_embedding_padded
+    except AttributeError as exc:
+        raise RuntimeError(
+            "Wall Qwen3.5 requires native gather_embedding_padded support; "
+            "rebuild RhinoForge against the ABI-6 rpu_ops package"
+        ) from exc
+    if not callable(op):
+        raise RuntimeError(
+            "Wall Qwen3.5 native gather_embedding_padded entry is not callable"
+        )
+    embed = getattr(text_owner, "embed_tokens", None)
+    vocab = getattr(embed, "weight", None)
+    if (
+        not isinstance(vocab, torch.Tensor)
+        or vocab.device.type != "rpu"
+        or vocab.dtype != torch.float16
+        or tuple(vocab.shape) != (CHECKPOINT_VOCAB_SIZE, 2048)
+        or not vocab.is_contiguous()
+        or vocab.storage_offset() != 0
+    ):
+        raise RuntimeError(
+            "Wall Qwen3.5 requires a contiguous RPU FP16 embedding vocabulary "
+            f"[{CHECKPOINT_VOCAB_SIZE},2048] after text installation"
+        )
+    text_state.wall_embedding_vocab = vocab
+    text_state.wall_embedding_ids = torch.empty(
+        max(WALL_PREFIX_BUCKETS), dtype=torch.int32, device="rpu"
+    )
+    text_state.wall_embedding_buckets = WALL_PREFIX_BUCKETS
+
+
 def _profile_scope(name: str):
     """Return a stable model-stage range for Torch profiler attribution.
 
@@ -207,6 +242,7 @@ class WallQwen35Runtime:
         self._owned_vision_env = False
         self._owned_vision_graph_entries_env = False
         self._owned_coexist_persistent_env = False
+        self._previous_caching_allocator = None
         self._base_adapter = None
         self.base_model = None
         self.base_cache = None
@@ -297,6 +333,12 @@ class WallQwen35Runtime:
 
             _require_packed_spatial_vision_native()
             action_module.require_wall_fp16_loop_runtime()
+            if self.wall_qwen35_opt:
+                # Process-global allocator policy is owned for this live Wall
+                # instance only. DataPtr deleters retain their allocator, so
+                # restoring the switch never changes ownership of live tensors.
+                self._previous_caching_allocator = torch.rpu.get_caching_allocator()
+                torch.rpu.set_caching_allocator(True)
             self._processor = _load_processor(self.checkpoint, checkpoint_module)
             self.base_model = _load_base_model(
                 self.checkpoint, checkpoint_module, manifest=self._manifest
@@ -334,6 +376,8 @@ class WallQwen35Runtime:
                 raise RuntimeError(
                     "Wall Qwen3.5 base install did not publish text runtime state"
                 )
+            if self.wall_qwen35_opt:
+                _configure_padded_embedding(text_owner, text_state)
             _configure_prefill_chunks(text_state, optimized=self.wall_qwen35_opt)
             # A bucket's final GDN chunk has three possible native node/grid
             # envelopes (1, 2..31, or 32+ valid rows). Capacity covers the
@@ -675,6 +719,10 @@ class WallQwen35Runtime:
         self.base_model = None
         self._base_adapter = None
         self._processor = None
+        previous_allocator = getattr(self, "_previous_caching_allocator", None)
+        if previous_allocator is not None:
+            torch.rpu.set_caching_allocator(previous_allocator)
+            self._previous_caching_allocator = None
         self._installed = False
         self._closed = True
         if getattr(self, "_owned_vision_env", False):
