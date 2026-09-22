@@ -142,6 +142,29 @@ def test_graph_state_matches_wrapper_to_native_signature_without_cross_type_eq()
     assert state["current"]["replay_count"] == 0
 
 
+def test_dump_plan_accepts_wrapper_and_snapshot_native_signatures(tmp_path):
+    validation = _load_module()
+    native_signature = object()
+    graph = SimpleNamespace(
+        dump_replay_plan=lambda: "kind=Kernel grid=1 kernel=test_kernel\n"
+    )
+    seen = []
+    native_cache = SimpleNamespace(
+        lookup=lambda signature: seen.append(signature) or graph
+    )
+    cache = SimpleNamespace(_impl=native_cache)
+
+    for name, signature in (
+        ("wrapper", SimpleNamespace(_impl=native_signature)),
+        ("native", native_signature),
+    ):
+        _plan, kernels = validation.dump_plan(
+            cache, signature, tmp_path / f"{name}.plan.txt"
+        )
+        assert kernels == Counter({"test_kernel": 1})
+    assert seen == [native_signature, native_signature]
+
+
 def test_plan_parser_and_conv_coverage_require_exact_prefill_and_decode_counts():
     validation = _load_module()
     plan = "\n".join(

@@ -1348,7 +1348,11 @@ def graph_state(cache, signature, *, expected_size: int, expected_replays: int) 
 
 
 def dump_plan(cache, signature, path: Path) -> tuple[str, Counter]:
-    graph = cache.lookup(signature)
+    native_signature = getattr(signature, "_impl", signature)
+    native_cache = getattr(cache, "_impl", None)
+    if native_cache is None or native_signature is None:
+        raise RuntimeError("retained Graph lookup lacks a native cache or signature")
+    graph = native_cache.lookup(native_signature)
     if graph is None:
         raise RuntimeError("retained Graph lookup returned no graph")
     plan = graph.dump_replay_plan()
