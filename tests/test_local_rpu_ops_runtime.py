@@ -17,7 +17,13 @@ HEADERS = (
 )
 RUNTIME_KEYS = (
     "RPU_OPS_ROOT", "RPU_KERNEL_LIB_PATH", "RHINO_LAUNCH_LIB_DIR", "RPU_OPS_LIBRARY",
-    "RPU_SOURCE_OPS", "PYTHONPATH", "TORCH_PROFILE_DIR", "HW_PERF_DIR", "FLOW_NOISE",
+    "RPU_SOURCE_OPS", "RPU_QWEN35_LANG_SOURCE_OPS", "PYTHONPATH", "TMPDIR",
+    "MPLCONFIGDIR", "TORCH_PROFILE_DIR", "HW_PERF_DIR", "FLOW_NOISE",
+)
+OBSERVED_KEYS = (
+    "RPU_OPS_ROOT", "RPU_KERNEL_LIB_PATH", "RHINO_LAUNCH_LIB_DIR",
+    "RPU_OPS_LIBRARY", "RPU_SOURCE_OPS", "RPU_QWEN35_LANG_SOURCE_OPS",
+    "PYTHONPATH", "TMPDIR", "MPLCONFIGDIR", "LD_LIBRARY_PATH",
 )
 
 
@@ -46,16 +52,18 @@ def wrapper_env(tmp_path):
     env_sh.write_text(f"export CONDA_PREFIX={shlex.quote(str(tmp_path))}\n")
     fake_python = tmp_path / "python"
     fake_python.write_text(
-        '#!/bin/bash\nif [[ "$1" == -c ]]; then printf "/tmp/torch/lib\\n"; else\n'
+        '#!/bin/bash\nif [[ "$1" == -c ]]; then printf "/mnt/miyaa/tmp/torch/lib\\n"; else\n'
         + "\n".join(f'printf "TEST_{k}=%s\\n" "${{{k}-<unset>}}"'
-                    for k in (*RUNTIME_KEYS[:6], "LD_LIBRARY_PATH"))
+                    for k in OBSERVED_KEYS)
         + "\nfi\n"
     )
     fake_python.chmod(0o755)
     env = {k: v for k, v in os.environ.items() if k not in RUNTIME_KEYS}
     env.update(ENV_SH=str(env_sh), PYTHON_BIN=str(fake_python),
                DATASET_DIR=str(tmp_path), CHECKPOINT_PATH=str(tmp_path),
-               WALL_QWEN35_OPT="1", LD_LIBRARY_PATH="/old/launch/lib")
+               WALL_QWEN35_OPT="1", LD_LIBRARY_PATH="/old/launch/lib",
+               TMPDIR="/mnt/miyaa/tmp",
+               MPLCONFIGDIR="/mnt/miyaa/tmp/rhinoforge-matplotlib-test")
     return wrapper, runtime, env_sh, env
 
 
@@ -158,7 +166,11 @@ def test_caller_source_selector_overrides_environment_script(
         wrapper_env, tmp_path, sudo):
     wrapper, _, env_sh, env = wrapper_env
     env["RPU_SOURCE_OPS"] = "vision"
-    env_sh.write_text(env_sh.read_text() + "export RPU_SOURCE_OPS=rmsnorm\n")
+    env_sh.write_text(
+        env_sh.read_text()
+        + "export RPU_SOURCE_OPS=lang\n"
+        + "export RPU_QWEN35_LANG_SOURCE_OPS=all\n"
+    )
     if sudo:
         bin_dir = tmp_path / "selector-bin"
         bin_dir.mkdir()
@@ -171,18 +183,64 @@ def test_caller_source_selector_overrides_environment_script(
 
     assert result.returncode == 0, result.stderr
     assert "TEST_RPU_SOURCE_OPS=vision" in result.stdout
+    assert "TEST_RPU_QWEN35_LANG_SOURCE_OPS=<unset>" in result.stdout
 
 
 def test_caller_explicit_empty_selector_restores_reference_arm(wrapper_env):
     wrapper, _, env_sh, env = wrapper_env
     env["RPU_SOURCE_OPS"] = ""
-    env_sh.write_text(env_sh.read_text() + "export RPU_SOURCE_OPS=vision\n")
+    env["RPU_QWEN35_LANG_SOURCE_OPS"] = ""
+    env_sh.write_text(
+        env_sh.read_text()
+        + "export RPU_SOURCE_OPS=lang\n"
+        + "export RPU_QWEN35_LANG_SOURCE_OPS=all\n"
+    )
 
     result = run_wrapper(wrapper, env)
 
     assert result.returncode == 0, result.stderr
     assert "TEST_RPU_SOURCE_OPS=" in result.stdout
-    assert "TEST_RPU_SOURCE_OPS=vision" not in result.stdout
+    assert "TEST_RPU_SOURCE_OPS=lang" not in result.stdout
+    assert "TEST_RPU_QWEN35_LANG_SOURCE_OPS=" in result.stdout
+    assert "TEST_RPU_QWEN35_LANG_SOURCE_OPS=all" not in result.stdout
+
+
+@pytest.mark.parametrize("sudo", [False, True])
+def test_caller_language_and_temp_selectors_override_env_and_survive_sudo(
+        wrapper_env, tmp_path, sudo):
+    wrapper, _, env_sh, env = wrapper_env
+    caller_tmp = tmp_path / "caller temp"
+    caller_tmp.mkdir()
+    caller_mpl = caller_tmp / "matplotlib"
+    env.update(
+        RPU_SOURCE_OPS="lang",
+        RPU_QWEN35_LANG_SOURCE_OPS="qkv_zba,gateup",
+        TMPDIR=str(caller_tmp),
+        MPLCONFIGDIR=str(caller_mpl),
+    )
+    env_sh.write_text(
+        env_sh.read_text()
+        + "export RPU_SOURCE_OPS=vision\n"
+        + "export RPU_QWEN35_LANG_SOURCE_OPS=all\n"
+        + "export TMPDIR=/mnt/miyaa/tmp/environment-temp\n"
+        + "export MPLCONFIGDIR=/mnt/miyaa/tmp/environment-mpl\n"
+    )
+    if sudo:
+        bin_dir = tmp_path / "lang-selector-bin"
+        bin_dir.mkdir()
+        fake_sudo = bin_dir / "sudo"
+        fake_sudo.write_text('#!/bin/bash\nexec /usr/bin/env -i "$@"\n')
+        fake_sudo.chmod(0o755)
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+
+    result = run_wrapper(wrapper, env, sudo=sudo)
+
+    assert result.returncode == 0, result.stderr
+    assert "TEST_RPU_SOURCE_OPS=lang" in result.stdout
+    assert "TEST_RPU_QWEN35_LANG_SOURCE_OPS=qkv_zba,gateup" in result.stdout
+    assert f"TEST_TMPDIR={caller_tmp}" in result.stdout
+    assert f"TEST_MPLCONFIGDIR={caller_mpl}" in result.stdout
+    assert "language source ops:   qkv_zba,gateup" in result.stdout
 
 
 @pytest.mark.parametrize("sudo", [False, True])
@@ -245,16 +303,20 @@ def test_sudo_explicitly_forwards_source_selection_and_pythonpath(wrapper_env, t
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     if selectors:
         env_sh.write_text(env_sh.read_text() +
-                          "export RPU_SOURCE_OPS=rmsnorm\n"
+                          "export RPU_SOURCE_OPS=lang\n"
+                          "export RPU_QWEN35_LANG_SOURCE_OPS=qkv_zba\n"
                           "export RPU_OPS_LIBRARY=/local/sdk/librpu_ops.so.6\n"
                           "export PYTHONPATH='/local/framework code'\n")
     result = run_wrapper(wrapper, env, sudo=True)
     assert result.returncode == 0, result.stderr
     assert f"TEST_RPU_KERNEL_LIB_PATH={runtime / ASSET}" in result.stdout
     assert f"TEST_LD_LIBRARY_PATH={runtime / 'launch/lib'}:" in result.stdout
-    assert f"TEST_RPU_SOURCE_OPS={'rmsnorm' if selectors else '<unset>'}" in result.stdout
+    assert f"TEST_RPU_SOURCE_OPS={'lang' if selectors else '<unset>'}" in result.stdout
+    assert f"TEST_RPU_QWEN35_LANG_SOURCE_OPS={'qkv_zba' if selectors else '<unset>'}" in result.stdout
     assert f"TEST_PYTHONPATH={'/local/framework code' if selectors else '<unset>'}" in result.stdout
     assert f"TEST_RPU_OPS_LIBRARY={'/local/sdk/librpu_ops.so.6' if selectors else '<unset>'}" in result.stdout
+    assert "TEST_TMPDIR=/mnt/miyaa/tmp" in result.stdout
+    assert "TEST_MPLCONFIGDIR=/mnt/miyaa/tmp/rhinoforge-matplotlib-test" in result.stdout
 
 
 def configure_launch(tmp_path, launch=None, *, extra_args=()):

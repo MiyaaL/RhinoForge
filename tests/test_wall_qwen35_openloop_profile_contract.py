@@ -24,6 +24,52 @@ REMOVED_PROFILE_OPTIONS = (
     "--torch-profile-memory", "--torch-profile-with-stack", "--hw-perf",
     "--hw-perf-output",
 )
+LANG_SOURCE_OPERATORS = (
+    "rmsnorm", "qkv", "qkv_zba", "compact_qkv", "gateup", "o", "down",
+    "conv", "scan", "tril", "bmm", "allreduce", "fill", "rope", "cache",
+    "resident_attention", "silu",
+)
+
+
+def _patch_complete_language_queries(
+    monkeypatch: pytest.MonkeyPatch,
+    extension,
+    selected: tuple[str, ...] = (),
+) -> int:
+    selected_set = set(selected)
+    mask = sum(1 << index for index, name in enumerate(LANG_SOURCE_OPERATORS)
+               if name in selected_set)
+    default_all = set(LANG_SOURCE_OPERATORS) - {"compact_qkv"}
+    monkeypatch.setattr(
+        extension, "_source_lang_enabled", lambda: bool(selected), raising=False
+    )
+    monkeypatch.setattr(
+        extension, "_source_lang_selection", lambda: mask, raising=False
+    )
+    monkeypatch.setattr(
+        extension, "_source_lang_selection_mask", lambda: mask, raising=False
+    )
+    monkeypatch.setattr(
+        extension,
+        "_source_lang_selected",
+        lambda name: (
+            default_all.issubset(selected_set) if name == "all"
+            else name in selected_set
+        ),
+        raising=False,
+    )
+    return mask
+
+
+def _reference_language_receipt(**overrides):
+    receipt = {
+        "causal_cache_implementation": "reference",
+        "language_implementation": "reference",
+        "language_operators": [],
+        "language_selection_mask": 0,
+    }
+    receipt.update(overrides)
+    return receipt
 
 
 @pytest.fixture(scope="module")
@@ -289,6 +335,7 @@ def test_source_operator_selection_records_effective_vision_arm(
     import rpu_backend
 
     monkeypatch.setenv("RPU_SOURCE_OPS", selector)
+    monkeypatch.delenv("RPU_QWEN35_LANG_SOURCE_OPS", raising=False)
     monkeypatch.setattr(
         rpu_backend._cpp_ext,
         "_source_vision_enabled",
@@ -307,11 +354,19 @@ def test_source_operator_selection_records_effective_vision_arm(
         lambda: embedding_enabled,
         raising=False,
     )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_causal_cache_enabled",
+        lambda: False,
+        raising=False,
+    )
+    _patch_complete_language_queries(monkeypatch, rpu_backend._cpp_ext)
     assert openloop_namespace["_source_operator_selection"]() == {
         "normalized": normalized,
         "vision_implementation": vision_arm,
         "action_prefix_implementation": "reference",
         "embedding_implementation": embedding_arm,
+        **_reference_language_receipt(),
     }
 
 
@@ -321,6 +376,7 @@ def test_source_operator_selection_rejects_environment_native_mismatch(
     import rpu_backend
 
     monkeypatch.setenv("RPU_SOURCE_OPS", "vision")
+    monkeypatch.delenv("RPU_QWEN35_LANG_SOURCE_OPS", raising=False)
     monkeypatch.setattr(
         rpu_backend._cpp_ext,
         "_source_vision_enabled",
@@ -339,6 +395,13 @@ def test_source_operator_selection_rejects_environment_native_mismatch(
         lambda: False,
         raising=False,
     )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_causal_cache_enabled",
+        lambda: False,
+        raising=False,
+    )
+    _patch_complete_language_queries(monkeypatch, rpu_backend._cpp_ext)
     with pytest.raises(RuntimeError, match="changed after native initialization"):
         openloop_namespace["_source_operator_selection"]()
 
@@ -349,6 +412,7 @@ def test_source_operator_selection_accepts_legacy_reference_action_prefix(
     import rpu_backend
 
     monkeypatch.setenv("RPU_SOURCE_OPS", "vision")
+    monkeypatch.delenv("RPU_QWEN35_LANG_SOURCE_OPS", raising=False)
     monkeypatch.setattr(
         rpu_backend._cpp_ext,
         "_source_vision_enabled",
@@ -364,11 +428,19 @@ def test_source_operator_selection_accepts_legacy_reference_action_prefix(
         lambda: False,
         raising=False,
     )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_causal_cache_enabled",
+        lambda: False,
+        raising=False,
+    )
+    _patch_complete_language_queries(monkeypatch, rpu_backend._cpp_ext)
     assert openloop_namespace["_source_operator_selection"]() == {
         "normalized": ["vision"],
         "vision_implementation": "source",
         "action_prefix_implementation": "reference",
         "embedding_implementation": "reference",
+        **_reference_language_receipt(),
     }
 
 
@@ -378,6 +450,7 @@ def test_source_operator_selection_requires_native_action_prefix_query_when_sele
     import rpu_backend
 
     monkeypatch.setenv("RPU_SOURCE_OPS", "action_prefix")
+    monkeypatch.delenv("RPU_QWEN35_LANG_SOURCE_OPS", raising=False)
     monkeypatch.setattr(
         rpu_backend._cpp_ext,
         "_source_vision_enabled",
@@ -393,6 +466,13 @@ def test_source_operator_selection_requires_native_action_prefix_query_when_sele
         lambda: False,
         raising=False,
     )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_causal_cache_enabled",
+        lambda: False,
+        raising=False,
+    )
+    _patch_complete_language_queries(monkeypatch, rpu_backend._cpp_ext)
     with pytest.raises(RuntimeError, match="requires a rebuilt RhinoForge package"):
         openloop_namespace["_source_operator_selection"]()
 
@@ -403,6 +483,7 @@ def test_source_operator_selection_requires_native_embedding_query_when_selected
     import rpu_backend
 
     monkeypatch.setenv("RPU_SOURCE_OPS", "embedding")
+    monkeypatch.delenv("RPU_QWEN35_LANG_SOURCE_OPS", raising=False)
     monkeypatch.setattr(
         rpu_backend._cpp_ext,
         "_source_vision_enabled",
@@ -418,8 +499,121 @@ def test_source_operator_selection_requires_native_embedding_query_when_selected
     monkeypatch.delattr(
         rpu_backend._cpp_ext, "_source_embedding_enabled", raising=False
     )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_causal_cache_enabled",
+        lambda: False,
+        raising=False,
+    )
+    _patch_complete_language_queries(monkeypatch, rpu_backend._cpp_ext)
     with pytest.raises(RuntimeError, match="requires a rebuilt RhinoForge package"):
         openloop_namespace["_source_operator_selection"]()
+
+
+def test_source_operator_selection_expands_lang_all_without_compact_qkv(
+    openloop_namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rpu_backend
+
+    selected = tuple(
+        name for name in LANG_SOURCE_OPERATORS if name != "compact_qkv"
+    )
+    monkeypatch.setenv("RPU_SOURCE_OPS", "lang")
+    monkeypatch.setenv("RPU_QWEN35_LANG_SOURCE_OPS", "all")
+    for query in (
+        "_source_vision_enabled", "_source_action_prefix_enabled",
+        "_source_embedding_enabled", "_source_causal_cache_enabled",
+    ):
+        monkeypatch.setattr(rpu_backend._cpp_ext, query, lambda: False, raising=False)
+    mask = _patch_complete_language_queries(
+        monkeypatch, rpu_backend._cpp_ext, selected
+    )
+
+    receipt = openloop_namespace["_source_operator_selection"]()
+
+    assert receipt["language_implementation"] == "source"
+    assert receipt["language_operators"] == list(selected)
+    assert receipt["language_selection_mask"] == mask
+    assert "compact_qkv" not in receipt["language_operators"]
+    assert receipt["causal_cache_implementation"] == "reference"
+
+
+def test_source_operator_selection_records_causal_cache_arm(
+    openloop_namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rpu_backend
+
+    monkeypatch.setenv("RPU_SOURCE_OPS", "causal_cache")
+    monkeypatch.delenv("RPU_QWEN35_LANG_SOURCE_OPS", raising=False)
+    for query in (
+        "_source_vision_enabled", "_source_action_prefix_enabled",
+        "_source_embedding_enabled",
+    ):
+        monkeypatch.setattr(rpu_backend._cpp_ext, query, lambda: False, raising=False)
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext, "_source_causal_cache_enabled",
+        lambda: True, raising=False,
+    )
+    _patch_complete_language_queries(monkeypatch, rpu_backend._cpp_ext)
+
+    receipt = openloop_namespace["_source_operator_selection"]()
+
+    assert receipt == {
+        "normalized": ["causal_cache"],
+        "vision_implementation": "reference",
+        "action_prefix_implementation": "reference",
+        "embedding_implementation": "reference",
+        **_reference_language_receipt(causal_cache_implementation="source"),
+    }
+
+
+@pytest.mark.parametrize(
+    "broken_query",
+    ("_source_lang_selection", "_source_lang_selection_mask", "_source_lang_selected"),
+)
+def test_source_operator_selection_fails_closed_on_language_mask_mismatch(
+    openloop_namespace, monkeypatch: pytest.MonkeyPatch, broken_query: str
+) -> None:
+    import rpu_backend
+
+    selected = ("cache", "resident_attention")
+    monkeypatch.setenv("RPU_SOURCE_OPS", "lang")
+    monkeypatch.setenv(
+        "RPU_QWEN35_LANG_SOURCE_OPS", "cache,resident_attention"
+    )
+    for query in (
+        "_source_vision_enabled", "_source_action_prefix_enabled",
+        "_source_embedding_enabled", "_source_causal_cache_enabled",
+    ):
+        monkeypatch.setattr(rpu_backend._cpp_ext, query, lambda: False, raising=False)
+    _patch_complete_language_queries(monkeypatch, rpu_backend._cpp_ext, selected)
+    if broken_query == "_source_lang_selected":
+        monkeypatch.setattr(
+            rpu_backend._cpp_ext, broken_query, lambda _name: False
+        )
+    else:
+        monkeypatch.setattr(rpu_backend._cpp_ext, broken_query, lambda: 0)
+
+    with pytest.raises(RuntimeError, match="selector/mask"):
+        openloop_namespace["_source_operator_selection"]()
+
+
+def test_source_operator_selection_rejects_resident_without_cache_before_query(
+    openloop_namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RPU_SOURCE_OPS", "lang")
+    monkeypatch.setenv("RPU_QWEN35_LANG_SOURCE_OPS", "resident_attention")
+    with pytest.raises(RuntimeError, match="resident_attention requires cache"):
+        openloop_namespace["_source_operator_selection"]()
+
+
+def test_openloop_receipt_records_both_source_selector_environments(
+    openloop_namespace,
+) -> None:
+    source = inspect.getsource(openloop_namespace["main"])
+    cold_profile = source[source.index('"cold_runtime_profile"'):]
+    assert '"RPU_SOURCE_OPS": os.environ.get("RPU_SOURCE_OPS")' in cold_profile
+    assert '"RPU_QWEN35_LANG_SOURCE_OPS": os.environ.get(' in cold_profile
 
 
 @pytest.mark.parametrize("value", [None, "", "0", "000", "false", "False"])

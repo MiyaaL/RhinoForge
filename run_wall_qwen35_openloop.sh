@@ -19,6 +19,24 @@ if [[ ${RPU_SOURCE_OPS+x} == x ]]; then
     WALL_INPUT_RPU_SOURCE_OPS_SET=1
     WALL_INPUT_RPU_SOURCE_OPS="$RPU_SOURCE_OPS"
 fi
+WALL_INPUT_LANG_SOURCE_OPS_SET=0
+WALL_INPUT_LANG_SOURCE_OPS=''
+if [[ ${RPU_QWEN35_LANG_SOURCE_OPS+x} == x ]]; then
+    WALL_INPUT_LANG_SOURCE_OPS_SET=1
+    WALL_INPUT_LANG_SOURCE_OPS="$RPU_QWEN35_LANG_SOURCE_OPS"
+fi
+WALL_INPUT_TMPDIR_SET=0
+WALL_INPUT_TMPDIR=''
+if [[ ${TMPDIR+x} == x ]]; then
+    WALL_INPUT_TMPDIR_SET=1
+    WALL_INPUT_TMPDIR="$TMPDIR"
+fi
+WALL_INPUT_MPLCONFIGDIR_SET=0
+WALL_INPUT_MPLCONFIGDIR=''
+if [[ ${MPLCONFIGDIR+x} == x ]]; then
+    WALL_INPUT_MPLCONFIGDIR_SET=1
+    WALL_INPUT_MPLCONFIGDIR="$MPLCONFIGDIR"
+fi
 WALL_INPUT_PYTHONPATH="${PYTHONPATH:-}"
 INSTRUCTION_SOURCE="${INSTRUCTION_SOURCE:-distribute}"
 ROBOT_ID="${ROBOT_ID:-10070}"
@@ -105,7 +123,8 @@ Environment overrides:
   RPU_OPS_ROOT (default: ../rpu_ops beside this script),
   RPU_KERNEL_LIB_PATH (default: RPU_OPS_ROOT/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref),
   RHINO_LAUNCH_LIB_DIR (default: RPU_OPS_ROOT/runtime/launch/lib),
-  RPU_SOURCE_OPS, RPU_OPS_LIBRARY, PYTHONPATH, RUN_ID.
+  RPU_SOURCE_OPS, RPU_QWEN35_LANG_SOURCE_OPS, RPU_OPS_LIBRARY, PYTHONPATH,
+  TMPDIR, MPLCONFIGDIR, RUN_ID.
 Runtime path precedence: explicit caller override, ENV_SH, repository default.
 The REF sidecar and Launch shared library must exist; no legacy path fallback.
 
@@ -353,6 +372,29 @@ if ((WALL_INPUT_RPU_SOURCE_OPS_SET)); then
     # must override a stale source-operator default in ENV_SH.
     RPU_SOURCE_OPS="$WALL_INPUT_RPU_SOURCE_OPS"
 fi
+if ((WALL_INPUT_LANG_SOURCE_OPS_SET)); then
+    # The Language sub-selector is part of the same cold process contract as
+    # RPU_SOURCE_OPS.  Preserve an explicit empty value so native validation
+    # can reject an incomplete Language arm rather than silently using ENV_SH.
+    RPU_QWEN35_LANG_SOURCE_OPS="$WALL_INPUT_LANG_SOURCE_OPS"
+fi
+if ((WALL_INPUT_RPU_SOURCE_OPS_SET && !WALL_INPUT_LANG_SOURCE_OPS_SET)); then
+    case ",$RPU_SOURCE_OPS," in
+        *,lang,*) ;;
+        *) unset RPU_QWEN35_LANG_SOURCE_OPS ;;
+    esac
+fi
+if ((WALL_INPUT_TMPDIR_SET)); then
+    TMPDIR="$WALL_INPUT_TMPDIR"
+fi
+if ((WALL_INPUT_MPLCONFIGDIR_SET)); then
+    MPLCONFIGDIR="$WALL_INPUT_MPLCONFIGDIR"
+fi
+TMPDIR="${TMPDIR:-/mnt/miyaa/tmp}"
+MPLCONFIGDIR="${MPLCONFIGDIR:-$TMPDIR/rhinoforge-matplotlib}"
+[[ -d "$TMPDIR" && -w "$TMPDIR" ]] \
+    || fatal "TMPDIR must be an existing writable directory: $TMPDIR"
+[[ -n "$MPLCONFIGDIR" ]] || fatal "MPLCONFIGDIR must not be empty"
 RPU_OPS_ROOT="${WALL_INPUT_RPU_OPS_ROOT:-${RPU_OPS_ROOT:-$SCRIPT_DIR/../rpu_ops}}"
 RPU_KERNEL_LIB_PATH="${WALL_INPUT_KERNEL_LIB_PATH:-${RPU_KERNEL_LIB_PATH:-$RPU_OPS_ROOT/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref}}"
 RHINO_LAUNCH_LIB_DIR="${WALL_INPUT_LAUNCH_LIB_DIR:-${RHINO_LAUNCH_LIB_DIR:-$RPU_OPS_ROOT/runtime/launch/lib}}"
@@ -502,6 +544,9 @@ printf '  %-22s %s\n' 'rpu_ops root:' "$RPU_OPS_ROOT"
 printf '  %-22s %s\n' 'operator reference:' "$RPU_KERNEL_LIB_PATH"
 printf '  %-22s %s\n' 'Rhino Launch:' "$RHINO_LAUNCH_LIB_DIR/librhino_launch.so"
 printf '  %-22s %s\n' 'source operators:' "${RPU_SOURCE_OPS:-reference only}"
+printf '  %-22s %s\n' 'language source ops:' "${RPU_QWEN35_LANG_SOURCE_OPS-<unset>}"
+printf '  %-22s %s\n' 'TMPDIR:' "$TMPDIR"
+printf '  %-22s %s\n' 'MPLCONFIGDIR:' "$MPLCONFIGDIR"
 printf '  %-22s %s\n' 'checkpoint:' "$CHECKPOINT_PATH"
 printf '  %-22s %s\n' 'dataset:' "$DATASET_DIR"
 printf '  %-22s %s\n' 'instruction source:' "$INSTRUCTION_SOURCE"
@@ -565,10 +610,14 @@ ENV_ARGS=(
     "TOKENIZERS_PARALLELISM=false"
     "TRANSFORMERS_OFFLINE=1"
     "MPLBACKEND=Agg"
-    "MPLCONFIGDIR=/tmp/rhinoforge-matplotlib"
+    "TMPDIR=$TMPDIR"
+    "MPLCONFIGDIR=$MPLCONFIGDIR"
 )
 if [[ ${RPU_SOURCE_OPS+x} == x ]]; then
     ENV_ARGS+=("RPU_SOURCE_OPS=$RPU_SOURCE_OPS")
+fi
+if [[ ${RPU_QWEN35_LANG_SOURCE_OPS+x} == x ]]; then
+    ENV_ARGS+=("RPU_QWEN35_LANG_SOURCE_OPS=$RPU_QWEN35_LANG_SOURCE_OPS")
 fi
 if [[ -n "$SELECTED_RPU_OPS_LIBRARY" ]]; then
     ENV_ARGS+=("RPU_OPS_LIBRARY=$SELECTED_RPU_OPS_LIBRARY")

@@ -83,6 +83,17 @@ ACTION_HORIZON = 32
 SEED_DEFAULT = 3407
 CONSUMED_INPUT_SCHEMA = "rhinoforge-wall-qwen35-consumed-input-v1"
 _PRIVATE_OUTPUT_FILES: set[Path] = set()
+LANG_SOURCE_OPERATORS = (
+    "rmsnorm", "qkv", "qkv_zba", "compact_qkv", "gateup", "o", "down",
+    "conv", "scan", "tril", "bmm", "allreduce", "fill", "rope", "cache",
+    "resident_attention", "silu",
+)
+LANG_SOURCE_BITS = {
+    name: 1 << index for index, name in enumerate(LANG_SOURCE_OPERATORS)
+}
+LANG_SOURCE_DEFAULT_ALL = tuple(
+    name for name in LANG_SOURCE_OPERATORS if name != "compact_qkv"
+)
 
 
 def _absolute_path_without_resolving(path: Path) -> Path:
@@ -554,18 +565,55 @@ def _runtime_provenance(policy: Any) -> dict[str, Any]:
 def _source_operator_selection() -> dict[str, Any]:
     """Return the immutable, machine-readable source implementation arms."""
 
-    import rpu_backend
-
     raw = os.environ.get("RPU_SOURCE_OPS", "")
     tokens = [] if raw == "" else raw.split(",")
     allowed = {
-        "gelu", "layernorm", "rmsnorm", "vision", "action_prefix", "embedding"
+        "gelu", "layernorm", "rmsnorm", "vision", "action_prefix", "embedding",
+        "causal_cache", "lang",
     }
     if any(not token or token not in allowed for token in tokens):
         raise RuntimeError(
             "native initialization accepted an invalid RPU_SOURCE_OPS value"
         )
     normalized = sorted(set(tokens))
+    lang_enabled = "lang" in normalized
+    raw_lang = os.environ.get("RPU_QWEN35_LANG_SOURCE_OPS", "")
+    if not lang_enabled:
+        if raw_lang:
+            raise RuntimeError(
+                "RPU_QWEN35_LANG_SOURCE_OPS requires RPU_SOURCE_OPS=lang"
+            )
+        language_operators: tuple[str, ...] = ()
+    elif not raw_lang:
+        raise RuntimeError(
+            "RPU_SOURCE_OPS=lang requires non-empty RPU_QWEN35_LANG_SOURCE_OPS"
+        )
+    elif raw_lang == "all":
+        language_operators = LANG_SOURCE_DEFAULT_ALL
+    else:
+        requested = raw_lang.split(",")
+        if any(not token or token not in LANG_SOURCE_BITS for token in requested):
+            raise RuntimeError(
+                "RPU_QWEN35_LANG_SOURCE_OPS contains an empty or unknown selector"
+            )
+        if len(requested) != len(set(requested)):
+            raise RuntimeError(
+                "RPU_QWEN35_LANG_SOURCE_OPS contains a duplicate selector"
+            )
+        if "qkv" in requested and "compact_qkv" in requested:
+            raise RuntimeError(
+                "RPU_QWEN35_LANG_SOURCE_OPS cannot select qkv and compact_qkv together"
+            )
+        if "resident_attention" in requested and "cache" not in requested:
+            raise RuntimeError(
+                "RPU_QWEN35_LANG_SOURCE_OPS resident_attention requires cache"
+            )
+        language_operators = tuple(
+            name for name in LANG_SOURCE_OPERATORS if name in requested
+        )
+
+    import rpu_backend
+
     native_query = getattr(
         getattr(rpu_backend, "_cpp_ext", None), "_source_vision_enabled", None
     )
@@ -618,6 +666,81 @@ def _source_operator_selection() -> dict[str, Any]:
         raise RuntimeError(
             "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
         )
+
+    causal_cache_query = getattr(
+        getattr(rpu_backend, "_cpp_ext", None),
+        "_source_causal_cache_enabled",
+        None,
+    )
+    if not callable(causal_cache_query):
+        if "causal_cache" in normalized:
+            raise RuntimeError(
+                "RPU_SOURCE_OPS=causal_cache requires a rebuilt RhinoForge package "
+                "that can report the effective Causal Cache selection"
+            )
+        causal_cache_enabled = False
+    else:
+        causal_cache_enabled = bool(causal_cache_query())
+    if causal_cache_enabled != ("causal_cache" in normalized):
+        raise RuntimeError(
+            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+        )
+
+    expected_language_mask = sum(
+        LANG_SOURCE_BITS[name] for name in language_operators
+    )
+    extension = getattr(rpu_backend, "_cpp_ext", None)
+    language_queries = {
+        name: getattr(extension, name, None)
+        for name in (
+            "_source_lang_enabled",
+            "_source_lang_selection",
+            "_source_lang_selection_mask",
+            "_source_lang_selected",
+        )
+    }
+    missing_language_queries = [
+        name for name, query in language_queries.items() if not callable(query)
+    ]
+    if missing_language_queries and lang_enabled:
+        raise RuntimeError(
+            "RPU_SOURCE_OPS=lang requires a rebuilt RhinoForge package with the "
+            "complete Language selector query ABI: "
+            + ", ".join(missing_language_queries)
+        )
+    if not missing_language_queries:
+        native_lang_enabled = language_queries["_source_lang_enabled"]()
+        native_selection = language_queries["_source_lang_selection"]()
+        native_selection_mask = language_queries["_source_lang_selection_mask"]()
+        if type(native_lang_enabled) is not bool:
+            raise RuntimeError("native Language enabled query returned an invalid type")
+        if (
+            type(native_selection) is not int
+            or type(native_selection_mask) is not int
+        ):
+            raise RuntimeError("native Language mask query returned an invalid type")
+        native_states = {
+            name: language_queries["_source_lang_selected"](name)
+            for name in (*LANG_SOURCE_OPERATORS, "all")
+        }
+        if any(type(state) is not bool for state in native_states.values()):
+            raise RuntimeError("native Language selected query returned an invalid type")
+        expected_states = {
+            name: name in language_operators for name in LANG_SOURCE_OPERATORS
+        }
+        expected_states["all"] = all(
+            name in language_operators for name in LANG_SOURCE_DEFAULT_ALL
+        )
+        if (
+            native_lang_enabled is not lang_enabled
+            or native_selection != expected_language_mask
+            or native_selection_mask != expected_language_mask
+            or native_states != expected_states
+        ):
+            raise RuntimeError(
+                "native Language selector/mask changed after initialization or "
+                "does not match RPU_QWEN35_LANG_SOURCE_OPS; start a fresh process"
+            )
     return {
         "normalized": normalized,
         "vision_implementation": "source" if vision_enabled else "reference",
@@ -625,6 +748,12 @@ def _source_operator_selection() -> dict[str, Any]:
             "source" if action_prefix_enabled else "reference"
         ),
         "embedding_implementation": "source" if embedding_enabled else "reference",
+        "causal_cache_implementation": (
+            "source" if causal_cache_enabled else "reference"
+        ),
+        "language_implementation": "source" if lang_enabled else "reference",
+        "language_operators": list(language_operators),
+        "language_selection_mask": expected_language_mask,
     }
 
 
@@ -1831,7 +1960,10 @@ def _write_plot(
 ) -> str | None:
     try:
         os.environ.setdefault("MPLBACKEND", "Agg")
-        os.environ.setdefault("MPLCONFIGDIR", "/tmp/rhinoforge-matplotlib")
+        temp_root = Path(os.environ.get("TMPDIR", "/mnt/miyaa/tmp"))
+        os.environ.setdefault(
+            "MPLCONFIGDIR", str(temp_root / "rhinoforge-matplotlib")
+        )
         from matplotlib import pyplot as plt
     except Exception as exc:
         print(f"[wall-qwen35-openloop] plot skipped: {exc}", flush=True)
@@ -2090,6 +2222,10 @@ def main() -> int:
         },
         "cold_runtime_profile": {
             "WALL_QWEN35_OPT": os.environ.get("WALL_QWEN35_OPT"),
+            "RPU_SOURCE_OPS": os.environ.get("RPU_SOURCE_OPS"),
+            "RPU_QWEN35_LANG_SOURCE_OPS": os.environ.get(
+                "RPU_QWEN35_LANG_SOURCE_OPS"
+            ),
             "RPU_WALL_OSS_FAST_REPLAY": wall_oss_fast_replay,
             "LKN_RPU_FREQ_MHZ": os.environ.get("LKN_RPU_FREQ_MHZ"),
             "RPU_GRAPH_MAX_SEGMENT_ENTRIES": os.environ.get(
