@@ -107,6 +107,41 @@ def test_fp32_metric_rejects_scale_drift_and_handles_near_zero_rows():
     )["passed"]
 
 
+def test_graph_state_matches_wrapper_to_native_signature_without_cross_type_eq():
+    validation = _load_module()
+
+    class StrictNativeSignature:
+        def __init__(self):
+            self.op_id = 17
+            self.flags = 2
+            self.branch_key = 3
+            self.segment_key = 4
+            self.shapes = [64, 2048]
+            self.dyn_dims = [24, 64, 64, 3]
+            self.dtypes = [5]
+
+        def __eq__(self, other):
+            if not isinstance(other, StrictNativeSignature):
+                raise TypeError("native GraphSignature requires its native peer")
+            return self.__dict__ == other.__dict__
+
+    entry = SimpleNamespace(
+        signature=StrictNativeSignature(), replay_count=0, recapture_count=0,
+        kernel_count=1, segment_count=1, data_node_count=1,
+        local_spm_slot_count=0, non_replayable_reason="",
+    )
+    cache = SimpleNamespace(
+        snapshot=lambda: [entry], size=lambda: 1, max_entries=lambda: 6,
+        cache_invariant_ok=lambda: True,
+    )
+    wrapper = SimpleNamespace(_impl=StrictNativeSignature())
+    state = validation.graph_state(
+        cache, wrapper, expected_size=1, expected_replays=0,
+    )
+    assert state["passed"]
+    assert state["current"]["replay_count"] == 0
+
+
 def test_plan_parser_and_conv_coverage_require_exact_prefill_and_decode_counts():
     validation = _load_module()
     plan = "\n".join(

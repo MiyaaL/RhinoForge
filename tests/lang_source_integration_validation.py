@@ -1295,9 +1295,25 @@ def _entry_dict(entry) -> dict:
     }
 
 
+def _graph_signature_key(signature) -> tuple:
+    native = getattr(signature, "_impl", signature)
+    if native is None:
+        raise RuntimeError("Graph signature has no native implementation")
+    return (
+        int(native.op_id), int(native.flags), int(native.branch_key),
+        int(native.segment_key), tuple(int(value) for value in native.shapes),
+        tuple(int(value) for value in native.dyn_dims),
+        tuple(int(value) for value in native.dtypes),
+    )
+
+
 def graph_state(cache, signature, *, expected_size: int, expected_replays: int) -> dict:
     entries = list(cache.snapshot())
-    current = [entry for entry in entries if getattr(entry, "signature", None) == signature]
+    signature_key = _graph_signature_key(signature)
+    current = [
+        entry for entry in entries
+        if _graph_signature_key(getattr(entry, "signature", None)) == signature_key
+    ]
     if len(current) != 1:
         raise RuntimeError(
             f"Graph signature has {len(current)} snapshot entries; expected one"
