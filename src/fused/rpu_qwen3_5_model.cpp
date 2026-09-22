@@ -1549,7 +1549,8 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
                 } else {
                     rpu_launch_slice_spm_kernel(
                         addr(c, pad_n), addr(c, halo_n),
-                        {1, hist, l}, {1, hist, l}, {0, 0, 0}, 1);
+                        // Keep a sliced axis: slice_spm rejects shape-equal copies.
+                        {1, hist + 1, l}, {1, hist, l}, {0, 0, 0}, 1);
                 }
                 const int64_t late_first = std::max<int64_t>(seg_rem, 1);
                 rpu_launch_slice_spm_kernel(
