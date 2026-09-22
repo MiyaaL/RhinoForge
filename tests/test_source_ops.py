@@ -62,6 +62,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     native, loaded = loader.load_cpp_extension(package.__name__)
 
     assert loaded and native._source_vision_enabled()
+    assert native.__file__ == str(Path("/unused/mock.so").resolve())
     assert native._source_action_prefix_enabled()
     assert native._source_embedding_enabled()
     assert native._source_causal_cache_enabled()

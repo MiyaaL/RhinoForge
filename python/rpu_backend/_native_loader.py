@@ -360,6 +360,9 @@ def load_cpp_extension(
 
     cpp_ext = types.ModuleType(f"{package_name}._cpp_ext")
     if extension is not None:
+        # The public facade is synthetic, so retain the exact shared object
+        # path that populated it for runtime provenance and diagnostics.
+        cpp_ext.__file__ = str(Path(path).resolve())
         for name in dir(extension):
             if not name.startswith("_") or name in {
                 "_source_vision_enabled",
