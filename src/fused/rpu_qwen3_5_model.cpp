@@ -19,6 +19,7 @@
 //   C-API (bottom)   rpu_qwen3_5_* free funcs — Python handle ↔ object bridges
 #include "rpu_qwen3_5_model.h"
 #include "rpu_qwen3_5_lang_source.h"
+#include "rpu_qwen3_5_lang_packed_source.h"
 
 #include "model_handle_registry.h"
 #include "rpu_ops.h"
@@ -622,6 +623,19 @@ at::Tensor Qwen3_5Model::forward_impl(
     TORCH_CHECK(seq_len == 1 || seq_len % 64 == 0,
                 "Qwen3.5 text expects decode length 1 or a prefill execution "
                 "length divisible by 64; use the Python adapter for ragged prefill");
+    const auto& lang_ops = rpu_source_ops::configuration().lang_ops;
+    const bool packed_source_selected =
+        lang_ops.selected(rpu_source_ops::LangOp::Qkv)
+        || lang_ops.selected(rpu_source_ops::LangOp::QkvZba)
+        || lang_ops.selected(rpu_source_ops::LangOp::GateUp);
+    if (!action_mode_ && seq_len > 1 && packed_source_selected) {
+        TORCH_CHECK(source_lang_weights_set_,
+                    "planar language source operators were selected but "
+                    "qwen3_5_set_source_lang_weights was not called before forward");
+        require_source_lang_prefill_profile(
+            "planar language source forward", seq_len,
+            /*require_gdn=*/true);
+    }
     gdn_states_  = &gdn_states;
     conv_states_ = &conv_states;
     fast_replay_active_ = fast_replay_enabled_ && seq_len > 1;
@@ -1019,19 +1033,42 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
 
     // input DMA + input_layernorm are done by build_layer_subgraph; the normed input is
     // in "input_norm", h_in stays in residual1 (for the all_reduce residual).
-    // Phase 2: QKV linear (col-partition over tp cores)
-    launch_linear(
-        addr(0, "input_norm"), lw.q_w, addr(0, "q"), seq_len, nq * hd, h, 1, tp);
-    launch_linear(
-        addr(0, "input_norm"), lw.k_w, addr(0, "k"), seq_len, nkv * hd, h, 1, tp);
-    launch_linear(
-        addr(0, "input_norm"), lw.v_w, addr(0, "v"), seq_len, nkv * hd, h, 1, tp);
-    // Gated-attention gate projection. Compute here while "input_norm" still
-    // holds the Phase-1 input RMSNorm output (Phase 3 k_norm overwrites it).
-    // Applied as sigmoid(gate) ⊙ attn_out after SDPA (Qwen3.5 attn_output_gate).
-    launch_linear(
-        addr(0, "input_norm"), lw.attn_gate_w, addr(0, "attn_gate"),
-        seq_len, nq * hd, h, 1, tp);
+    // Phase 2: QKV linear (col-partition over tp cores). The source candidate
+    // writes four independent planar outputs directly into the established
+    // buffers; decode and action retain the reference path.
+    const bool source_qkv =
+        qwen35_lang_packed_source::selected(rpu_source_ops::LangOp::Qkv)
+        && !action_mode_ && seq_len > 1;
+    if (source_qkv) {
+        require_source_lang_prefill_profile("lang_qkv", seq_len,
+                                            /*require_gdn=*/false);
+        TORCH_CHECK(source_lang_weights_set_ && lw.source_qkv_w.defined(),
+                    "lang_qkv selected but source weights were not installed");
+#ifdef RPU_HAS_SOURCE_LANG_PLANAR
+        qwen35_lang_packed_source::gemm(
+            qwen35_lang_packed_source::abi::Entry::LangQkv,
+            addr(0, "input_norm"),
+            {addr(0, "q"), addr(0, "attn_gate"), addr(0, "k"),
+             addr(0, "v"), 0, 0},
+            static_cast<std::uint32_t>(seq_len), lw.source_qkv_w);
+#else
+        TORCH_CHECK(false,
+                    "lang_qkv requires an ABI-7 planar language GEMM build");
+#endif
+    } else {
+        launch_linear(
+            addr(0, "input_norm"), lw.q_w, addr(0, "q"), seq_len, nq * hd, h, 1, tp);
+        launch_linear(
+            addr(0, "input_norm"), lw.k_w, addr(0, "k"), seq_len, nkv * hd, h, 1, tp);
+        launch_linear(
+            addr(0, "input_norm"), lw.v_w, addr(0, "v"), seq_len, nkv * hd, h, 1, tp);
+        // Gated-attention gate projection. Compute here while "input_norm" still
+        // holds the Phase-1 input RMSNorm output (Phase 3 k_norm overwrites it).
+        // Applied as sigmoid(gate) ⊙ attn_out after SDPA.
+        launch_linear(
+            addr(0, "input_norm"), lw.attn_gate_w, addr(0, "attn_gate"),
+            seq_len, nq * hd, h, 1, tp);
+    }
 
     // Phase 3: QK RMSNorm + RoPE. M-RoPE (interleaved) + partial rotary when
     // has_mrope_ (Qwen3.5); the 1D RoPE branch stays for non-mrope models.
@@ -1265,12 +1302,34 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
 
     // ── in_proj: q/k/v/z col-parallel + N_bg-padded b/a. input_layernorm is at the layer
     //    level → "input_norm"; decode writes its own buffers, prefill the conv xpad region. ──
-    launch_linear(D("input_norm"), lw.gdn_q_w,    q_out, L, key_dim,   hidden, 1, nc);
-    launch_linear(D("input_norm"), lw.gdn_k_w,    k_out, L, key_dim,   hidden, 1, nc);
-    launch_linear(D("input_norm"), lw.gdn_v_w,    v_out, L, value_dim, hidden, 1, nc);
-    launch_linear(D("input_norm"), lw.gdn_in_z_w, z_out, L, value_dim, hidden, 1, nc);
-    launch_linear(D("input_norm"), lw.gdn_b_bg_w, b_out, L, N_bg, hidden, 1, nc);
-    launch_linear(D("input_norm"), lw.gdn_a_bg_w, a_out, L, N_bg, hidden, 1, nc);
+    const bool source_qkv_zba =
+        qwen35_lang_packed_source::selected(rpu_source_ops::LangOp::QkvZba)
+        && !action_mode_ && !decode;
+    if (source_qkv_zba) {
+        require_source_lang_prefill_profile("lang_qkv_zba", L,
+                                            /*require_gdn=*/true);
+        TORCH_CHECK(source_lang_weights_set_ && lw.source_qkv_zba_w.defined(),
+                    "lang_qkv_zba selected but source weights were not installed");
+#ifdef RPU_HAS_SOURCE_LANG_PLANAR
+        qwen35_lang_packed_source::gemm(
+            qwen35_lang_packed_source::abi::Entry::LangQkvZba,
+            D("input_norm"),
+            {q_out, k_out, v_out, z_out, b_out, a_out},
+            static_cast<std::uint32_t>(L), lw.source_qkv_zba_w);
+#else
+        TORCH_CHECK(false,
+                    "lang_qkv_zba requires an ABI-7 planar language GEMM build");
+#endif
+    } else {
+        // Decode deliberately retains the reference projections: the source
+        // ABI admits only physical prefill buckets M=64..384.
+        launch_linear(D("input_norm"), lw.gdn_q_w,    q_out, L, key_dim,   hidden, 1, nc);
+        launch_linear(D("input_norm"), lw.gdn_k_w,    k_out, L, key_dim,   hidden, 1, nc);
+        launch_linear(D("input_norm"), lw.gdn_v_w,    v_out, L, value_dim, hidden, 1, nc);
+        launch_linear(D("input_norm"), lw.gdn_in_z_w, z_out, L, value_dim, hidden, 1, nc);
+        launch_linear(D("input_norm"), lw.gdn_b_bg_w, b_out, L, N_bg, hidden, 1, nc);
+        launch_linear(D("input_norm"), lw.gdn_a_bg_w, a_out, L, N_bg, hidden, 1, nc);
+    }
 
     // ── Divergent token mixer: decode = recurrent single step / prefill = chunked delta-rule.
     //    Both converge on the shared phase-6 tail below. ──
@@ -1716,16 +1775,70 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
         emit_wall_mlp_pipeline(lw.gate_w, lw.up_w, lw.down_w, chunk);
     } else if (qwen35_lang_source::base_enabled(action_mode_) &&
                qwen35_lang_source::prefill_rows(seq_len)) {
-        emit_lang_mlp_pipeline(lw.gate_w, lw.up_w, lw.down_w, seq_len);
+        const bool source_gateup =
+            qwen35_lang_packed_source::selected(
+                rpu_source_ops::LangOp::GateUp);
+        if (!source_gateup) {
+            emit_lang_mlp_pipeline(
+                lw.gate_w, lw.up_w, lw.down_w, seq_len);
+        } else {
+            require_source_lang_prefill_profile(
+                "lang_gateup", seq_len, /*require_gdn=*/false);
+            TORCH_CHECK(
+                source_lang_weights_set_ && lw.source_gateup_w.defined(),
+                "lang_gateup selected but source weights were not installed");
+#ifdef RPU_HAS_SOURCE_LANG_PLANAR
+            qwen35_lang_packed_source::gemm(
+                qwen35_lang_packed_source::abi::Entry::LangGateUp,
+                addr(0, "residual1"),
+                {addr(0, "gate"), addr(0, "up"), 0, 0, 0, 0},
+                static_cast<std::uint32_t>(seq_len), lw.source_gateup_w);
+#else
+            TORCH_CHECK(
+                false,
+                "lang_gateup requires an ABI-7 planar language GEMM build");
+#endif
+            const int64_t local_elements =
+                seq_len * (intermediate_size() / NUM_CORES);
+            const bool source_silu = use_silu_ &&
+                qwen35_lang_source::silu_selected(seq_len, action_mode_);
+            if (use_silu_ && !source_silu) {
+                rpu_launch_eltwise_unary_spm_kernel(
+                    addr(0, "gate"), addr(0, "gate"), local_elements,
+                    ValuOpType::SILU);
+            }
+            if (source_silu) {
+                TORCH_CHECK(
+                    qwen35_lang_source::silu_mul(
+                        addr(0, "gate"), addr(0, "up"), addr(0, "gate"),
+                        local_elements, seq_len, NUM_CORES, action_mode_),
+                    "selected Wall language SiLU-mul profile did not dispatch");
+            } else {
+                rpu_launch_eltwise_binary_spm_kernel(
+                    addr(0, "gate"), addr(0, "up"), addr(0, "gate"),
+                    local_elements, ValuOpType::MUL, c10::Half(1.0),
+                    NUM_CORES);
+            }
+            launch_linear(
+                addr(0, "gate"), lw.down_w, addr(0, "down"),
+                seq_len, h, intermediate_size(),
+                /*partition=*/0, NUM_CORES);
+            qwen35_lang_source::all_reduce(
+                addr(0, "down"), addr(0, "residual2"),
+                addr(0, "residual1"), seq_len, h,
+                NUM_CORES, NUM_CORES, action_mode_);
+        }
     } else {
-        emit_mlp_pipeline(lw.gate_w, lw.up_w, lw.down_w, seq_len,
-                          use_silu_ ? ActivationKind::SILU : ActivationKind::NONE,
-                          {}, {}, {},
-                          /*gate_nvfp4_ts_addr=*/0,
-                          /*up_nvfp4_ts_addr=*/0,
-                          /*down_nvfp4_ts_addr=*/0,
-                          /*nvfp4_layer_id=*/0,
-                          /*acc32=*/linear_acc32_);
+        // Decode and action retain the established reference MLP path.
+        emit_mlp_pipeline(
+            lw.gate_w, lw.up_w, lw.down_w, seq_len,
+            use_silu_ ? ActivationKind::SILU : ActivationKind::NONE,
+            {}, {}, {},
+            /*gate_nvfp4_ts_addr=*/0,
+            /*up_nvfp4_ts_addr=*/0,
+            /*down_nvfp4_ts_addr=*/0,
+            /*nvfp4_layer_id=*/0,
+            /*acc32=*/linear_acc32_);
     }
     if (action_mode_ && !wall_action_mode_) {
         apply_adaptive_residual_gate(
@@ -2054,7 +2167,17 @@ int64_t Qwen3_5Model::subclass_layout_hash() const {
     const int64_t io_hash = action_input_w_.defined()
         ? (action_dim_pad_ << 16) ^ (action_len_ << 2) ^ int64_t(wall_action_mode_) ^ 2
         : int64_t(wall_action_mode_);
-    return io_hash ^ (action_prefix_mask_.defined() ? (int64_t(1) << 40) : 0);
+    int64_t hash = detail::layout_mix(
+        io_hash,
+        action_prefix_mask_.defined() ? (int64_t(1) << 40) : 0);
+    // The selection changes the emitted graph even when tensor geometry is
+    // identical. It is process-immutable but still belongs in the layout key
+    // so a model cannot reuse a reference plan as a source plan.
+    hash = detail::layout_mix(
+        hash,
+        static_cast<int64_t>(
+            rpu_source_ops::configuration().lang_ops.mask));
+    return hash;
 }
 
 ModelStaticConfig Qwen3_5Model::static_config() {
@@ -2171,6 +2294,122 @@ void Qwen3_5Model::set_prefill_rope(const at::Tensor& cos, const at::Tensor& sin
 }
 
 // ═══════════════════════════ SETUP (weights) ═══════════════════════════════
+
+void Qwen3_5Model::require_source_lang_prefill_profile(
+    const char* operation, int64_t rows, bool require_gdn) const {
+    TORCH_CHECK(!action_mode_ && rows >= 64 && rows <= 384 && rows % 64 == 0,
+                operation,
+                " supports only base prefill physical buckets 64..384");
+    TORCH_CHECK(num_layers() == 24 && hidden_size() == 2048
+                    && intermediate_size() == 6144
+                    && num_q_heads() == 8 && num_kv_heads() == 8
+                    && head_dim() == 256 && attn_tp() == 8,
+                operation,
+                " supports only Wall Qwen3.5 base TP8 H2048/I6144, "
+                "Q8/effective-KV8/D256");
+    TORCH_CHECK(layer_is_full_.size() == 24,
+                operation, " requires 24 layer-type entries");
+    for (int64_t i = 0; i < 24; ++i) {
+        const bool expected_full = ((i + 1) % 4) == 0;
+        TORCH_CHECK(static_cast<bool>(layer_is_full_[i]) == expected_full,
+                    operation, " requires full attention at layers "
+                    "3,7,11,15,19,23; mismatch at layer ", i);
+    }
+    if (require_gdn) {
+        TORCH_CHECK(has_gdn_ && gdn_nvh_ == 16 && gdn_dk_ == 128
+                        && gdn_dv_ == 128 && gdn_conv_dim_ == 6144
+                        && gdn_kc_ == 4,
+                    operation,
+                    " requires Wall GDN H16/Dk128/Dv128/conv6144/K4");
+    }
+}
+
+void Qwen3_5Model::set_source_lang_weights(
+    at::TensorList source_qkv_list,
+    at::TensorList source_qkv_zba_list,
+    at::TensorList source_gateup_list) {
+    TORCH_CHECK(num_layers() > 0 && !layer_weights_.empty(),
+                "qwen3_5_set_source_lang_weights requires set_weights first");
+    TORCH_CHECK(get_last_resolved_chunk_size() == 0,
+                "qwen3_5_set_source_lang_weights must run before first forward");
+    TORCH_CHECK(!source_lang_weights_set_,
+                "qwen3_5_set_source_lang_weights may only be called once");
+
+    const bool want_qkv = qwen35_lang_packed_source::selected(
+        rpu_source_ops::LangOp::Qkv);
+    const bool want_zba = qwen35_lang_packed_source::selected(
+        rpu_source_ops::LangOp::QkvZba);
+    const bool want_gateup = qwen35_lang_packed_source::selected(
+        rpu_source_ops::LangOp::GateUp);
+    TORCH_CHECK(want_qkv || want_zba || want_gateup,
+                "qwen3_5_set_source_lang_weights called without a planar "
+                "language source selection");
+#ifndef RPU_HAS_SOURCE_LANG_PLANAR
+    TORCH_CHECK(false,
+                "planar language source weights require an ABI-7 rpu_ops build");
+#endif
+
+    require_source_lang_prefill_profile(
+        "qwen3_5_set_source_lang_weights", 64, /*require_gdn=*/true);
+    const int64_t N = num_layers();
+    const auto check_list = [N](at::TensorList list, const char* name) {
+        TORCH_CHECK(static_cast<int64_t>(list.size()) == N,
+                    "qwen3_5_set_source_lang_weights: ", name,
+                    " must have ", N, " entries, got ", list.size());
+    };
+    check_list(source_qkv_list, "source_qkv_list");
+    check_list(source_qkv_zba_list, "source_qkv_zba_list");
+    check_list(source_gateup_list, "source_gateup_list");
+
+    const auto store = [](const at::Tensor& tensor, const char* name,
+                          int64_t layer, int64_t rows,
+                          int64_t cols) -> at::Tensor {
+        TORCH_CHECK(tensor.defined() && tensor.numel() > 0
+                        && tensor.device().type() == at::kPrivateUse1
+                        && tensor.scalar_type() == at::kHalf
+                        && tensor.is_contiguous(),
+                    "qwen3_5_set_source_lang_weights: ", name, "[", layer,
+                    "] must be a contiguous FP16 RPU tensor");
+        TORCH_CHECK(tensor.dim() == 2 && tensor.size(0) == rows
+                        && tensor.size(1) == cols,
+                    "qwen3_5_set_source_lang_weights: ", name, "[", layer,
+                    "] must have shape [", rows, ",", cols, "], got ",
+                    tensor.sizes());
+        return keep_256b_aligned_rpu_copy(tensor, name);
+    };
+    const auto require_empty = [](const at::Tensor& tensor,
+                                  const char* name, int64_t layer) {
+        TORCH_CHECK(!tensor.defined() || tensor.numel() == 0,
+                    "qwen3_5_set_source_lang_weights: ", name, "[", layer,
+                    "] must be empty for this layer/selection");
+    };
+
+    for (int64_t i = 0; i < N; ++i) {
+        auto& lw = layer_weights_[i];
+        if (want_qkv && layer_is_full_[i]) {
+            lw.source_qkv_w = store(source_qkv_list[i], "source_qkv", i,
+                                    8 * 1024, 2048);
+        } else {
+            require_empty(source_qkv_list[i], "source_qkv", i);
+        }
+        if (want_zba && !layer_is_full_[i]) {
+            lw.source_qkv_zba_w = store(
+                source_qkv_zba_list[i], "source_qkv_zba", i,
+                8 * 1056, 2048);
+        } else {
+            require_empty(source_qkv_zba_list[i], "source_qkv_zba", i);
+        }
+        if (want_gateup) {
+            lw.source_gateup_w = store(
+                source_gateup_list[i], "source_gateup", i,
+                8 * 1536, 2048);
+        } else {
+            require_empty(source_gateup_list[i], "source_gateup", i);
+        }
+    }
+    source_lang_weights_set_ = true;
+    invalidate_model_state();  // Must remain the last statement.
+}
 
 // ── set_weights: store full-layer weights; GDN slots stay empty ──────────────
 void Qwen3_5Model::set_weights(
@@ -2307,6 +2546,7 @@ void Qwen3_5Model::set_weights(
     action_euler_scale_pinned_ = false;
     action_prefix_lens_.clear();
     action_prefix_mask_ = at::Tensor();
+    source_lang_weights_set_ = false;
     layer_weights_.assign(N, LayerWeights{});
     for (int64_t i = 0; i < N; ++i) {
         auto& lw = layer_weights_[i];
@@ -2505,6 +2745,16 @@ void rpu_qwen3_5_set_weights(
                    gdn_in_z, gdn_out, gdn_A_log, gdn_dt_bias, gdn_norm,
                    gdn_nvh, gdn_dk, gdn_dv, gdn_conv_dim, gdn_conv_kernel,
                    gdn_q, gdn_k, gdn_v, gdn_cq, gdn_ck, gdn_cv, gdn_b_bg, gdn_a_bg);
+}
+
+void rpu_qwen3_5_set_source_lang_weights(
+    int64_t handle,
+    at::TensorList source_qkv,
+    at::TensorList source_qkv_zba,
+    at::TensorList source_gateup) {
+    Qwen3_5Registry::get(handle, "rpu_qwen3_5_set_source_lang_weights")
+        ->set_source_lang_weights(
+            source_qkv, source_qkv_zba, source_gateup);
 }
 
 void rpu_qwen3_5_set_prefill_rope(int64_t handle, const at::Tensor& cos, const at::Tensor& sin) {

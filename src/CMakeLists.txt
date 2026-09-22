@@ -167,6 +167,7 @@ if(TARGET rpu_ops::rpu_ops)
     unset(RPU_OPS_HAS_EMBEDDING_FEATURES CACHE)
     unset(RPU_OPS_HAS_CAUSAL_CACHE_FEATURES CACHE)
     unset(RPU_OPS_HAS_LANG_FEATURES CACHE)
+    unset(RPU_OPS_HAS_LANG_PLANAR_GEMM CACHE)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/attention_abi.hpp>
 #include <rpu_ops/vision_projection.hpp>
@@ -220,6 +221,18 @@ int main() {
   auto resident = &rpu_ops::abi::causal_sdpa_prefix_spm;
   return rpu_ops::abi::name(entries[0]) && conv && cache && resident ? 0 : 1;
 }" RPU_OPS_HAS_LANG_FEATURES)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+#include <array>
+int main() {
+  rpu_ops::abi::LangGemmArgs args{};
+  args.entry = rpu_ops::abi::Entry::LangQkv;
+  args.dst = {0x200000, 0x230000, 0x260000, 0x290000, 0, 0};
+  args.src = 0;
+  args.rows = 64;
+  args.weight_ddr_bytes = 0x100000;
+  const auto plan = rpu_ops::abi::lang_gemm(args);
+  return plan.register_count == 13 && plan.cores == 8 ? 0 : 1;
+}" RPU_OPS_HAS_LANG_PLANAR_GEMM)
     cmake_pop_check_state()
     if(RPU_OPS_HAS_VISION_FEATURES)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_VISION=1)
@@ -236,6 +249,10 @@ int main() {
     if(RPU_OPS_HAS_LANG_FEATURES)
         target_compile_definitions(rpu_backend PRIVATE
             RPU_HAS_SOURCE_LANG=1 RPU_OPS_HAS_RMSNORM=1)
+    endif()
+    if(RPU_OPS_HAS_LANG_PLANAR_GEMM)
+        target_compile_definitions(rpu_backend PRIVATE
+            RPU_HAS_SOURCE_LANG_PLANAR=1)
     endif()
 endif()
 option(RPU_BUILD_SOURCE_OPS_GRAPH_TEST "Include the board-only source-library Graph test hook" OFF)

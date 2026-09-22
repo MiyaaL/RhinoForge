@@ -34,6 +34,13 @@ PYBIND11_MODULE(rpu_backend, m) {
     return rpu_source_ops::lang_selected(
         rpu_source_ops::configuration().lang_ops, selector);
   });
+  m.def("_source_lang_planar_available", []() {
+#ifdef RPU_HAS_SOURCE_LANG_PLANAR
+    return true;
+#else
+    return false;
+#endif
+  });
   m.def("rpu_runtime_is_available", &rpu_runtime_is_available,
         "Return whether the initialized backend can access required device nodes");
 

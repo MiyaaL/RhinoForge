@@ -396,6 +396,13 @@ void KernelCache::initialize() {
     TORCH_CHECK(!source.lang,
                 "RPU_SOURCE_OPS=lang requires a Wall Qwen3.5 language-capable rpu_ops SDK and a rebuilt RhinoForge");
 #endif
+#ifndef RPU_HAS_SOURCE_LANG_PLANAR
+    TORCH_CHECK(!lang_selected(rpu_source_ops::LangOp::Qkv) &&
+                    !lang_selected(rpu_source_ops::LangOp::QkvZba) &&
+                    !lang_selected(rpu_source_ops::LangOp::GateUp),
+                "qkv,qkv_zba,gateup source selection requires the ABI-7 "
+                "planar language GEMM SDK and a rebuilt RhinoForge");
+#endif
 #endif
 
     const auto& available = kernel_manifest_names(KERNEL_LIB_PATH());

@@ -370,6 +370,7 @@ def load_cpp_extension(
                 "_source_lang_selection",
                 "_source_lang_selection_mask",
                 "_source_lang_selected",
+                "_source_lang_planar_available",
             }:
                 setattr(cpp_ext, name, getattr(extension, name))
     if source_ops_identity is not None:
