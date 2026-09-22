@@ -204,6 +204,7 @@ if(RPU_BUILD_SOURCE_OPS_GRAPH_TEST)
     endif()
     target_sources(rpu_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/source_ops_graph_smoke.cpp")
     target_sources(rpu_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/source_rmsnorm_graph_smoke.cpp")
+    target_sources(rpu_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/source_action_prefix_graph_smoke.cpp")
 endif()
 target_include_directories(rpu_backend PRIVATE
     ${TORCH_INCLUDE_DIRS}

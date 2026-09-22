@@ -83,6 +83,7 @@ def test_native_mask_shape_and_layout_are_stable_and_update_outside_capture():
 def test_old_native_without_bucket_abi_is_rejected(monkeypatch):
     import rpu_backend
     from types import SimpleNamespace
+    monkeypatch.setenv("RPU_SOURCE_OPS", "")
     monkeypatch.setattr(rpu_backend, "_cpp_ext", SimpleNamespace(graph_single_segment_abi=1))
     monkeypatch.setattr(torch.ops.rpu, "qwen3_5_wall_action_loop", object(), raising=False)
     # Supply an operator namespace that really lacks the new entry.
@@ -170,6 +171,7 @@ def test_source_prefix_failure_does_not_commit_state(monkeypatch):
         action_v_caches=destination_v,
         action_prefix_lens=[7] * 24,
         action_prefix_len=7,
+        action_prefix_bucket=7,
     )
     prefix_cache = SimpleNamespace(
         position=299, k_caches=source_k, v_caches=source_v
@@ -185,6 +187,187 @@ def test_source_prefix_failure_does_not_commit_state(monkeypatch):
         action._copy_physical_prefix(state, prefix_cache, 299, 320)
     assert state.action_prefix_lens == [7] * 24
     assert state.action_prefix_len == 7
+    assert state.action_prefix_bucket == 7
+
+
+def test_source_prefix_is_first_node_of_one_graph_build_and_replay(monkeypatch):
+    import contextlib
+    from types import SimpleNamespace
+    import rpu_backend
+
+    class Physical:
+        device = SimpleNamespace(type="rpu")
+        dtype = torch.float16
+        ndim = 7
+        shape = (1, 26, 1, 16, 8, 16, 16)
+
+        def __init__(self, address):
+            self._address = address
+
+        def data_ptr(self):
+            return self._address
+
+    events = []
+
+    class Cache:
+        def __init__(self):
+            self.counts = {}
+
+        def lookup(self, signature):
+            return self.counts.get(signature)
+
+        def is_frozen(self):
+            return False
+
+        def size(self):
+            return len(self.counts)
+
+        def clear(self):
+            pytest.fail("same-bucket replay must not clear the cache")
+
+        @contextlib.contextmanager
+        def capture(self, signature):
+            events.append("enter")
+            self.counts[signature] = self.counts.get(signature, 0) + 1
+            yield
+            events.append("exit")
+
+    source_k = [Physical(0x100000 + i * 0x10000) for i in range(24)]
+    source_v = [Physical(0x300000 + i * 0x10000) for i in range(24)]
+    destination_k = [Physical(0x500000 + i * 0x10000) for i in range(24)]
+    destination_v = [Physical(0x700000 + i * 0x10000) for i in range(24)]
+    cache = Cache()
+    state = SimpleNamespace(
+        action_one_graph=True,
+        action_prefix_source=True,
+        action_graph_cache=cache,
+        handle=1,
+        action_k_caches=destination_k,
+        action_v_caches=destination_v,
+        action_prefix_lens=[0] * 24,
+        action_prefix_len=None,
+        action_prefix_bucket=None,
+    )
+    expert = SimpleNamespace(
+        _wall_qwen35_action_ready=True,
+        training=False,
+        _rpu_qwen3_5=state,
+    )
+    prefix_cache = SimpleNamespace(
+        position=299, k_caches=source_k, v_caches=source_v
+    )
+
+    monkeypatch.setattr(
+        rpu_backend.graph,
+        "GraphSignature",
+        lambda **kwargs: tuple(kwargs["shapes"]),
+    )
+    original_to = torch.Tensor.to
+    monkeypatch.setattr(
+        torch.Tensor,
+        "to",
+        lambda tensor, *args, **kwargs: (
+            tensor.clone()
+            if args and args[0] == "rpu"
+            else original_to(tensor, *args, **kwargs)
+        ),
+    )
+    monkeypatch.setattr(action, "_ensure_action_rope", lambda *_args: None)
+    monkeypatch.setattr(
+        action, "_wall_loop_modulation", lambda _expert: torch.zeros(1)
+    )
+    monkeypatch.setattr(
+        action,
+        "_copy_physical_prefix",
+        lambda *_args, **_kwargs: pytest.fail(
+            "optimized source prefix must execute inside capture"
+        ),
+    )
+    monkeypatch.setattr(
+        torch.ops.rpu,
+        "qwen3_5_set_wall_action_prefix_bucket",
+        lambda *_args: None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.rpu,
+        "qwen3_5_copy_physical_prefix",
+        lambda *_args: events.append("prefix"),
+        raising=False,
+    )
+    original_commit = action._commit_physical_prefix
+    monkeypatch.setattr(
+        action,
+        "_commit_physical_prefix",
+        lambda state, plan: (
+            events.append("commit"), original_commit(state, plan)
+        )[1],
+    )
+
+    def native(_handle, packed, _keep, _padding, output, *_args):
+        events.append("action")
+        return output.copy_(packed)
+
+    monkeypatch.setattr(
+        torch.ops.rpu, "qwen3_5_wall_action_loop", native, raising=False
+    )
+    kwargs = dict(
+        action=torch.zeros(1, 32, 26),
+        dof_mask=torch.ones(26),
+        padding_velocity=torch.zeros(1, 32, 26),
+        position_ids=torch.arange(32),
+        prefix_cache=prefix_cache,
+        prefix_len=299,
+    )
+    first = action.run_wall_qwen35_action_loop(expert, **kwargs)
+    second = action.run_wall_qwen35_action_loop(expert, **kwargs)
+
+    assert first.eq(0).all() and second.eq(0).all()
+    assert events == [
+        "prefix", "action",  # cold persistent-state prime
+        "enter", "prefix", "action", "exit", "commit",  # BUILD
+        "enter", "prefix", "action", "exit", "commit",  # REPLAY
+    ]
+    assert state.action_prefix_len == 299
+    assert all(state.action_prefix_lens[i] == 320 for i in action._FULL_LAYERS)
+
+
+def test_source_prefix_requires_graph_submit_before_state_commit():
+    source = inspect.getsource(action.run_wall_qwen35_action_loop)
+    assert source.index("with cache.capture(signature)") < source.index(
+        "_commit_physical_prefix(state, prefix_plan)"
+    )
+    decoder = inspect.getsource(action.run_wall_qwen35_action)
+    assert decoder.index("with state.action_graph_cache.capture(signature)") < (
+        decoder.index("_commit_physical_prefix(state, prefix_plan)")
+    )
+
+
+def test_source_prefix_graph_requires_dedicated_native_abi(monkeypatch):
+    import rpu_backend
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("RPU_SOURCE_OPS", "action_prefix")
+    monkeypatch.setattr(
+        rpu_backend,
+        "_cpp_ext",
+        SimpleNamespace(
+            graph_single_segment_abi=1,
+            _source_action_prefix_enabled=lambda: True,
+        ),
+    )
+    monkeypatch.setattr(
+        torch.ops,
+        "rpu",
+        SimpleNamespace(
+            qwen3_5_wall_action_loop=object(),
+            qwen3_5_set_wall_action_prefix_bucket=object(),
+            qwen3_5_copy_physical_prefix=object(),
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="Graph-integrated prefix replay ABI 1"):
+        action.require_wall_fp16_loop_runtime()
 
 
 def test_physical_prefix_requires_action_suffix_capacity():

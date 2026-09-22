@@ -37,13 +37,16 @@ kernel 名称。
 `vision`、`action_prefix`、`embedding` 中显式选择源码实现，未选择时默认仍使用
 reference，完整 reference 资产及 manifest 始终必需。源码 Program 使用独立缓存名称，
 并沿用框架原有 Graph 记录、持有、克隆和重放路径；库不拥有队列、张量或模型状态。
-选择在进程内固定，切换实现后应使用新进程。
+选择在进程内固定，切换实现后应使用新进程。显式 `RPU_SOURCE_OPS`（包括空值）始终
+优先；对链接了 source SDK 的构建，若显式设置 `WALL_QWEN35_OPT=1` 且未设置
+`RPU_SOURCE_OPS`，bootstrap 只会默认选择 `action_prefix`。两者都未设置的通用导入
+仍不启用 source 算子。已安装 SDK 可通过 `rpu_ops.get_prefix()` 自动发现。
 
 `gelu`、`layernorm` 只替换符合约束的单核 FP16 SPM 调用；LayerNorm 不含 fused skip，
 且输入数值须符合算子库约定。`rmsnorm` 是仅供诊断的八核候选，不支持的调用直接报错，
 避免稳定性测试静默混用 reference。`vision`、`action_prefix`、`embedding` 也要求 ABI 6；
-其中不支持的 source profile 会在 launch 前失败。所有这些 opt-in 都不扩展模型支持范围，
-精度、生命周期和性能门槛通过前也不会改变默认选择。
+其中不支持的 source profile 会在 launch 前失败。所有这些 source 路径都不扩展模型
+支持范围；本地产物和 receipt 仍仅供诊断且不具备发布资格。
 
 `RPU_SOURCE_OPS=vision` 选择有界 Wall Qwen3.5 FP16 Vision tower 的完整源码路径：
 八核、hidden 1024、merger 输出 2048，单帧偶数图像网格不超过 14x14，三个图像可在
@@ -57,11 +60,13 @@ table 和独立 merger LayerNorm output。复现方法及 release 边界见
 [Vision source 验证](vision_source_integration.md)。
 
 `RPU_SOURCE_OPS=action_prefix` 只替换 Wall Action 的请求前缀准备：ABI 6
-`copy_physical_prefix_f16` 用一次同步八核 launch 搬运六层 K/V physical cache，并将
-64-row bucket 尾部写零；该操作在 retained Action Graph 之外执行。Action denoise/decoder
-仍由现有 `qwen3_5_wall_action_loop`、`qwen3_5_action_forward` 路径管理 Graph、RoPE、
-cache 和 FP16 Euler 流程。当前联合 profile 尚未准入，因此同一进程不能同时选择
-`vision` 与 `action_prefix`。
+`copy_physical_prefix_f16` 搬运六层 K/V physical cache，并将 64-row bucket 尾部写零。
+在 one-Graph Wall preset 中，它是 retained Action Graph 的第一个节点；每次 REPLAY 都会
+先重发 source/destination 地址和真实 prefix 长度，再跳过稳定的模型后缀，因此同地址换
+内容和地址迁移都与消费者保持有序。Action denoise/decoder 仍由现有
+`qwen3_5_wall_action_loop`、`qwen3_5_action_forward` 路径管理 Graph、RoPE、cache 和
+FP16 Euler 流程。该 source 路径不修改 combined `.ref/.kernels`，也不具备发布资格。
+当前联合 profile 尚未准入，因此同一进程不能同时选择 `vision` 与 `action_prefix`。
 
 Wall 私有 prefill assembly 在 Graph capture 外调用
 `rpu::gather_embedding_padded(vocab, ids, valid_rows, output_rows)`。它只接受准确的

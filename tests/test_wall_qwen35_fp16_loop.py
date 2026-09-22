@@ -100,6 +100,7 @@ def test_native_loop_preserves_wall_rounding_and_persistent_state():
 
 def test_old_native_extension_rejected_before_install(monkeypatch):
     import rpu_backend
+    monkeypatch.setenv("RPU_SOURCE_OPS", "")
     monkeypatch.setattr(rpu_backend, "_cpp_ext", SimpleNamespace(), raising=False)
     with pytest.raises(RuntimeError, match="rebuilt Python/native"):
         wall.require_wall_fp16_loop_runtime()
@@ -117,6 +118,7 @@ def test_public_switch_and_removed_action_mode_fail_early(monkeypatch):
 
 def test_sdk_budget_guard_rejects_before_install(monkeypatch):
     import rpu_backend
+    monkeypatch.setenv("RPU_SOURCE_OPS", "")
     monkeypatch.setattr(rpu_backend, "_cpp_ext", SimpleNamespace(graph_single_segment_abi=1), raising=False)
     monkeypatch.setattr(torch.ops.rpu, "qwen3_5_wall_action_loop", object(), raising=False)
     monkeypatch.setattr(torch.ops.rpu, "qwen3_5_set_wall_action_prefix_bucket", object(), raising=False)

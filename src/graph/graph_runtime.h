@@ -1201,7 +1201,9 @@ public:
 
     // Fast replay:begin(sig) 已进入 REPLAYING 后跳过 op stream,直接把
     // cursor_ 推到 nodes_.size(),让 end() 进入 execute_graph_for_replaying。
-    // 适用于输入/输出 buffer 跨 replay 稳定且寄存器无需重写的路径。
+    // 适用于输入/输出 buffer 跨 replay 稳定，或调用方先重放一个前缀节点
+    // 以刷新其 mutable regs、再跳过剩余稳定 op stream 的路径。后者会把
+    // op_stream_fully_skipped_ 保持为 false，确保 end() 仍同步新寄存器。
     //
     // 调用方契约:
     //   - begin(sig) 已成功进入 REPLAYING(state_ == REPLAYING)。
@@ -2028,10 +2030,11 @@ private:
     size_t post_fn_cursor_ = 0;
     bool has_post_fn_cursor_ = false;
 
-    // Set by skip_op_stream_for_fast_replay (the FULL op-stream skip, no post_fn
-    // re-emit) → this replay emitted NO kernel set_regs, so the kd_buf params are
-    // unchanged from BUILD/last-sync and sync_mutable_params() is redundant work
-    // because it scans every recorded kernel.
+    // Set by skip_op_stream_for_fast_replay only when the skip starts at cursor
+    // zero (the FULL op-stream skip, no graph-prefix producer and no post_fn
+    // re-emit). Then this replay emitted NO kernel set_regs, so the kd_buf params
+    // are unchanged from BUILD/last-sync and sync_mutable_params() is redundant
+    // work because it scans every recorded kernel.
     // Consumed + reset per replay in execute_graph_for_replaying. NOT set by
     // skip_layer_body_for_fast_replay (post_fn re-emits → set_regs possible).
     bool op_stream_fully_skipped_ = false;

@@ -1047,6 +1047,13 @@ def require_wall_fp16_loop_runtime() -> None:
         raise RuntimeError(
             "RPU_SOURCE_OPS=action_prefix requires the native physical-prefix op"
         )
+    if source_action_prefix and getattr(
+        getattr(rpu_backend, "_cpp_ext", None), "action_prefix_graph_abi", 0
+    ) != 1:
+        raise RuntimeError(
+            "RPU_SOURCE_OPS=action_prefix requires a rebuilt RhinoForge with "
+            "Graph-integrated prefix replay ABI 1"
+        )
     for name, default, minimum, maximum in (
         ("LKN_MAX_BATCH_ENTRIES", 65536, 65536, 4194304),
         ("LKN_KD_BUF_MB", 8, 8, 256),
@@ -1147,14 +1154,29 @@ def run_wall_qwen35_action_loop(
             raise RuntimeError(f"Wall action GraphCache READY miss for prefix extent {bucket_len}")
         if not state.action_one_graph and cache.size():
             cache.clear()
-    prefix_lens = _copy_physical_prefix(state, prefix_cache, int(prefix_len), bucket_len)
+    graph_prefix = bool(
+        state.action_one_graph and getattr(state, "action_prefix_source", False)
+    )
+    prefix_plan = (
+        _prepare_physical_prefix(
+            state, prefix_cache, int(prefix_len), bucket_len
+        )
+        if graph_prefix
+        else None
+    )
+    prefix_lens = (
+        list(prefix_plan.prefix_lens)
+        if prefix_plan is not None
+        else _copy_physical_prefix(
+            state, prefix_cache, int(prefix_len), bucket_len
+        )
+    )
     if state.action_one_graph:
         # This setter uploads to a model-owned, per-bucket stable DDR slot.
         # It runs even on fast REPLAY (which skips the native layer builder).
         torch.ops.rpu.qwen3_5_set_wall_action_prefix_bucket(
             state.handle, int(prefix_len), bucket_len,
         )
-    state.action_prefix_bucket = bucket_len
     _ensure_action_rope(state, positions)
     modulation = _wall_loop_modulation(expert)
     packed, keep, padding = (t.to("rpu") for t in (packed, keep, padding))
@@ -1166,6 +1188,8 @@ def run_wall_qwen35_action_loop(
         output = torch.empty_like(packed)
 
         def forward():
+            if prefix_plan is not None:
+                _execute_physical_prefix(state, prefix_plan)
             return torch.ops.rpu.qwen3_5_wall_action_loop(
                 state.handle, packed, keep, padding, output, dt, step_modulation,
                 state.action_k_caches, state.action_v_caches, prefix_lens, steps_per_graph,
@@ -1177,6 +1201,10 @@ def run_wall_qwen35_action_loop(
             forward()
         with cache.capture(signature):
             forward()
+        if prefix_plan is not None:
+            _commit_physical_prefix(state, prefix_plan)
+        else:
+            state.action_prefix_bucket = bucket_len
         packed = output
     state.action_graph_signature = signature
     result = output.to(device="cpu", dtype=torch.float32)[..., :26].contiguous().clone()
@@ -1279,6 +1307,17 @@ def _action_prefix_bucket(prefix_len: int) -> int:
     return ((int(prefix_len) + 63) // 64) * 64
 
 
+@dataclass(frozen=True, slots=True)
+class _PhysicalPrefixPlan:
+    source_k: tuple[torch.Tensor, ...]
+    source_v: tuple[torch.Tensor, ...]
+    destination_k: tuple[torch.Tensor, ...]
+    destination_v: tuple[torch.Tensor, ...]
+    prefix_len: int
+    bucket_len: int
+    prefix_lens: tuple[int, ...]
+
+
 def _zero_action_prefix_padding(k, v, prefix_len: int, bucket_len: int) -> None:
     """Clear only the gap, including a partial swizzled block (K/V differ)."""
     if prefix_len == bucket_len:
@@ -1293,9 +1332,9 @@ def _zero_action_prefix_padding(k, v, prefix_len: int, bucket_len: int) -> None:
         v[:, block:bucket_len // 16].zero_()
 
 
-def _copy_physical_prefix(
+def _prepare_physical_prefix(
     state, prefix_cache, prefix_len: int, bucket_len: int | None = None,
-) -> list[int]:
+) -> _PhysicalPrefixPlan:
     if bucket_len is None:
         bucket_len = prefix_len
     if bucket_len not in (prefix_len, _action_prefix_bucket(prefix_len)):
@@ -1360,31 +1399,65 @@ def _copy_physical_prefix(
         selected_destination_v.append(dst_v)
         prefix_lens[index] = bucket_len
 
-    # Always refresh the six physical prefixes. The base cache is reused in
-    # place and intentionally has no generation marker. The source path fuses
-    # all 12 copies plus bucket-gap clearing into one synchronous RPU launch.
+    return _PhysicalPrefixPlan(
+        source_k=tuple(selected_source_k),
+        source_v=tuple(selected_source_v),
+        destination_k=tuple(selected_destination_k),
+        destination_v=tuple(selected_destination_v),
+        prefix_len=int(prefix_len),
+        bucket_len=int(bucket_len),
+        prefix_lens=tuple(prefix_lens),
+    )
+
+
+def _execute_physical_prefix(state, plan: _PhysicalPrefixPlan) -> list[int]:
+    """Refresh a validated prefix plan without committing request state."""
+
+    # The base cache is reused in place and intentionally has no generation
+    # marker. The source path fuses all 12 copies plus bucket-gap clearing into
+    # one RPU launch; in the optimized arm that launch is the Action Graph's
+    # first node, so prefix writes and consumers share one retained batch.
     if getattr(state, "action_prefix_source", False):
         torch.ops.rpu.qwen3_5_copy_physical_prefix(
-            selected_source_k,
-            selected_source_v,
-            selected_destination_k,
-            selected_destination_v,
-            int(prefix_len),
-            int(bucket_len),
+            list(plan.source_k),
+            list(plan.source_v),
+            list(plan.destination_k),
+            list(plan.destination_v),
+            plan.prefix_len,
+            plan.bucket_len,
         )
     else:
         for src_k, src_v, dst_k, dst_v in zip(
-            selected_source_k,
-            selected_source_v,
-            selected_destination_k,
-            selected_destination_v,
+            plan.source_k,
+            plan.source_v,
+            plan.destination_k,
+            plan.destination_v,
         ):
+            blocks = (plan.prefix_len + 15) // 16
             dst_k[:, :blocks].copy_(src_k[:, :blocks])
             dst_v[:, :blocks].copy_(src_v[:, :blocks])
-            _zero_action_prefix_padding(dst_k, dst_v, prefix_len, bucket_len)
+            _zero_action_prefix_padding(
+                dst_k, dst_v, plan.prefix_len, plan.bucket_len
+            )
+    return list(plan.prefix_lens)
+
+
+def _commit_physical_prefix(state, plan: _PhysicalPrefixPlan) -> list[int]:
+    """Publish prefix metadata only after its synchronous submission succeeds."""
+
+    prefix_lens = list(plan.prefix_lens)
     state.action_prefix_lens = prefix_lens
-    state.action_prefix_len = prefix_len
+    state.action_prefix_len = plan.prefix_len
+    state.action_prefix_bucket = plan.bucket_len
     return prefix_lens
+
+
+def _copy_physical_prefix(
+    state, prefix_cache, prefix_len: int, bucket_len: int | None = None,
+) -> list[int]:
+    plan = _prepare_physical_prefix(state, prefix_cache, prefix_len, bucket_len)
+    _execute_physical_prefix(state, plan)
+    return _commit_physical_prefix(state, plan)
 
 
 def run_wall_qwen35_action(
@@ -1466,33 +1539,44 @@ def run_wall_qwen35_action(
         if state.action_graph_cache.size() != 0:
             state.action_graph_cache.clear()
 
-    prefix_lens = _copy_physical_prefix(state, prefix_cache, prefix_len)
+    graph_prefix = bool(getattr(state, "action_prefix_source", False))
+    prefix_plan = (
+        _prepare_physical_prefix(state, prefix_cache, prefix_len)
+        if graph_prefix
+        else None
+    )
+    prefix_lens = (
+        list(prefix_plan.prefix_lens)
+        if prefix_plan is not None
+        else _copy_physical_prefix(state, prefix_cache, prefix_len)
+    )
     _ensure_action_rope(state, action_position_ids)
     modulation = _adaptive_modulation(expert, time_cond)
     # Sole action-input scale boundary: host FP32 division, then one cast/upload.
     hidden_rpu = (hidden_cpu / 4.0).to(
         device="rpu", dtype=torch.float16
     ).contiguous()
+
+    def forward():
+        if prefix_plan is not None:
+            _execute_physical_prefix(state, prefix_plan)
+        return torch.ops.rpu.qwen3_5_action_forward(
+            state.handle,
+            hidden_rpu,
+            modulation,
+            state.action_k_caches,
+            state.action_v_caches,
+            prefix_lens,
+        )
+
     if cold:
         # Prime persistent SPM state before BUILD.  The action suffix is then
         # deterministically overwritten by the captured call.
-        torch.ops.rpu.qwen3_5_action_forward(
-            state.handle,
-            hidden_rpu,
-            modulation,
-            state.action_k_caches,
-            state.action_v_caches,
-            prefix_lens,
-        )
+        forward()
     with state.action_graph_cache.capture(signature):
-        hidden = torch.ops.rpu.qwen3_5_action_forward(
-            state.handle,
-            hidden_rpu,
-            modulation,
-            state.action_k_caches,
-            state.action_v_caches,
-            prefix_lens,
-        )
+        hidden = forward()
+    if prefix_plan is not None:
+        _commit_physical_prefix(state, prefix_plan)
     state.action_graph_signature = signature
     result = hidden.to(device="cpu", dtype=torch.float32).contiguous().clone()
     if tuple(result.shape) != (

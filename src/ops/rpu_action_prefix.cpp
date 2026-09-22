@@ -47,12 +47,6 @@ void rpu_qwen3_5_copy_physical_prefix(
     at::TensorList source_k, at::TensorList source_v,
     at::TensorList destination_k, at::TensorList destination_v,
     int64_t prefix_len, int64_t bucket_len) {
-  // This copy intentionally executes once per request outside retained Action
-  // Graphs. Running it synchronously inside BUILD/REPLAY would mutate cache
-  // state out of the recorded ordering contract.
-  RpuKernelGraph::check_direct_immediate_dma_allowed(
-      "qwen3_5_copy_physical_prefix");
-
 #ifdef RPU_HAS_SOURCE_ACTION_PREFIX
   TORCH_CHECK(rpu_source_ops::configuration().action_prefix,
               "qwen3_5_copy_physical_prefix requires "
@@ -97,6 +91,17 @@ void rpu_qwen3_5_copy_physical_prefix(
   const auto plan = rpu_ops::abi::copy_physical_prefix_f16(args);
   TORCH_CHECK(plan.cores == 8,
               "copy_physical_prefix_f16 launch contract requires eight cores");
+
+  // The source path is also the first node of the retained one-Graph Action
+  // path. Device addresses are mutable replay registers, while tensor
+  // ownership must extend through graph.end() after the Python op returns.
+  auto& graph = RpuKernelGraph::active();
+  for (std::size_t layer = 0; layer < kWallActionFullLayers; ++layer) {
+    graph.keep_alive(source_k[layer]);
+    graph.keep_alive(source_v[layer]);
+    graph.keep_alive(destination_k[layer]);
+    graph.keep_alive(destination_v[layer]);
+  }
   auto* kernel = GET_KERNEL(std::string(rpu_ops::abi::name(plan.entry)));
   TORCH_CHECK(kernel != nullptr,
               "copy_physical_prefix_f16 source program is unavailable");

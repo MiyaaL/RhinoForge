@@ -34,15 +34,18 @@ kernel names only.
 
 An optional `rpu_ops` SDK supplies source implementations through a host shared
 library, alongside the complete reference asset. Builds locate it with
-`rpu_ops_DIR`; `RPU_SOURCE_OPS` selects the first single-core SPM GELU and
-LayerNorm wrappers explicitly. The default remains reference. Shape, aliasing,
-address and core-count guards run before selection; unsupported calls retain
-their existing reference ABI. The separate `rmsnorm` selector is a diagnostic
-eight-core candidate: it requires a capable SDK and rejects unsupported calls,
-so a stability test cannot silently mix implementations. Its numerical and
-performance gates must pass before any default change. Source Programs have distinct cache names and
-use the normal named-kernel Graph capture/replay path. The process owns one
-immutable selection, so changing it requires a fresh process. See
+`rpu_ops_DIR`; an installed SDK is discovered through `rpu_ops.get_prefix()`.
+`RPU_SOURCE_OPS` explicitly selects source wrappers and remains an exact
+override, including an explicitly empty reference selection. In a source-linked
+build, an explicit `WALL_QWEN35_OPT=1` with no `RPU_SOURCE_OPS` selects only the
+Wall Action Prefix source wrapper; a generic import with neither setting keeps
+source operators off. Shape, aliasing, address and core-count guards run before
+selection. The separate `rmsnorm` selector is a diagnostic eight-core candidate:
+it requires a capable SDK and rejects unsupported calls, so a stability test
+cannot silently mix implementations. Source Programs have distinct cache names
+and use the normal named-kernel Graph capture/replay path. The process owns one
+immutable selection, so changing it requires a fresh process. Local source
+artifacts and receipts remain diagnostic and non-release-eligible. See
 [runtime configuration](runtime_config.md).
 LayerNorm currently excludes fused skip and requires the source library's
 documented finite input range. This experimental operator selection does not
@@ -71,6 +74,15 @@ the distinct ABI 6 `gather_embedding_f16` source program, which performs both
 operations. Both paths reset temporary SPM before and after the synchronous
 kernel/DMA sequence. The source program and local receipts are diagnostic and
 do not replace a release-owner-admitted combined operator asset.
+
+The optimized Wall Action path uses ABI 6 `copy_physical_prefix_f16` to copy the
+six physical K/V prefixes and clear the 64-row bucket gap. With the one-Graph
+Wall preset, this source operation is the first node of the retained Action
+Graph. Every REPLAY re-emits its mutable source/destination addresses and real
+prefix length before the stable model suffix is skipped, so same-address content
+updates and address migration remain ordered with their consumers. The fallback
+Action path keeps its existing host-orchestrated copies. Source Action Prefix
+does not modify the combined `.ref`/`.kernels` asset and is not release-eligible.
 
 ## Runtime layers
 

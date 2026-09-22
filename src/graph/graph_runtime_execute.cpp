@@ -779,10 +779,13 @@ void RpuKernelGraph::skip_op_stream_for_fast_replay() {
         !has_semantic_spm_producer_yield_nodes_,
         "skip_op_stream_for_fast_replay: a semantic SPM producer-yield "
         "Graph must replay its PostFn terminal writers ordinarily");
+    const bool skipped_from_stream_start = cursor_ == 0;
     cursor_ = nodes_.size();
-    // No op-stream nodes re-emitted this replay → no kernel set_regs → kd_buf
-    // params are unchanged → sync_mutable_params() is redundant (see member doc).
-    op_stream_fully_skipped_ = true;
+    // Only a skip from cursor zero proves that no kernel set_regs ran. A
+    // graph-prefixed producer may already have re-emitted mutable registers
+    // before the fused model skips its remaining layer walk; those registers
+    // must still reach kd_buf through sync_mutable_params().
+    op_stream_fully_skipped_ = skipped_from_stream_start;
 }
 
 // =============================================================================

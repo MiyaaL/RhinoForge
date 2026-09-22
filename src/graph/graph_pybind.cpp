@@ -18,6 +18,9 @@ void add_bindings(py::module_& m) {
     // bounded segment-budget environment controls.
     m.attr("graph_segment_budget_abi") = py::int_(1);
     m.attr("graph_single_segment_abi") = py::int_(1);
+    // Action Prefix ABI: source prefix may be captured as the first Graph
+    // node and a partial fast-replay skip still synchronizes its mutable regs.
+    m.attr("action_prefix_graph_abi") = py::int_(1);
     // GraphSignature admission-key fields.
     py::class_<GraphSignature>(m, "GraphSignature")
         .def(py::init<>())

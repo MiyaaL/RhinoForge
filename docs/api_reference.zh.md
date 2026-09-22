@@ -148,14 +148,18 @@ API。初版范围固定为 FP16 batch 1、精确三个规范相机、初始多�
 native pad-zeroing 即使在 bucket 边界也会发出稳定的 fill 节点。优化开启时，Action
 也按 64 行分桶（`64..384`），在桶边界插入 action KV，通过 additive mask 屏蔽
 真实 prefix 到桶边界的空隙，逻辑 RoPE 位置不变。最多保留六个 Graph，共用固定
-SPM 布局；各桶独立、地址稳定的 mask DDR 和 prefix KV 在 capture 外刷新，支持
-同桶变长和 A/B/A 跨桶复用。关闭优化仍使用精确 prefix、逐步 Action 路径。
+SPM 布局。各桶独立、地址稳定的 mask DDR 在 capture 外刷新；在链接 source 的优化
+路径中，physical prefix KV 刷新是 retained Action Graph 的首节点，每次 replay 都会
+重发可变地址，从而让同桶内容变化和 A/B/A 地址迁移与 Action 消费保持有序。reference
+回退仍保留原有的 capture 外 copy。关闭优化仍使用精确 prefix、逐步 Action 路径。
 padding 可能改变 FP16 attention 舍入，不承诺逐位一致。
 这些只是 Wall profile 的内部优化，不扩展通用 Qwen3.5 API。
 统一冷环境开关 `WALL_QWEN35_OPT` 在 `from_checkpoint()` 时绑定：
 未设置或 `1` 为 Vision1 + Prefill1 + Action1；`0` 恢复逐图 Vision、
 逐步 Action（录制 open-loop 数据集为 3+3+10）。不再提供独立的
-`action_execution` 参数。两种配置均使用 FP16 投影/Euler、ACC32 GEMM；
+`action_execution` 参数。open-loop runner 会在导入 backend 前导出开启值；若构建链接了 source 且未设置
+`RPU_SOURCE_OPS`，该值也会选择仅供诊断的 Action Prefix source wrapper。显式
+`RPU_SOURCE_OPS`（包括空值）仍拥有最高优先级。两种配置均使用 FP16 投影/Euler、ACC32 GEMM；
 时间/Ada 在 CPU FP32 一次性计算后转 FP16 上传，归一化和输出保持 CPU FP32。
 历史 FP32 host profile 不再可选；该精度降级不代表数值/任务认证。
 开关覆盖六项 Graph/SDK 预算：开启 32768/8/64 MiB、SDK 65536/16/128 MiB；

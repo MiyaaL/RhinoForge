@@ -78,7 +78,7 @@ def _provenance(arm: str) -> dict:
         },
         "loaded_source_operator_libraries": (
             {"/test/gather_embedding.ref": _digest("source library")}
-            if arm == "source" else {}
+            if arm in {"source", "reference"} else {}
         ),
         "checkpoint_file_sha256": {
             "config.json": _digest("checkpoint config"),

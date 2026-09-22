@@ -174,8 +174,11 @@ stable fill-node envelope even for an exact bucket boundary. With optimization
 enabled, Action also uses 64-row prefix buckets (`64..384`): KV insertion is at
 the bucket boundary, an additive mask hides the gap after the real prefix,
 and logical RoPE positions remain unchanged. Six retained entries share a fixed
-SPM layout; model-owned per-bucket mask DDR slots and prefix KV are refreshed
-outside capture, so both same-bucket changes and A/B/A requests can replay.
+SPM layout. Model-owned per-bucket mask DDR slots are refreshed outside capture;
+in the source-linked optimized arm, physical prefix KV refresh is the retained
+Action Graph's first node and re-emits mutable addresses on every replay. This
+keeps same-bucket content changes and A/B/A address migration ordered with the
+Action consumer. The reference fallback retains its existing external copies.
 The fallback retains exact-prefix, per-step Action execution. Padding can change
 FP16 attention rounding; this is not a bitwise-equivalence claim.
 These optimizations are internal to the Wall
@@ -184,6 +187,10 @@ The single cold environment switch `WALL_QWEN35_OPT` is sampled by
 `from_checkpoint()`: unset/`1` enables Vision1 + Prefill1 + Action1;
 `0` restores per-image Vision and per-step Action (3+3+10 on the recorded
 open-loop episode). There is no separate `action_execution` argument.
+The open-loop runner exports the enabled value before importing the backend;
+when the build is source-linked and `RPU_SOURCE_OPS` is absent, that value also
+selects the diagnostic Action Prefix source wrapper. An explicit
+`RPU_SOURCE_OPS` value, including empty, remains authoritative.
 Both modes use half I/O weights, half GEMM outputs with ACC32, and half positive
 Euler updates. Time/Ada stays a one-time CPU FP32 precompute uploaded in FP16;
 normalization and public outputs remain CPU FP32. The historical FP32 host

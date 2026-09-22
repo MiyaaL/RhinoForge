@@ -81,7 +81,20 @@ def test_wrapper_defaults_to_sibling_repository(wrapper_env):
     assert f"TEST_RPU_OPS_ROOT={runtime.parent}" in result.stdout
     assert f"TEST_LD_LIBRARY_PATH={runtime / 'launch/lib'}:" in result.stdout
     assert "TEST_RPU_SOURCE_OPS=<unset>" in result.stdout
+    assert "source operators:      action_prefix" in result.stdout
     assert "operator reference:" in result.stdout and "Rhino Launch:" in result.stdout
+
+
+def test_wrapper_wall_opt_disabled_clears_stale_environment_selector(wrapper_env):
+    wrapper, _, env_sh, env = wrapper_env
+    env["WALL_QWEN35_OPT"] = "0"
+    env_sh.write_text(env_sh.read_text() + "export RPU_SOURCE_OPS=vision\n")
+
+    result = run_wrapper(wrapper, env)
+
+    assert result.returncode == 0, result.stderr
+    assert "TEST_RPU_SOURCE_OPS=<unset>" in result.stdout
+    assert "TEST_RPU_SOURCE_OPS=vision" not in result.stdout
 
 
 @pytest.mark.parametrize("from_caller", [False, True])
@@ -252,7 +265,10 @@ def test_sudo_explicitly_forwards_source_selection_and_pythonpath(wrapper_env, t
     assert result.returncode == 0, result.stderr
     assert f"TEST_RPU_KERNEL_LIB_PATH={runtime / ASSET}" in result.stdout
     assert f"TEST_LD_LIBRARY_PATH={runtime / 'launch/lib'}:" in result.stdout
-    assert f"TEST_RPU_SOURCE_OPS={'rmsnorm' if selectors else '<unset>'}" in result.stdout
+    # ENV_SH is not a second production selector: Python derives action_prefix
+    # from WALL_QWEN35_OPT before native initialization.
+    assert "TEST_RPU_SOURCE_OPS=<unset>" in result.stdout
+    assert "source operators:      action_prefix" in result.stdout
     assert f"TEST_PYTHONPATH={'/local/framework code' if selectors else '<unset>'}" in result.stdout
     assert f"TEST_RPU_OPS_LIBRARY={'/local/sdk/librpu_ops.so.6' if selectors else '<unset>'}" in result.stdout
 

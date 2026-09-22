@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import glob
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -21,6 +22,8 @@ _PROC_SELF_MAPS = "/proc/self/maps"
 _SHA256_HEX = frozenset("0123456789abcdef")
 _SOURCE_OPS_IDENTITY = "rpu_ops_identity.json"
 _SOURCE_OPS_HANDLES: list[ctypes.CDLL] = []
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
 
 def device_nodes_accessible(
@@ -149,6 +152,30 @@ def _source_ops_requested() -> bool:
     return raw != ""
 
 
+def _apply_wall_action_prefix_default() -> tuple[str, str]:
+    """Resolve the cold source selector before the native module is loaded.
+
+    ``RPU_SOURCE_OPS`` remains an exact diagnostic override, including an
+    explicitly empty value.  The production Wall switch needs no second
+    selector: an explicitly enabled ``WALL_QWEN35_OPT`` selects the Action
+    Prefix source implementation before KernelCache freezes its configuration.
+    A generic package import with no Wall switch keeps source operators off.
+    """
+
+    if "RPU_SOURCE_OPS" in os.environ:
+        return os.environ["RPU_SOURCE_OPS"], "explicit"
+    raw = os.environ.get("WALL_QWEN35_OPT")
+    if raw is None:
+        return "", "unset"
+    value = raw.lower()
+    if value in _TRUE_VALUES:
+        os.environ["RPU_SOURCE_OPS"] = "action_prefix"
+        return "action_prefix", "wall_qwen35_opt"
+    if value in _FALSE_VALUES:
+        return "", "wall_qwen35_opt"
+    raise ImportError("WALL_QWEN35_OPT must be boolean (1 or 0)")
+
+
 def _read_source_ops_identity(package_dir: Path) -> dict[str, object]:
     path = package_dir / _SOURCE_OPS_IDENTITY
     try:
@@ -236,11 +263,22 @@ def _candidate_paths(soname: str) -> tuple[Path, ...]:
     if explicit:
         return (Path(explicit),)
     candidates: list[Path] = []
+    try:
+        rpu_ops = importlib.import_module("rpu_ops")
+        get_prefix = getattr(rpu_ops, "get_prefix", None)
+        if callable(get_prefix):
+            candidate = Path(get_prefix()) / "lib" / soname
+            if candidate.is_file():
+                candidates.append(candidate)
+    except (ImportError, OSError, RuntimeError):
+        # A missing or incomplete installation is reported below together
+        # with any LD_LIBRARY_PATH candidates.  Never relax identity checks.
+        pass
     for directory in os.environ.get("LD_LIBRARY_PATH", "").split(":"):
         if not directory:
             continue
         candidate = Path(directory) / soname
-        if candidate.is_file():
+        if candidate.is_file() and candidate not in candidates:
             candidates.append(candidate)
     return tuple(candidates)
 
@@ -306,7 +344,8 @@ def _preload_source_ops_library(
     candidates = _candidate_paths(str(identity["soname"]))
     if not candidates:
         raise ImportError(
-            "cannot find the pinned rpu_ops SONAME in RPU_OPS_LIBRARY or LD_LIBRARY_PATH"
+            "cannot find the pinned rpu_ops SONAME in RPU_OPS_LIBRARY, the "
+            "installed rpu-ops SDK, or LD_LIBRARY_PATH"
         )
     selected = None
     failures: list[str] = []
@@ -342,12 +381,18 @@ def load_cpp_extension(
     package_name: str = "rpu_backend",
 ) -> tuple[types.ModuleType, bool]:
     """Load the backend and install its public symbols in ``package._cpp_ext``."""
+    effective_selector, selection_origin = _apply_wall_action_prefix_default()
     path = find_shared_object()
     extension = None
     source_ops_identity = None
     source_ops_mapping = None
     if path is not None and device_nodes_accessible():
-        if _source_ops_requested():
+        # A source-linked extension has a DT_NEEDED dependency on the exact
+        # ABI build even when an explicit empty selector chooses reference
+        # kernels.  Preload and verify it whenever the build sidecar exists;
+        # source requests without a sidecar still fail closed below.
+        source_linked = (Path(path).parent / _SOURCE_OPS_IDENTITY).is_file()
+        if _source_ops_requested() or source_linked:
             source_ops_identity = _preload_source_ops_library(Path(path).parent)
             source_ops_mapping = _source_ops_mapping_identity()
         extension = _load_extension(path, package_name)
@@ -369,6 +414,8 @@ def load_cpp_extension(
                 setattr(cpp_ext, name, getattr(extension, name))
     if source_ops_identity is not None:
         cpp_ext._source_ops_loaded_identity = source_ops_identity
+    cpp_ext._source_ops_effective_selector = effective_selector
+    cpp_ext._source_ops_selection_origin = selection_origin
 
     sys.modules[cpp_ext.__name__] = cpp_ext
     parent = sys.modules.get(package_name)

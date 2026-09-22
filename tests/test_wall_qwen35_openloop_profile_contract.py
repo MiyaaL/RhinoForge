@@ -255,24 +255,36 @@ def test_openloop_metadata_uses_fresh_cryptographic_run_id(openloop_namespace) -
 
 @pytest.mark.parametrize(
     (
-        "selector", "vision_enabled", "embedding_enabled", "normalized",
-        "vision_arm", "embedding_arm",
+        "selector", "vision_enabled", "action_enabled", "embedding_enabled",
+        "normalized", "vision_arm", "action_arm", "embedding_arm",
     ),
     [
-        ("", False, False, [], "reference", "reference"),
-        ("vision", True, False, ["vision"], "source", "reference"),
+        ("", False, False, False, [], "reference", "reference", "reference"),
+        (
+            "action_prefix", False, True, False, ["action_prefix"],
+            "reference", "source", "reference",
+        ),
+        (
+            "vision", True, False, False, ["vision"],
+            "source", "reference", "reference",
+        ),
         (
             "vision,gelu",
             True,
             False,
+            False,
             ["gelu", "vision"],
             "source",
             "reference",
+            "reference",
         ),
-        ("embedding", False, True, ["embedding"], "reference", "source"),
         (
-            "vision,embedding", True, True, ["embedding", "vision"],
-            "source", "source",
+            "embedding", False, False, True, ["embedding"],
+            "reference", "reference", "source",
+        ),
+        (
+            "vision,embedding", True, False, True, ["embedding", "vision"],
+            "source", "reference", "source",
         ),
     ],
 )
@@ -281,9 +293,11 @@ def test_source_operator_selection_records_effective_vision_arm(
     monkeypatch: pytest.MonkeyPatch,
     selector: str,
     vision_enabled: bool,
+    action_enabled: bool,
     embedding_enabled: bool,
     normalized: list[str],
     vision_arm: str,
+    action_arm: str,
     embedding_arm: str,
 ) -> None:
     import rpu_backend
@@ -298,7 +312,7 @@ def test_source_operator_selection_records_effective_vision_arm(
     monkeypatch.setattr(
         rpu_backend._cpp_ext,
         "_source_action_prefix_enabled",
-        lambda: False,
+        lambda: action_enabled,
         raising=False,
     )
     monkeypatch.setattr(
@@ -307,11 +321,29 @@ def test_source_operator_selection_records_effective_vision_arm(
         lambda: embedding_enabled,
         raising=False,
     )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_ops_effective_selector",
+        selector,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_ops_selection_origin",
+        "explicit",
+        raising=False,
+    )
     assert openloop_namespace["_source_operator_selection"]() == {
+        "effective_selector": selector,
+        "selection_origin": "explicit",
         "normalized": normalized,
         "vision_implementation": vision_arm,
-        "action_prefix_implementation": "reference",
+        "action_prefix_implementation": action_arm,
         "embedding_implementation": embedding_arm,
+        "artifact_role": (
+            "local-source-diagnostic" if normalized else "release-reference"
+        ),
+        "release_eligible": False,
     }
 
 
@@ -339,6 +371,18 @@ def test_source_operator_selection_rejects_environment_native_mismatch(
         lambda: False,
         raising=False,
     )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_ops_effective_selector",
+        "vision",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_ops_selection_origin",
+        "explicit",
+        raising=False,
+    )
     with pytest.raises(RuntimeError, match="changed after native initialization"):
         openloop_namespace["_source_operator_selection"]()
 
@@ -364,11 +408,27 @@ def test_source_operator_selection_accepts_legacy_reference_action_prefix(
         lambda: False,
         raising=False,
     )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_ops_effective_selector",
+        "vision",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_ops_selection_origin",
+        "explicit",
+        raising=False,
+    )
     assert openloop_namespace["_source_operator_selection"]() == {
+        "effective_selector": "vision",
+        "selection_origin": "explicit",
         "normalized": ["vision"],
         "vision_implementation": "source",
         "action_prefix_implementation": "reference",
         "embedding_implementation": "reference",
+        "artifact_role": "local-source-diagnostic",
+        "release_eligible": False,
     }
 
 
@@ -391,6 +451,18 @@ def test_source_operator_selection_requires_native_action_prefix_query_when_sele
         rpu_backend._cpp_ext,
         "_source_embedding_enabled",
         lambda: False,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_ops_effective_selector",
+        "action_prefix",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_ops_selection_origin",
+        "explicit",
         raising=False,
     )
     with pytest.raises(RuntimeError, match="requires a rebuilt RhinoForge package"):
@@ -417,6 +489,18 @@ def test_source_operator_selection_requires_native_embedding_query_when_selected
     )
     monkeypatch.delattr(
         rpu_backend._cpp_ext, "_source_embedding_enabled", raising=False
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_ops_effective_selector",
+        "embedding",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rpu_backend._cpp_ext,
+        "_source_ops_selection_origin",
+        "explicit",
+        raising=False,
     )
     with pytest.raises(RuntimeError, match="requires a rebuilt RhinoForge package"):
         openloop_namespace["_source_operator_selection"]()

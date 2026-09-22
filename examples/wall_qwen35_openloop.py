@@ -557,7 +557,21 @@ def _source_operator_selection() -> dict[str, Any]:
     import rpu_backend
 
     raw = os.environ.get("RPU_SOURCE_OPS", "")
-    tokens = [] if raw == "" else raw.split(",")
+    native = getattr(rpu_backend, "_cpp_ext", None)
+    effective = getattr(native, "_source_ops_effective_selector", None)
+    origin = getattr(native, "_source_ops_selection_origin", None)
+    if not isinstance(effective, str) or origin not in {
+        "explicit", "wall_qwen35_opt", "unset"
+    }:
+        raise RuntimeError(
+            "the installed RhinoForge package cannot report the immutable "
+            "source-operator selection; rebuild and reinstall"
+        )
+    if raw != effective:
+        raise RuntimeError(
+            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+        )
+    tokens = [] if effective == "" else effective.split(",")
     allowed = {
         "gelu", "layernorm", "rmsnorm", "vision", "action_prefix", "embedding"
     }
@@ -619,12 +633,20 @@ def _source_operator_selection() -> dict[str, Any]:
             "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
         )
     return {
+        "effective_selector": effective,
+        "selection_origin": origin,
         "normalized": normalized,
         "vision_implementation": "source" if vision_enabled else "reference",
         "action_prefix_implementation": (
             "source" if action_prefix_enabled else "reference"
         ),
         "embedding_implementation": "source" if embedding_enabled else "reference",
+        "artifact_role": (
+            "local-source-diagnostic" if normalized else "release-reference"
+        ),
+        # Local source libraries are diagnostic artifacts.  The controlled
+        # reference arm also does not constitute a new release attestation.
+        "release_eligible": False,
     }
 
 

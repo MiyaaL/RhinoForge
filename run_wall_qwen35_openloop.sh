@@ -50,8 +50,9 @@ camera frames at each chunk start, and compares decoded RPU predictions with
 the recorded master-arm absolute trajectory. It never commands a robot.
 
 WALL_QWEN35_OPT=1 (default): Vision 1 + Language/Prefill 1 + Action 1 Graph.
-It also enables padded on-device embedding and caching allocation for the live
-Wall policy; the default embedding kernel remains the release implementation.
+It also enables padded on-device embedding, caching allocation, and the
+Graph-integrated Action Prefix source kernel for the live Wall policy. The
+default embedding kernel remains the release implementation.
 WALL_QWEN35_OPT=0: Vision 3 + Language/Prefill 3 + Action 10 Graphs on this episode.
 It retains the legacy embedding path and leaves allocator selection unchanged.
 Both arms use FP16 Action I/O/Euler with FP32 GEMM accumulation; time/Ada
@@ -108,7 +109,8 @@ Environment overrides:
   RPU_OPS_ROOT (default: ../rpu_ops beside this script),
   RPU_KERNEL_LIB_PATH (default: RPU_OPS_ROOT/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref),
   RHINO_LAUNCH_LIB_DIR (default: RPU_OPS_ROOT/runtime/launch/lib),
-  RPU_SOURCE_OPS, RPU_OPS_LIBRARY, PYTHONPATH, RUN_ID.
+  RPU_SOURCE_OPS (explicit diagnostic override, including an empty value),
+  RPU_OPS_LIBRARY, PYTHONPATH, RUN_ID.
 Runtime path precedence: explicit caller override, ENV_SH, repository default.
 The REF sidecar and Launch shared library must exist; no legacy path fallback.
 
@@ -355,6 +357,18 @@ if ((WALL_INPUT_RPU_SOURCE_OPS_SET)); then
     # An explicit empty value is meaningful: it selects the reference arm and
     # must override a stale source-operator default in ENV_SH.
     RPU_SOURCE_OPS="$WALL_INPUT_RPU_SOURCE_OPS"
+    EFFECTIVE_RPU_SOURCE_OPS="$RPU_SOURCE_OPS"
+else
+    # The Python bootstrap derives the production default directly from
+    # WALL_QWEN35_OPT before native initialization.  Keep RPU_SOURCE_OPS truly
+    # absent so the receipt can distinguish that default from an explicit
+    # diagnostic override, and discard stale selectors supplied by ENV_SH.
+    unset RPU_SOURCE_OPS
+    if ((WALL_QWEN35_OPT)); then
+        EFFECTIVE_RPU_SOURCE_OPS=action_prefix
+    else
+        EFFECTIVE_RPU_SOURCE_OPS=''
+    fi
 fi
 RPU_OPS_ROOT="${WALL_INPUT_RPU_OPS_ROOT:-${RPU_OPS_ROOT:-$SCRIPT_DIR/../rpu_ops}}"
 RPU_KERNEL_LIB_PATH="${WALL_INPUT_KERNEL_LIB_PATH:-${RPU_KERNEL_LIB_PATH:-$RPU_OPS_ROOT/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref}}"
@@ -504,7 +518,7 @@ printf '  %-22s %s\n' 'Python:' "$PYTHON_BIN"
 printf '  %-22s %s\n' 'rpu_ops root:' "$RPU_OPS_ROOT"
 printf '  %-22s %s\n' 'operator reference:' "$RPU_KERNEL_LIB_PATH"
 printf '  %-22s %s\n' 'Rhino Launch:' "$RHINO_LAUNCH_LIB_DIR/librhino_launch.so"
-printf '  %-22s %s\n' 'source operators:' "${RPU_SOURCE_OPS:-reference only}"
+printf '  %-22s %s\n' 'source operators:' "${EFFECTIVE_RPU_SOURCE_OPS:-reference only}"
 printf '  %-22s %s\n' 'checkpoint:' "$CHECKPOINT_PATH"
 printf '  %-22s %s\n' 'dataset:' "$DATASET_DIR"
 printf '  %-22s %s\n' 'instruction source:' "$INSTRUCTION_SOURCE"

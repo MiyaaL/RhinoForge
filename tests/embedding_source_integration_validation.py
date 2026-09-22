@@ -301,8 +301,11 @@ def _validate_run_provenance(value: object, *, source_selected: bool) -> dict:
         )
     if source_selected and not loaded:
         raise RuntimeError("source run metadata has no loaded source library")
-    if not source_selected and loaded:
-        raise RuntimeError("reference run metadata unexpectedly loaded a source library")
+    # A source-linked extension has a DT_NEEDED dependency on the pinned ABI-6
+    # library even when an explicit empty selector chooses the reference
+    # implementation. Selection is proven independently by the immutable
+    # source_operator_selection receipt; a verified dependency mapping alone
+    # must not be treated as source-kernel execution.
 
     checkpoint_files = value.get("checkpoint_file_sha256")
     if not isinstance(checkpoint_files, dict) or not checkpoint_files:

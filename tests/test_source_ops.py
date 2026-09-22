@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import types
 
 import pytest
 
@@ -46,6 +47,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     extension._source_embedding_enabled = lambda: True
     extension._unrelated_private = object()
     monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
+    monkeypatch.delenv("WALL_QWEN35_OPT", raising=False)
     monkeypatch.setitem(sys.modules, package.__name__, package)
     monkeypatch.setitem(sys.modules, package.__name__ + "._cpp_ext", None)
     monkeypatch.setattr(loader, "find_shared_object", lambda: "/unused/mock.so")
@@ -57,6 +59,8 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     assert loaded and native._source_vision_enabled()
     assert native._source_action_prefix_enabled()
     assert native._source_embedding_enabled()
+    assert native._source_ops_effective_selector == ""
+    assert native._source_ops_selection_origin == "unset"
     assert not hasattr(native, "_unrelated_private")
     assert not hasattr(package, "_source_vision_enabled")
 
@@ -120,6 +124,136 @@ def test_native_loader_normalizes_source_ops_request(monkeypatch, raw, requested
         monkeypatch.setenv("RPU_SOURCE_OPS", raw)
 
     assert loader._source_ops_requested() is requested
+
+
+@pytest.mark.parametrize(
+    ("wall", "selector", "expected", "origin", "present"),
+    [
+        (None, None, "", "unset", False),
+        ("1", None, "action_prefix", "wall_qwen35_opt", True),
+        ("true", None, "action_prefix", "wall_qwen35_opt", True),
+        ("0", None, "", "wall_qwen35_opt", False),
+        ("false", None, "", "wall_qwen35_opt", False),
+        ("1", "", "", "explicit", True),
+        ("1", "vision", "vision", "explicit", True),
+    ],
+)
+def test_wall_opt_applies_action_prefix_before_native_load(
+    monkeypatch, wall, selector, expected, origin, present
+):
+    from rpu_backend import _native_loader as loader
+
+    if wall is None:
+        monkeypatch.delenv("WALL_QWEN35_OPT", raising=False)
+    else:
+        monkeypatch.setenv("WALL_QWEN35_OPT", wall)
+    if selector is None:
+        monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
+    else:
+        monkeypatch.setenv("RPU_SOURCE_OPS", selector)
+
+    assert loader._apply_wall_action_prefix_default() == (expected, origin)
+    assert ("RPU_SOURCE_OPS" in os.environ) is present
+    if present:
+        assert os.environ["RPU_SOURCE_OPS"] == expected
+
+
+def test_wall_opt_rejects_invalid_value_before_native_load(monkeypatch):
+    from rpu_backend import _native_loader as loader
+
+    monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
+    monkeypatch.setenv("WALL_QWEN35_OPT", "enabled")
+    with pytest.raises(ImportError, match="must be boolean"):
+        loader._apply_wall_action_prefix_default()
+
+
+def test_native_loader_discovers_installed_rpu_ops_sdk(tmp_path, monkeypatch):
+    from rpu_backend import _native_loader as loader
+
+    sdk = tmp_path / "sdk"
+    library = sdk / "lib" / "librpu_ops.so.6"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b"installed ABI6 SDK")
+    monkeypatch.delenv("RPU_OPS_LIBRARY", raising=False)
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    monkeypatch.setitem(
+        sys.modules, "rpu_ops", types.SimpleNamespace(get_prefix=lambda: sdk)
+    )
+
+    assert loader._candidate_paths("librpu_ops.so.6") == (library,)
+
+
+def test_source_linked_reference_arm_still_preloads_verified_dependency(
+    tmp_path, monkeypatch
+):
+    from rpu_backend import _native_loader as loader
+
+    package = tmp_path / "rpu_backend"
+    package.mkdir()
+    extension_path = package / "rpu_backend.so"
+    extension_path.write_bytes(b"mock extension")
+    (package / "rpu_ops_identity.json").write_text("{}")
+    extension = types.ModuleType("source_linked_reference_native")
+    parent = types.ModuleType("source_linked_reference")
+    identity = {"path": "/verified/librpu_ops.so.6", "sha256": "0" * 64}
+    calls = []
+    monkeypatch.setitem(sys.modules, parent.__name__, parent)
+    monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
+    monkeypatch.setenv("WALL_QWEN35_OPT", "0")
+    monkeypatch.setattr(loader, "find_shared_object", lambda: str(extension_path))
+    monkeypatch.setattr(loader, "device_nodes_accessible", lambda: True)
+    monkeypatch.setattr(
+        loader,
+        "_preload_source_ops_library",
+        lambda package_dir: calls.append(("preload", package_dir)) or identity,
+    )
+    monkeypatch.setattr(
+        loader,
+        "_source_ops_mapping_identity",
+        lambda: calls.append(("mapping",)) or (1, 2, 3),
+    )
+    monkeypatch.setattr(
+        loader,
+        "_load_extension",
+        lambda *args: calls.append(("extension",)) or extension,
+    )
+
+    native, loaded = loader.load_cpp_extension(parent.__name__)
+
+    assert loaded
+    assert native._source_ops_loaded_identity is identity
+    assert calls == [
+        ("preload", package), ("mapping",), ("extension",), ("mapping",)
+    ]
+
+
+def test_reference_only_build_does_not_preload_without_selector(
+    tmp_path, monkeypatch
+):
+    from rpu_backend import _native_loader as loader
+
+    package = tmp_path / "rpu_backend"
+    package.mkdir()
+    extension_path = package / "rpu_backend.so"
+    extension_path.write_bytes(b"mock extension")
+    extension = types.ModuleType("reference_only_native")
+    parent = types.ModuleType("reference_only")
+    monkeypatch.setitem(sys.modules, parent.__name__, parent)
+    monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
+    monkeypatch.setenv("WALL_QWEN35_OPT", "0")
+    monkeypatch.setattr(loader, "find_shared_object", lambda: str(extension_path))
+    monkeypatch.setattr(loader, "device_nodes_accessible", lambda: True)
+    monkeypatch.setattr(
+        loader,
+        "_preload_source_ops_library",
+        lambda package_dir: pytest.fail("reference-only build must not preload"),
+    )
+    monkeypatch.setattr(loader, "_load_extension", lambda *args: extension)
+
+    native, loaded = loader.load_cpp_extension(parent.__name__)
+
+    assert loaded
+    assert not hasattr(native, "_source_ops_loaded_identity")
 
 
 def test_native_loader_rejects_hash_mismatch_before_cdll(tmp_path, monkeypatch):
@@ -442,14 +576,18 @@ def test_action_prefix_native_contract_is_gated_and_graph_safe():
     cmake = (ROOT / "src/CMakeLists.txt").read_text()
     source = (ROOT / "src/ops/rpu_action_prefix.cpp").read_text()
     dispatch = (ROOT / "src/core/rpu_dispatch_registrations.inc").read_text()
+    board_hook = (ROOT / "tests/source_action_prefix_graph_smoke.cpp").read_text()
+    runner = (ROOT / "tests/source_ops_graph_smoke.py").read_text()
+    pybind = (ROOT / "src/graph/graph_pybind.cpp").read_text()
     body = source.split("void rpu_qwen3_5_copy_physical_prefix(", 1)[1]
 
     assert "static_assert(rpu_ops::abi::version == 6)" in cmake
     assert "RPU_HAS_SOURCE_ACTION_PREFIX=1" in cmake
-    assert body.index("check_direct_immediate_dma_allowed") < body.index(
-        "device_address(source_k[layer])"
+    assert "check_direct_immediate_dma_allowed" not in body
+    assert body.index("copy_physical_prefix_f16(args)") < body.index(
+        "graph.keep_alive(source_k[layer])"
     )
-    assert body.index("check_direct_immediate_dma_allowed") < body.index(
+    assert body.index("graph.keep_alive(destination_v[layer])") < body.index(
         "GET_KERNEL("
     )
     assert "GET_QUEUE(/*core_num=*/8)" in body
@@ -457,6 +595,23 @@ def test_action_prefix_native_contract_is_gated_and_graph_safe():
     assert "bucket_len + 32" in body
     assert "Tensor(a!)[] destination_k" in dispatch
     assert "Tensor(b!)[] destination_v" in dispatch
+    assert "rpu_test_action_prefix_graph" in board_hook
+    assert "graph.skip_op_stream_for_fast_replay()" in board_hook
+    assert "same-address content update" in board_hook
+    assert 'os.environ["RPU_FASTREPLAY_SKIP_SYNC"] = "1"' in runner
+    assert 'm.attr("action_prefix_graph_abi") = py::int_(1)' in pybind
+
+
+def test_partial_fast_replay_keeps_mutable_prefix_register_sync():
+    execute = (ROOT / "src/graph/graph_runtime_execute.cpp").read_text()
+    body = execute.split(
+        "void RpuKernelGraph::skip_op_stream_for_fast_replay()", 1
+    )[1].split("void RpuKernelGraph::mark_post_fn_cursor()", 1)[0]
+    assert "const bool skipped_from_stream_start = cursor_ == 0" in body
+    assert body.index("skipped_from_stream_start") < body.index(
+        "cursor_ = nodes_.size()"
+    )
+    assert "op_stream_fully_skipped_ = skipped_from_stream_start" in body
 
 
 def test_embedding_native_contract_is_gated_and_zero_padded():
