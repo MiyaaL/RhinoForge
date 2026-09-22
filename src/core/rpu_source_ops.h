@@ -7,7 +7,7 @@
 namespace rpu_source_ops {
 struct Configuration {
     bool gelu = false, layernorm = false, rmsnorm = false, vision = false;
-    bool action_prefix = false, embedding = false;
+    bool action_prefix = false, embedding = false, causal_cache = false;
 };
 inline Configuration parse(const char* value) {
     Configuration config;
@@ -23,8 +23,9 @@ inline Configuration parse(const char* value) {
         else if (token == "vision") config.vision = true;
         else if (token == "action_prefix") config.action_prefix = true;
         else if (token == "embedding") config.embedding = true;
+        else if (token == "causal_cache") config.causal_cache = true;
         else throw std::invalid_argument(
-            "RPU_SOURCE_OPS accepts only gelu,layernorm,rmsnorm,vision,action_prefix,embedding or an empty value");
+            "RPU_SOURCE_OPS accepts only gelu,layernorm,rmsnorm,vision,action_prefix,embedding,causal_cache or an empty value");
         if (comma == std::string::npos) break;
         start = comma + 1;
     }
@@ -44,6 +45,9 @@ inline const Configuration& configuration() {
 #ifdef RPU_HAS_SOURCE_OPS
 #include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/library.hpp>
+#ifdef RPU_HAS_SOURCE_CAUSAL_CACHE
+#include <rpu_ops/causal_attention_abi.hpp>
+#endif
 #include <optional>
 
 namespace rpu_source_ops {
@@ -101,6 +105,24 @@ inline std::optional<rpu_ops::abi::LaunchPlan> embedding_plan(
             rpu_ops::abi::local_spm_offset(dst_spm_address), vocab_rows,
             valid_rows, output_rows});
     } catch (const std::invalid_argument&) { return {}; }
+}
+#endif
+
+#ifdef RPU_HAS_SOURCE_CAUSAL_CACHE
+// Exact Wall Qwen3.5 prefill candidate. Unsupported shapes retain the existing
+// reference route. Once this exact profile is selected, ABI/address rejection
+// is surfaced by the caller instead of silently changing implementations.
+inline std::optional<rpu_ops::abi::LaunchPlan> causal_cache_plan(
+    bool enabled, bool value, std::uint32_t source,
+    std::uint64_t cache_ddr_bytes, std::int64_t rows,
+    std::int64_t position, std::int64_t num_kv_heads,
+    std::int64_t head_dim, int cores) {
+    if (!enabled || rows != 384 || position != 0 || num_kv_heads != 8 ||
+        head_dim != 256 || cores != 8) return {};
+    return rpu_ops::abi::causal_cache_insert({
+        rpu_ops::abi::local_spm_offset(source),
+        static_cast<std::uint32_t>(rows),
+        static_cast<std::uint32_t>(position), cache_ddr_bytes, value});
 }
 #endif
 }  // namespace rpu_source_ops

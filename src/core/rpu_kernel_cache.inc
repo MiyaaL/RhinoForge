@@ -359,11 +359,11 @@ void KernelCache::initialize() {
 #ifndef RPU_HAS_SOURCE_OPS
     TORCH_CHECK(!source.gelu && !source.layernorm && !source.rmsnorm &&
                     !source.vision && !source.action_prefix &&
-                    !source.embedding,
+                    !source.embedding && !source.causal_cache,
                 "RPU_SOURCE_OPS requires a RhinoForge build linked with rpu_ops; configure rpu_ops_DIR");
 #else
     if (source.gelu || source.layernorm || source.rmsnorm || source.vision ||
-        source.action_prefix || source.embedding) {
+        source.action_prefix || source.embedding || source.causal_cache) {
         TORCH_CHECK(rpu_ops::library_abi_version() == rpu_ops::abi::version,
                     "rpu_ops host library/header ABI mismatch");
     }
@@ -382,6 +382,10 @@ void KernelCache::initialize() {
 #ifndef RPU_HAS_SOURCE_EMBEDDING
     TORCH_CHECK(!source.embedding,
                 "RPU_SOURCE_OPS=embedding requires the Embedding ABI 6 SDK and a rebuilt RhinoForge");
+#endif
+#ifndef RPU_HAS_SOURCE_CAUSAL_CACHE
+    TORCH_CHECK(!source.causal_cache,
+                "RPU_SOURCE_OPS=causal_cache requires the causal D256 ABI 6 SDK and a rebuilt RhinoForge");
 #endif
 #endif
 
@@ -476,9 +480,10 @@ void KernelCache::initialize() {
 #ifdef RPU_HAS_SOURCE_OPS
     // Distinct source names preserve the existing reference cache and ABI.
     // Graph capture obtains these Programs through its existing named-kernel path.
-    TORCH_CHECK((!source.vision && !source.action_prefix && !source.embedding) ||
+    TORCH_CHECK((!source.vision && !source.action_prefix && !source.embedding &&
+                 !source.causal_cache) ||
                     rpu_ops::library_abi_version() == 6,
-                "Vision, Action Prefix, and Embedding source operators require "
+                "Vision, Action Prefix, Embedding, and Causal Cache source operators require "
                 "rpu_ops ABI 6 and a rebuilt RhinoForge");
     for (const auto& item : {std::make_pair("gelu_f16", source.gelu || source.vision),
                              std::make_pair("layernorm_f16", source.layernorm || source.vision),
@@ -498,6 +503,10 @@ void KernelCache::initialize() {
                              std::make_pair("fill_f16", source.vision),
                              std::make_pair("all_gather_f16", source.vision),
                              std::make_pair("all_reduce_residual", source.vision),
+                             std::make_pair("kcache_insert_d256_f16",
+                                            source.causal_cache),
+                             std::make_pair("vcache_insert_d256_f16",
+                                            source.causal_cache),
                              std::make_pair("copy_physical_prefix_f16",
                                             source.action_prefix),
                              std::make_pair("gather_embedding_f16",

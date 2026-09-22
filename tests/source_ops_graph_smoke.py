@@ -17,9 +17,10 @@ def main():
         "--embedding-guard", action="store_true",
         help="Verify gather_embedding_padded rejects active Graph before side effects",
     )
+    parser.add_argument("--causal-cache", action="store_true", help="Run the D256/M384 K/V cache lifecycle hook")
     args = parser.parse_args()
-    if args.rmsnorm and args.embedding_guard:
-        parser.error("--rmsnorm and --embedding-guard are mutually exclusive")
+    if sum((args.rmsnorm, args.embedding_guard, args.causal_cache)) > 1:
+        parser.error("select at most one hook")
     import torch  # Load the extension's Torch dependencies before dlopen.
 
     native = ctypes.CDLL(str(args.native.resolve(strict=True)), mode=ctypes.RTLD_GLOBAL)
@@ -27,6 +28,8 @@ def main():
         hook = native.rpu_test_source_rmsnorm_graph
     elif args.embedding_guard:
         hook = native.rpu_test_embedding_graph_guard
+    elif args.causal_cache:
+        hook = native.rpu_test_source_causal_cache_graph
     else:
         hook = native.rpu_test_source_ops_graph
     hook.argtypes = []

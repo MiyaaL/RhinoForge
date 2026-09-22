@@ -18,6 +18,9 @@ PYBIND11_MODULE(rpu_backend, m) {
   m.def("_source_embedding_enabled", []() {
     return rpu_source_ops::configuration().embedding;
   });
+  m.def("_source_causal_cache_enabled", []() {
+    return rpu_source_ops::configuration().causal_cache;
+  });
   m.def("rpu_runtime_is_available", &rpu_runtime_is_available,
         "Return whether the initialized backend can access required device nodes");
 

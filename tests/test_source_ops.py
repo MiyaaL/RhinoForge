@@ -44,6 +44,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     extension._source_vision_enabled = lambda: True
     extension._source_action_prefix_enabled = lambda: True
     extension._source_embedding_enabled = lambda: True
+    extension._source_causal_cache_enabled = lambda: True
     extension._unrelated_private = object()
     monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
     monkeypatch.setitem(sys.modules, package.__name__, package)
@@ -57,6 +58,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     assert loaded and native._source_vision_enabled()
     assert native._source_action_prefix_enabled()
     assert native._source_embedding_enabled()
+    assert native._source_causal_cache_enabled()
     assert not hasattr(native, "_unrelated_private")
     assert not hasattr(package, "_source_vision_enabled")
 
@@ -107,6 +109,7 @@ def test_native_loader_rejects_invalid_source_ops_identity(
         (" \t,  ,", True),
         ("vision", True),
         ("embedding", True),
+        ("causal_cache", True),
         (" vision , rmsnorm ", True),
         (",rmsnorm,", True),
     ],
@@ -382,6 +385,7 @@ def test_native_source_preflight_bindings_match_frozen_configuration():
         ("_source_vision_enabled", "vision"),
         ("_source_action_prefix_enabled", "action_prefix"),
         ("_source_embedding_enabled", "embedding"),
+        ("_source_causal_cache_enabled", "causal_cache"),
     ):
         expected = (
             f'm.def("{symbol}", []() {{\n'
@@ -424,6 +428,10 @@ int main() {
   assert(parse("action_prefix").action_prefix && !parse("action_prefix").vision);
   assert(parse("embedding").embedding && !parse("embedding").vision);
   assert(parse("vision,embedding").vision && parse("vision,embedding").embedding);
+  assert(parse("causal_cache").causal_cache && !parse("causal_cache").vision);
+  assert(parse("vision,causal_cache").vision && parse("vision,causal_cache").causal_cache);
+  assert(parse("embedding,causal_cache").embedding &&
+         parse("embedding,causal_cache").causal_cache);
   for (auto value : {"all", "rope", "GELU", "gelu,", ",gelu", "gelu,unknown",
                      "vision,action_prefix", "action_prefix,vision"}) {
     bool rejected = false;
@@ -597,3 +605,43 @@ int main() {
   assert(!rmsnorm_plan(true, 0, 0, 0x200000, 32, 1024, 1e-20));
 }
 ''', sdk=True)
+
+
+def test_causal_cache_source_plan(tmp_path):
+    include = Path(os.environ.get("RPU_OPS_INCLUDE_DIR", ROOT.parent / "rpu_ops/include"))
+    if not (include / "rpu_ops/causal_attention_abi.hpp").is_file():
+        pytest.skip("causal-cache source SDK not selected")
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("C++ compiler unavailable")
+    cpp = tmp_path / "causal_cache_plan.cpp"
+    cpp.write_text(r'''
+#include "rpu_source_ops.h"
+#include <cassert>
+int main() {
+  using namespace rpu_source_ops;
+  auto k = causal_cache_plan(true, false, 0x40000100, 0x100000,
+                             384, 0, 8, 256, 8);
+  assert(k && k->register_count == 6 && k->cores == 8 && k->grid[0] == 24);
+  assert(k->regs[0] == 0x0100 && k->regs[1] == 0);
+  assert(k->regs[2] == 0x1000 && k->regs[3] == 0);
+  assert(k->regs[4] == 384 && k->regs[5] == 0);
+  auto v = causal_cache_plan(true, true, 0x40000100, 0x100000,
+                             384, 0, 8, 256, 8);
+  assert(v && v->grid[0] == 24);
+  assert(!causal_cache_plan(false, false, 0, 0x100000, 384, 0, 8, 256, 8));
+  assert(!causal_cache_plan(true, false, 0, 0x100000, 383, 0, 8, 256, 8));
+  assert(!causal_cache_plan(true, false, 0, 0x100000, 384, 1, 8, 256, 8));
+  assert(!causal_cache_plan(true, false, 0, 0x100000, 384, 0, 4, 256, 8));
+  assert(!causal_cache_plan(true, false, 0, 0x100000, 384, 0, 8, 128, 8));
+  assert(!causal_cache_plan(true, false, 0, 0x100000, 384, 0, 8, 256, 4));
+}
+''')
+    exe = tmp_path / "causal_cache_plan"
+    subprocess.run(
+        [compiler, "-std=c++17", "-DRPU_HAS_SOURCE_OPS=1",
+         "-DRPU_HAS_SOURCE_CAUSAL_CACHE=1", "-I", str(ROOT / "src/core"),
+         "-I", str(include), str(cpp), "-o", str(exe)],
+        check=True, capture_output=True, text=True,
+    )
+    subprocess.run([str(exe)], check=True, capture_output=True, text=True)

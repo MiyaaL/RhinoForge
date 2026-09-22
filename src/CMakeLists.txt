@@ -165,6 +165,7 @@ if(TARGET rpu_ops::rpu_ops)
     unset(RPU_OPS_HAS_VISION_ABI6 CACHE)
     unset(RPU_OPS_HAS_ACTION_PREFIX_ABI6 CACHE)
     unset(RPU_OPS_HAS_EMBEDDING_ABI6 CACHE)
+    unset(RPU_OPS_HAS_CAUSAL_CACHE_ABI6 CACHE)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/attention_abi.hpp>
 #include <rpu_ops/vision_projection.hpp>
@@ -186,6 +187,14 @@ int main() {
   auto plan = rpu_ops::abi::gather_embedding_f16(args);
   return plan.entry == rpu_ops::abi::Entry::GatherEmbeddingF16 ? 0 : 1;
 }" RPU_OPS_HAS_EMBEDDING_ABI6)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+#include <rpu_ops/causal_attention_abi.hpp>
+static_assert(rpu_ops::abi::version == 6);
+int main() {
+  const auto plan = rpu_ops::abi::causal_cache_insert(
+      {0, 384, 0, 0x100000, false});
+  return plan.register_count == 6 && plan.cores == 8 ? 0 : 1;
+}" RPU_OPS_HAS_CAUSAL_CACHE_ABI6)
     cmake_pop_check_state()
     if(RPU_OPS_HAS_VISION_ABI6)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_VISION=1)
@@ -196,6 +205,9 @@ int main() {
     if(RPU_OPS_HAS_EMBEDDING_ABI6)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_EMBEDDING=1)
     endif()
+    if(RPU_OPS_HAS_CAUSAL_CACHE_ABI6)
+        target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_CAUSAL_CACHE=1)
+    endif()
 endif()
 option(RPU_BUILD_SOURCE_OPS_GRAPH_TEST "Include the board-only source-library Graph test hook" OFF)
 if(RPU_BUILD_SOURCE_OPS_GRAPH_TEST)
@@ -204,6 +216,7 @@ if(RPU_BUILD_SOURCE_OPS_GRAPH_TEST)
     endif()
     target_sources(rpu_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/source_ops_graph_smoke.cpp")
     target_sources(rpu_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/source_rmsnorm_graph_smoke.cpp")
+    target_sources(rpu_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/source_causal_cache_graph_smoke.cpp")
 endif()
 target_include_directories(rpu_backend PRIVATE
     ${TORCH_INCLUDE_DIRS}

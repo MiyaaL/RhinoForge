@@ -2,6 +2,7 @@
 // LLaMA KV-Cache insert kernel launch functions
 
 #include "rpu_ops.h"
+#include "rpu_source_ops.h"
 #include "rpu_spm_allocator.h"
 #include "rhino_launch_buffer.h"
 #include "rhino_launch_queue.h"
@@ -509,6 +510,31 @@ static void validate_kvinsert_spm_rows(int64_t seq_len, int64_t spm_rows) {
                 spm_rows, " seq_len=", seq_len);
 }
 
+#ifdef RPU_HAS_SOURCE_CAUSAL_CACHE
+static bool source_causal_cache_exact_profile(
+        int64_t position, int64_t rows, int64_t num_kv_heads,
+        int64_t head_dim, int num_cores) {
+    return rpu_source_ops::configuration().causal_cache &&
+        position == 0 && rows == 384 && num_kv_heads == 8 &&
+        head_dim == 256 && num_cores == 8;
+}
+
+static void validate_source_causal_cache_operand(
+        const at::Tensor& cache, const char* what) {
+    constexpr int64_t kCapacityBlocks = 49;  // ceil(780 / 16)
+    TORCH_CHECK(
+        cache.device().type() == c10::DeviceType::PrivateUse1 &&
+            cache.dim() == 7 && cache.size(0) == 1 &&
+            cache.size(1) >= kCapacityBlocks && cache.size(2) == 1 &&
+            cache.size(3) == 16 && cache.size(4) == 8 &&
+            cache.size(5) == 16 && cache.size(6) == 16 &&
+            cache.scalar_type() == at::kHalf && cache.is_contiguous(),
+        what,
+        " source D256 profile requires a contiguous FP16 RPU cache with "
+        "physical shape [1,blocks>=49,1,16,8,16,16]");
+}
+#endif
+
 void rpu_launch_insert_kcache_spm_unified(
     at::Tensor &k_cache,         // DDR K-cache (swizzle format)
     int64_t position,
@@ -592,6 +618,53 @@ void rpu_launch_insert_kcache_spm_unified(
                            int64_t part_seq_len,
                            bool use_v16,
                            const char* path_tag) {
+#ifdef RPU_HAS_SOURCE_CAUSAL_CACHE
+        if (source_causal_cache_exact_profile(
+                part_position, part_seq_len, num_kv_heads, head_dim,
+                num_cores)) {
+            TORCH_CHECK(cache_batch_offset_elems == 0,
+                        "source K-cache profile requires the base cache owner");
+            TORCH_CHECK(kern_heads == 1 && kern_hdim == 256,
+                        "source K-cache profile requires one D256 head per core");
+            validate_source_causal_cache_operand(k_cache_operand, "K-cache");
+            const std::string kernel_name = "kcache_insert_d256_f16";
+            auto register_writer =
+                RpuKernelGraph::active().stage_kernel_ddr_registers(
+                    kernel_name,
+                    std::vector<GraphDdrRegisterOperandSpec>{
+                        GraphDdrRegisterOperandSpec{
+                            GraphDdrRegisterAbi{
+                                GraphDdrRegisterRole::KeyCache,
+                                GraphDdrRegisterAccess::Write,
+                                GraphDdrRegisterEncoding::DevAddrShift8LoHi,
+                                2, 3},
+                            k_cache_operand}});
+            const auto cache_address = RpuGetDevAddr(
+                k_cache_operand.data_ptr<c10::Half>());
+            const auto source_plan = rpu_source_ops::causal_cache_plan(
+                true, false, part_spm_addr, cache_address,
+                part_seq_len, part_position, num_kv_heads, head_dim,
+                num_cores);
+            TORCH_CHECK(source_plan,
+                        "source K-cache ABI rejected the exact D256/M384 profile");
+            rpu_ddr_flush(k_cache_operand.data_ptr<c10::Half>());
+            auto* kernel =
+                RpuKernelGraph::active().get_kernel_reset(kernel_name);
+            TORCH_CHECK(kernel != nullptr,
+                        "source K-cache D256 program unavailable");
+            TORCH_CHECK(rpu_ops::abi::apply(*kernel, *source_plan) == 0,
+                        "source K-cache D256 parameter binding failed");
+            register_writer.write(*kernel);
+            auto* queue = GET_QUEUE(num_cores);
+            queue->set_broadcast_mode(true);
+            queue->enqueu_kernel(
+                *kernel,
+                {source_plan->grid[0], source_plan->grid[1],
+                 source_plan->grid[2]},
+                {0, 1, 2, 3, 4, 5, 6, 7});
+            return;
+        }
+#endif
         const KernelId kernel_id = use_v16
             ? KernelId::LLAMA_INSERT_KCACHE_V16
             : KernelId::LLAMA_INSERT_KCACHE;
@@ -781,6 +854,53 @@ void rpu_launch_insert_vcache_spm_unified(
                            int64_t part_seq_len,
                            bool use_v16,
                            const char* path_tag) {
+#ifdef RPU_HAS_SOURCE_CAUSAL_CACHE
+        if (source_causal_cache_exact_profile(
+                part_position, part_seq_len, num_kv_heads, head_dim,
+                num_cores)) {
+            TORCH_CHECK(cache_batch_offset_elems == 0,
+                        "source V-cache profile requires the base cache owner");
+            TORCH_CHECK(kern_heads == 1 && kern_hdim == 256,
+                        "source V-cache profile requires one D256 head per core");
+            validate_source_causal_cache_operand(v_cache_operand, "V-cache");
+            const std::string kernel_name = "vcache_insert_d256_f16";
+            auto register_writer =
+                RpuKernelGraph::active().stage_kernel_ddr_registers(
+                    kernel_name,
+                    std::vector<GraphDdrRegisterOperandSpec>{
+                        GraphDdrRegisterOperandSpec{
+                            GraphDdrRegisterAbi{
+                                GraphDdrRegisterRole::ValueCache,
+                                GraphDdrRegisterAccess::Write,
+                                GraphDdrRegisterEncoding::DevAddrShift8LoHi,
+                                2, 3},
+                            v_cache_operand}});
+            const auto cache_address = RpuGetDevAddr(
+                v_cache_operand.data_ptr<c10::Half>());
+            const auto source_plan = rpu_source_ops::causal_cache_plan(
+                true, true, part_spm_addr, cache_address,
+                part_seq_len, part_position, num_kv_heads, head_dim,
+                num_cores);
+            TORCH_CHECK(source_plan,
+                        "source V-cache ABI rejected the exact D256/M384 profile");
+            rpu_ddr_flush(v_cache_operand.data_ptr<c10::Half>());
+            auto* kernel =
+                RpuKernelGraph::active().get_kernel_reset(kernel_name);
+            TORCH_CHECK(kernel != nullptr,
+                        "source V-cache D256 program unavailable");
+            TORCH_CHECK(rpu_ops::abi::apply(*kernel, *source_plan) == 0,
+                        "source V-cache D256 parameter binding failed");
+            register_writer.write(*kernel);
+            auto* queue = GET_QUEUE(num_cores);
+            queue->set_broadcast_mode(true);
+            queue->enqueu_kernel(
+                *kernel,
+                {source_plan->grid[0], source_plan->grid[1],
+                 source_plan->grid[2]},
+                {0, 1, 2, 3, 4, 5, 6, 7});
+            return;
+        }
+#endif
         const KernelId kernel_id = use_v16
             ? KernelId::LLAMA_INSERT_VCACHE_V16
             : KernelId::LLAMA_INSERT_VCACHE;
