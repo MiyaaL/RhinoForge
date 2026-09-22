@@ -1541,32 +1541,60 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_cs") + (uint32_t)(Kc * lkey * 2),     D("gdn_cs") + (uint32_t)(Kc * lkey * 2),     D("gdn_c_k_pad"), hist * lkey, ValuOpType::MAX, c10::Half(1.0f), nc);
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2), D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2), D("gdn_c_v_pad"), hist * lval, ValuOpType::MAX, c10::Half(1.0f), nc);
         if (N_seg > 1) {
-            // The source kernel balances the remainder over the first segments,
-            // while the release kernel puts the full remainder before segment 1.
-            // Select the matching boundary formula without changing Graph topology.
-            // Copy each of the seven nonzero segment halos with a fixed-size
-            // multi-core SPM copy.  This keeps node count and grid dimensions
-            // identical for every logical length in a prefix bucket while the
-            // replay-updated addresses select the matching segment boundaries.
-            // Segment 0 reads pad directly and never consumes halo[0].
-            auto emit_halo = [&](const char* pad_n, const char* halo_n,
-                                 int64_t l) {
-                for (int64_t segment = 1; segment < N_seg; ++segment) {
-                    const int64_t first = balanced_halo
-                        ? balanced_conv_segment_first(Lv, N_seg, segment)
-                        : front_loaded_conv_segment_first(Lv, N_seg, segment);
-                    const uint32_t source =
-                        D(pad_n) + (uint32_t)(first * l * 2);
-                    const uint32_t destination =
-                        D(halo_n) + (uint32_t)(segment * hist * l * 2);
-                    rpu_launch_eltwise_binary_spm_kernel(
-                        source, source, destination, hist * l,
-                        ValuOpType::MAX, c10::Half(1.0f), nc);
+            if (balanced_halo) {
+                // The source kernel balances the remainder over the first
+                // segments. Copy all seven nonzero segment halos with fixed-size
+                // multi-core SPM copies so logical lengths in one prefix bucket
+                // keep identical node counts and grid dimensions on replay.
+                auto emit_balanced_halo = [&](const char* pad_n,
+                                              const char* halo_n, int64_t l) {
+                    for (int64_t segment = 1; segment < N_seg; ++segment) {
+                        const int64_t first = balanced_conv_segment_first(
+                            Lv, N_seg, segment);
+                        const uint32_t source =
+                            D(pad_n) + (uint32_t)(first * l * 2);
+                        const uint32_t destination =
+                            D(halo_n) +
+                            (uint32_t)(segment * hist * l * 2);
+                        rpu_launch_eltwise_binary_spm_kernel(
+                            source, source, destination, hist * l,
+                            ValuOpType::MAX, c10::Half(1.0f), nc);
+                    }
+                };
+                emit_balanced_halo(
+                    "gdn_c_q_pad", "gdn_c_q_halo", lkey);
+                emit_balanced_halo(
+                    "gdn_c_k_pad", "gdn_c_k_halo", lkey);
+                emit_balanced_halo(
+                    "gdn_c_v_pad", "gdn_c_v_halo", lval);
+            } else {
+                // Preserve the release kernels exact front-loaded halo path.
+                // Its two slice grids are fixed across logical lengths; only
+                // source addresses and strides are rebound during replay.
+                const int64_t seg_len = Lv / N_seg;
+                const int64_t seg_rem = Lv % N_seg;
+                auto emit_front_loaded_halo = [&](int c, const char* pad_n,
+                                                   const char* halo_n,
+                                                   int64_t l) {
+                    rpu_launch_slice_spm_kernel(
+                        addr(c, pad_n), addr(c, halo_n),
+                        {1, seg_len, l}, {1, hist, l}, {0, 0, 0}, 1);
+                    rpu_launch_slice_spm_kernel(
+                        addr(c, pad_n) +
+                            (uint32_t)((seg_rem + seg_len) * l * 2),
+                        addr(c, halo_n) + (uint32_t)(hist * l * 2),
+                        {N_seg - 1, seg_len, l},
+                        {N_seg - 1, hist, l}, {0, 0, 0}, 1);
+                };
+                for (int c = 0; c < nc; ++c) {
+                    emit_front_loaded_halo(
+                        c, "gdn_c_q_pad", "gdn_c_q_halo", lkey);
+                    emit_front_loaded_halo(
+                        c, "gdn_c_k_pad", "gdn_c_k_halo", lkey);
+                    emit_front_loaded_halo(
+                        c, "gdn_c_v_pad", "gdn_c_v_halo", lval);
                 }
-            };
-            emit_halo("gdn_c_q_pad", "gdn_c_q_halo", lkey);
-            emit_halo("gdn_c_k_pad", "gdn_c_k_halo", lkey);
-            emit_halo("gdn_c_v_pad", "gdn_c_v_halo", lval);
+            }
         }
         // cso (new conv carry = last hist inputs; only the top segment stores it) is written
         // straight into gdn_cs at the same path-major offsets decode uses → the shared tail's
