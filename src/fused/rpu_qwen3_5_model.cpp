@@ -1515,8 +1515,7 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         rpu_launch_eltwise_unary_spm_kernel(cs_k + (uint32_t)((Kc - 1) * lkey * 2), D("gdn_c_key"),   lkey, ValuOpType::SILU, false, nc);
         rpu_launch_eltwise_unary_spm_kernel(cs_v + (uint32_t)((Kc - 1) * lval * 2), D("gdn_c_value"), lval, ValuOpType::SILU, false, nc);
     } else {
-        const int64_t N_seg = (Lv >= 32) ? 8 : 1, seg_len = Lv / N_seg;
-        const int64_t seg_rem = Lv % N_seg;
+        const int64_t N_seg = (Lv >= 32) ? 8 : 1;
         // pad[0:hist] = prev-chunk conv carry, copied from gdn_cs (loaded from the DDR cache at
         // setup; fresh chunk 0 = 0 since the cache inits to 0). gdn_cs is path-major, SAME offsets
         // as decode's cs_q/cs_k/cs_v (q@+0, k@+Kc·lkey, v@+Kc·2lkey). The conv below writes the NEW
@@ -1526,48 +1525,29 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_cs") + (uint32_t)(Kc * lkey * 2),     D("gdn_cs") + (uint32_t)(Kc * lkey * 2),     D("gdn_c_k_pad"), hist * lkey, ValuOpType::MAX, c10::Half(1.0f), nc);
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2), D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2), D("gdn_c_v_pad"), hist * lval, ValuOpType::MAX, c10::Half(1.0f), nc);
         if (N_seg > 1) {
-            // The source kernel balances the remainder over the first
-            // segments:
+            // The source kernel balances the remainder over the first segments:
             //   first(s) = s * base + min(s, rem).
-            // Split s=1..7 into two constant-stride ranges so every path/core
-            // still emits exactly two slice nodes. Segment 0 reads pad
-            // directly, so rem<=1 uses halo[0] as an unused dummy destination
-            // for the otherwise-empty early range.
-            // PER-CORE: slice uses an explicit global per-core base+offset address,
-            // so issue one single-core launch per core at addr(c,·); otherwise cores
-            // 1..nc-1's halo stays UNWRITTEN (conv reads NaN).
-            auto emit_halo = [&](int c, const char* pad_n, const char* halo_n, int64_t l) {
-                if (seg_rem > 1) {
-                    rpu_launch_slice_spm_kernel(
-                        addr(c, pad_n) +
-                            (uint32_t)(balanced_conv_segment_first(
-                                Lv, N_seg, 1) * l * 2),
-                        addr(c, halo_n) +
-                            (uint32_t)(hist * l * 2),
-                        {seg_rem - 1, seg_len + 1, l},
-                        {seg_rem - 1, hist, l}, {0, 0, 0}, 1);
-                } else {
-                    rpu_launch_slice_spm_kernel(
-                        addr(c, pad_n), addr(c, halo_n),
-                        // Keep a sliced axis: slice_spm rejects shape-equal copies.
-                        {1, hist + 1, l}, {1, hist, l}, {0, 0, 0}, 1);
+            // Copy each of the seven nonzero segment halos with a fixed-size
+            // multi-core SPM copy.  This keeps node count and grid dimensions
+            // identical for every logical length in a prefix bucket while the
+            // replay-updated addresses select the exact balanced boundaries.
+            // Segment 0 reads pad directly and never consumes halo[0].
+            auto emit_halo = [&](const char* pad_n, const char* halo_n,
+                                 int64_t l) {
+                for (int64_t segment = 1; segment < N_seg; ++segment) {
+                    const uint32_t source =
+                        D(pad_n) + (uint32_t)(balanced_conv_segment_first(
+                            Lv, N_seg, segment) * l * 2);
+                    const uint32_t destination =
+                        D(halo_n) + (uint32_t)(segment * hist * l * 2);
+                    rpu_launch_eltwise_binary_spm_kernel(
+                        source, source, destination, hist * l,
+                        ValuOpType::MAX, c10::Half(1.0f), nc);
                 }
-                const int64_t late_first = std::max<int64_t>(seg_rem, 1);
-                rpu_launch_slice_spm_kernel(
-                    addr(c, pad_n) +
-                        (uint32_t)(balanced_conv_segment_first(
-                            Lv, N_seg, late_first) * l * 2),
-                    addr(c, halo_n) +
-                        (uint32_t)(late_first * hist * l * 2),
-                    {N_seg - late_first, seg_len, l},
-                    {N_seg - late_first, hist, l},
-                    {0, 0, 0}, 1);
             };
-            for (int c = 0; c < nc; ++c) {
-                emit_halo(c, "gdn_c_q_pad", "gdn_c_q_halo", lkey);
-                emit_halo(c, "gdn_c_k_pad", "gdn_c_k_halo", lkey);
-                emit_halo(c, "gdn_c_v_pad", "gdn_c_v_halo", lval);
-            }
+            emit_halo("gdn_c_q_pad", "gdn_c_q_halo", lkey);
+            emit_halo("gdn_c_k_pad", "gdn_c_k_halo", lkey);
+            emit_halo("gdn_c_v_pad", "gdn_c_v_halo", lval);
         }
         // cso (new conv carry = last hist inputs; only the top segment stores it) is written
         // straight into gdn_cs at the same path-major offsets decode uses → the shared tail's
