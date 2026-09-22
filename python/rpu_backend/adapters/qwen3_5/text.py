@@ -1395,4 +1395,9 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
     cache.update_position(real_len)
     if real_len != seq_len:
         out = out[:, :real_len]
-    return out
+    # The native Graph path writes into a shape-keyed stable buffer.  The
+    # capture scope has ended above, so snapshot the logical result now: doing
+    # this inside ``with ctx`` would copy stale data before Graph ``end()`` has
+    # submitted the recorded work, while returning the stable buffer would let
+    # a later same-shape forward overwrite an output retained by the caller.
+    return out.clone()

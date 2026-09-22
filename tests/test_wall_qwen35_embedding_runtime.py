@@ -211,11 +211,17 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
     class GraphCache:
         def __init__(self):
             self.signatures = []
+            self.capture_active = False
 
         @contextlib.contextmanager
         def capture(self, signature):
             self.signatures.append(signature)
-            yield
+            assert not self.capture_active
+            self.capture_active = True
+            try:
+                yield
+            finally:
+                self.capture_active = False
 
         def evict(self, _signature):
             pytest.fail("fixed bucket entries must be retained")
@@ -256,6 +262,22 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
 
     cache = Cache()
     valid_updates = []
+    stable_output = torch.empty((1, 320, 4), dtype=torch.float16)
+    clone_events = []
+    original_clone = torch.Tensor.clone
+
+    def stable_forward(_handle, hidden, *_args):
+        stable_output.copy_(hidden)
+        return stable_output
+
+    def tracked_clone(tensor, *args, **kwargs):
+        if (
+            tensor.untyped_storage().data_ptr()
+            == stable_output.untyped_storage().data_ptr()
+        ):
+            clone_events.append((graph_cache.capture_active, tuple(tensor.shape)))
+        return original_clone(tensor, *args, **kwargs)
+
     monkeypatch.setattr(
         torch.ops.rpu,
         "qwen3_5_resolve_prefill_chunk_size",
@@ -271,7 +293,7 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
     monkeypatch.setattr(
         torch.ops.rpu,
         "qwen3_5_forward",
-        lambda _handle, hidden, *_args: hidden.clone(),
+        stable_forward,
         raising=False,
     )
     monkeypatch.setattr(
@@ -287,11 +309,12 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
             "pre-padded hidden must not allocate a zero tail with torch.cat"
         ),
     )
+    monkeypatch.setattr(torch.Tensor, "clone", tracked_clone)
 
     outputs = []
-    for valid_rows in (299, 300):
+    for valid_rows, fill in ((299, 1.0), (300, 2.0), (299, 1.0)):
         cache.position = 0
-        hidden = torch.randn((1, 320, 4), dtype=torch.float16)
+        hidden = torch.full((1, 320, 4), fill, dtype=torch.float16)
         outputs.append(
             text.run_qwen3_5_text(
                 model, hidden, cache, valid_input_len=valid_rows
@@ -309,9 +332,18 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
             "position": 0,
         }
 
-    assert valid_updates == [299, 300]
+    assert valid_updates == [299, 300, 299]
     assert graph_cache.signatures[0] == graph_cache.signatures[1]
-    assert outputs[0].data_ptr() != outputs[1].data_ptr()
+    assert graph_cache.signatures[1] == graph_cache.signatures[2]
+    assert clone_events == [
+        (False, (1, 299, 4)),
+        (False, (1, 300, 4)),
+        (False, (1, 299, 4)),
+    ]
+    assert len({value.data_ptr() for value in outputs}) == 3
+    assert torch.equal(outputs[0], torch.ones_like(outputs[0]))
+    assert torch.equal(outputs[1], torch.full_like(outputs[1], 2.0))
+    assert torch.equal(outputs[2], torch.ones_like(outputs[2]))
 
 
 def test_bucketed_embedding_vision_prefill_build_then_replay_contract(
