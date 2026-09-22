@@ -50,6 +50,20 @@ namespace {
 // Matches QWEN3_5_TOTAL_PADDING_CAP (63 alignment + 64 optional rows).
 constexpr int64_t kGdnPrefillPaddingCap = 127;
 
+constexpr int64_t balanced_conv_segment_first(
+    int64_t rows, int64_t segments, int64_t segment) {
+    return segment * (rows / segments)
+        + std::min<int64_t>(segment, rows % segments);
+}
+
+static_assert(balanced_conv_segment_first(299, 8, 1) == 38);
+static_assert(balanced_conv_segment_first(299, 8, 2) == 76);
+static_assert(balanced_conv_segment_first(313, 8, 1) == 40);
+static_assert(balanced_conv_segment_first(321, 8, 1) == 41);
+static_assert(balanced_conv_segment_first(383, 8, 1) == 48);
+static_assert(balanced_conv_segment_first(383, 8, 2) == 96);
+static_assert(balanced_conv_segment_first(383, 8, 7) == 336);
+
 constexpr int64_t kWallActionNumLayers = 24;
 constexpr int64_t kWallActionHiddenSize = 1024;
 constexpr int64_t kWallActionIntermediateSize = 2048;
@@ -1502,7 +1516,7 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         rpu_launch_eltwise_unary_spm_kernel(cs_v + (uint32_t)((Kc - 1) * lval * 2), D("gdn_c_value"), lval, ValuOpType::SILU, false, nc);
     } else {
         const int64_t N_seg = (Lv >= 32) ? 8 : 1, seg_len = Lv / N_seg;
-        const int64_t seg_rem = Lv % N_seg;   // remainder-in-seg0 (matches kernel _seg_lo / launcher reg[22])
+        const int64_t seg_rem = Lv % N_seg;
         // pad[0:hist] = prev-chunk conv carry, copied from gdn_cs (loaded from the DDR cache at
         // setup; fresh chunk 0 = 0 since the cache inits to 0). gdn_cs is path-major, SAME offsets
         // as decode's cs_q/cs_k/cs_v (q@+0, k@+Kc·lkey, v@+Kc·2lkey). The conv below writes the NEW
@@ -1511,25 +1525,41 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_cs"),                               D("gdn_cs"),                               D("gdn_c_q_pad"), hist * lkey, ValuOpType::MAX, c10::Half(1.0f), nc);
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_cs") + (uint32_t)(Kc * lkey * 2),     D("gdn_cs") + (uint32_t)(Kc * lkey * 2),     D("gdn_c_k_pad"), hist * lkey, ValuOpType::MAX, c10::Half(1.0f), nc);
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2), D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2), D("gdn_c_v_pad"), hist * lval, ValuOpType::MAX, c10::Half(1.0f), nc);
-        if (N_seg > 1) {  // halo[bz] = pad[_seg_lo(bz)]: the L%8 remainder goes ENTIRELY to seg0
-            // (base=L/8, rem=L%8; kernel/launcher reg[22]=seg_rem), so the 8 halo starts are
-            // {0, rem+base, rem+2base, …}.  Always emit the same TWO slice nodes:
-            // seg0 = pad[0:hist] (conv history), seg1..N-1 = pad[rem+bz*base]
-            // (stride base from row rem+base → halo rows [hist:]).  For rem==0
-            // this is equivalent to the old single strided slice, but the fixed
-            // node topology lets different real lengths in one prefix bucket
-            // replay without a graph cursor shift.
+        if (N_seg > 1) {
+            // The source kernel balances the remainder over the first
+            // segments:
+            //   first(s) = s * base + min(s, rem).
+            // Split s=1..7 into two constant-stride ranges so every path/core
+            // still emits exactly two slice nodes. Segment 0 reads pad
+            // directly, so rem<=1 uses halo[0] as an unused dummy destination
+            // for the otherwise-empty early range.
             // PER-CORE: slice uses an explicit global per-core base+offset address,
             // so issue one single-core launch per core at addr(c,·); otherwise cores
             // 1..nc-1's halo stays UNWRITTEN (conv reads NaN).
             auto emit_halo = [&](int c, const char* pad_n, const char* halo_n, int64_t l) {
-                rpu_launch_slice_spm_kernel(addr(c, pad_n), addr(c, halo_n),
-                                            {1, seg_len, l}, {1, hist, l},
-                                            {0, 0, 0}, 1);
+                if (seg_rem > 1) {
+                    rpu_launch_slice_spm_kernel(
+                        addr(c, pad_n) +
+                            (uint32_t)(balanced_conv_segment_first(
+                                Lv, N_seg, 1) * l * 2),
+                        addr(c, halo_n) +
+                            (uint32_t)(hist * l * 2),
+                        {seg_rem - 1, seg_len + 1, l},
+                        {seg_rem - 1, hist, l}, {0, 0, 0}, 1);
+                } else {
+                    rpu_launch_slice_spm_kernel(
+                        addr(c, pad_n), addr(c, halo_n),
+                        {1, hist, l}, {1, hist, l}, {0, 0, 0}, 1);
+                }
+                const int64_t late_first = std::max<int64_t>(seg_rem, 1);
                 rpu_launch_slice_spm_kernel(
-                    addr(c, pad_n) + (uint32_t)((seg_rem + seg_len) * l * 2),
-                    addr(c, halo_n) + (uint32_t)(hist * l * 2),
-                    {N_seg - 1, seg_len, l}, {N_seg - 1, hist, l},
+                    addr(c, pad_n) +
+                        (uint32_t)(balanced_conv_segment_first(
+                            Lv, N_seg, late_first) * l * 2),
+                    addr(c, halo_n) +
+                        (uint32_t)(late_first * hist * l * 2),
+                    {N_seg - late_first, seg_len, l},
+                    {N_seg - late_first, hist, l},
                     {0, 0, 0}, 1);
             };
             for (int c = 0; c < nc; ++c) {
@@ -2331,7 +2361,18 @@ ModelStaticConfig Qwen3_5Model::static_config() {
     ModelStaticConfig cfg;
     cfg.num_layers = num_layers();
     cfg.cross_layer_batch_size = num_layers();   // single group (mirror Qwen3)
-    cfg.fast_replay_skip_layer_loop = fast_replay_active_;
+    // Source convolution consumes the logical row count and derives balanced
+    // halo offsets from it. Those kernel registers must be rebound when two
+    // logical lengths share one physical prefix bucket. Re-walking a retained
+    // graph updates mutable kernel parameters without changing its topology or
+    // cache identity.
+    bool source_conv_requires_rebind = false;
+#ifdef RPU_HAS_SOURCE_LANG
+    source_conv_requires_rebind = qwen35_lang_source::selected(
+        rpu_source_ops::LangOp::Conv, action_mode_);
+#endif
+    cfg.fast_replay_skip_layer_loop =
+        fast_replay_active_ && !source_conv_requires_rebind;
     if (action_step_active_) {
         cfg.pre_layers_fn = reinterpret_cast<void (FusedModelBase::*)()>(
             &Qwen3_5Model::emit_action_input_projection);
