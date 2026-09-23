@@ -29,6 +29,12 @@ framework's named-kernel Graph path, and freeze selection for the process.
 Validate parameter/address units and fallback geometry before board runs;
 record standalone Launch-batch results separately from Graph BUILD/REPLAY and
 model quality. [Source-library boundary](concepts/launch-runtime.md).
+For Wall GDN language layout migration, audit retained Graph kernel counts by
+physical prefix bucket: the `slice` source path replaces eight per-core
+last-axis launches with one TP8 launch, and `transpose` covers only the
+`[64,2,1/128]` and `[2,64,128]` local-SPM layouts. Keep Decode and other
+release paths explicit until their own source profiles pass independent FP32
+and Graph gates.
 For the complete Wall Vision source path, select `RPU_SOURCE_OPS=vision` before
 import and verify ABI 6 before weight conversion. Use an empty selector for the
 Reference Vision arm so the component comparison changes only Vision.

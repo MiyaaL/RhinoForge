@@ -93,6 +93,28 @@ inline void launch(abi::LaunchPlan plan, const char* operation) {
 }
 #endif
 
+// Transpose only the bounded Wall GDN [64,2,1/128] and [2,64,128]
+// local-SPM layouts. Each physical core owns its own storage at this offset.
+inline bool transpose_nbc_gdn(std::uint32_t input, std::uint32_t output,
+                              int64_t b, int64_t n, int64_t c,
+                              bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    if (!selected(rpu_source_ops::LangOp::Transpose, action_mode)) return false;
+    if (!((b == 64 && n == 2 && (c == 1 || c == 128)) ||
+          (b == 2 && n == 64 && c == 128))) return false;
+    launch(abi::lang_transpose_nbc_f16({
+               offset(output), offset(input),
+               static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(n),
+               static_cast<std::uint32_t>(c)}),
+           "GDN N/B transpose");
+    return true;
+#else
+    (void)input; (void)output; (void)b; (void)n; (void)c;
+    (void)action_mode;
+    return false;
+#endif
+}
+
 // Copy the exact Wall GDN last-axis slices in one TP8 broadcast launch.
 // The release helper emits eight per-core launches for the same operation.
 inline bool slice_last_gdn(std::uint32_t input, std::uint32_t output,

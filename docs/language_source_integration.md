@@ -52,10 +52,13 @@ The candidate process requires exactly:
 ```text
 RPU_SOURCE_OPS=lang
 RPU_QWEN35_LANG_SOURCE_OPS=<non-empty strict selector>
-TMPDIR=/mnt/miyaa/tmp
+TMPDIR=/mnt/nvme/miyaa/work/tmp
 ```
 
-`all` selects ordinary QKV and excludes compact QKV. Compact QKV must run in a
+`slice` selects the two exact GDN last-axis layouts; `transpose` selects the
+exact GDN C128 and C1 N/B layouts. Other shape profiles retain the release
+path. Neither selector extends the Decode source envelope. `all` selects
+ordinary QKV and excludes compact QKV. Compact QKV must run in a
 separate fresh process because it has a different intermediate layout and is
 the final, higher-risk board case.
 
@@ -90,6 +93,8 @@ times. For one complete Wall prefill Graph the fixed counts are:
 | fill | 144 |
 | RoPE | 12 |
 | SiLU-mul | 42 |
+| GDN last-axis slice | `18(2+2N)` |
+| GDN `[B,N,C] -> [N,B,C]` transpose, C128 / C1 | `72N` / `36N` |
 
 For `N=M/64`, the four fixed BMM counts are respectively `18N`,
 `18(1+N)`, `18(2+N)`, and `36N`; generic BMM must be zero. Decode permits only
@@ -127,12 +132,12 @@ Generate gold in a board-free process. The default bucket list covers the full
 envelope; `--buckets 320,384` is the minimum diagnostic scope.
 
 ```bash
-TMPDIR=/mnt/miyaa/tmp \
+TMPDIR=/mnt/nvme/miyaa/work/tmp \
 PYTHONPATH=/path/to/exact/RhinoForge/worktree/python \
 RPU_SOURCE_OPS= RPU_QWEN35_LANG_SOURCE_OPS= \
 python tests/lang_source_integration_validation.py gold \
   --checkpoint /mnt/nvme/miyaa/work/ckpt/0_200000 \
-  --output /mnt/miyaa/tmp/wall-lang-gold
+  --output /mnt/nvme/miyaa/work/tmp/wall-lang-gold
 ```
 
 After the final commit, perform a clean native rebuild and assemble the package
@@ -144,23 +149,29 @@ outside the package, and any packaged Python source mismatch.
 ```bash
 python scripts/generate_rhinoforge_build_identity.py \
   --source-root /path/to/final/RhinoForge/worktree \
-  --package-dir /mnt/miyaa/tmp/lang-artifact/package/rpu_backend \
+  --package-dir /mnt/nvme/miyaa/work/tmp/lang-artifact/package/rpu_backend \
   --native-extension \
-    /mnt/miyaa/tmp/lang-artifact/package/rpu_backend/rpu_backend.so
+    /mnt/nvme/miyaa/work/tmp/lang-artifact/package/rpu_backend/rpu_backend.so
 ```
 
-Run the candidate in a fresh process through the board lease. The package,
+Run the candidate in a fresh process through the board lease. If the local
+Python environment has an editable RhinoForge installation, its
+`ScikitBuildRedirectingFinder` takes priority over `PYTHONPATH`. Remove that
+finder in the process bootstrap before importing `rpu_backend` and verify
+`importlib.util.find_spec("rpu_backend").origin` resolves inside the reviewed
+package. A stale editable extension will fail the build-identity check.
+The package,
 `librpu_ops`, Rhino Launch, and operator asset must use explicit paths.
 `--rpu-ops-root` must name the exact source tree recorded by the installed
 `build.json`; another checkout with the same branch name is insufficient.
 
 ```bash
-TMPDIR=/mnt/miyaa/tmp \
-MPLCONFIGDIR=/mnt/miyaa/tmp/wall-lang-mplconfig \
+TMPDIR=/mnt/nvme/miyaa/work/tmp \
+MPLCONFIGDIR=/mnt/nvme/miyaa/work/tmp/wall-lang-mplconfig \
 PYTHONPATH=/path/to/reviewed/artifact/package \
-LD_LIBRARY_PATH=/path/to/rpu_ops/install/lib:/path/to/rhino/launch/lib \
+LD_LIBRARY_PATH=/path/to/micromamba/env/lib:/path/to/rhino/launch/lib:/path/to/rpu_ops/install/lib \
 RPU_KERNEL_LIB_PATH=/path/to/release/kernel.ref \
-RPU_OPS_LIBRARY=/path/to/rpu_ops/install/lib/librpu_ops.so.7 \
+RPU_OPS_LIBRARY=/path/to/rpu_ops/install/lib/librpu_ops.so.10 \
 RHINO_LAUNCH_LIB_DIR=/path/to/rhino/launch/lib \
 RPU_SOURCE_OPS=lang RPU_QWEN35_LANG_SOURCE_OPS=all \
 RPU_GRAPH_MAX_SEGMENT_ENTRIES=32768 \
@@ -169,13 +180,13 @@ RPU_GRAPH_MAX_SEGMENT_INSTRUCTION_MB=64 \
 LKN_MAX_BATCH_ENTRIES=65536 LKN_KD_BUF_MB=16 LKN_INSTR_BUF_MB=128 \
 python tests/lang_source_integration_validation.py candidate \
   --checkpoint /mnt/nvme/miyaa/work/ckpt/0_200000 \
-  --gold /mnt/miyaa/tmp/wall-lang-gold \
+  --gold /mnt/nvme/miyaa/work/tmp/wall-lang-gold \
   --rpu-ops-root /path/to/exact/rpu_ops/worktree \
-  --output /mnt/miyaa/tmp/wall-lang-candidate
+  --output /mnt/nvme/miyaa/work/tmp/wall-lang-candidate
 ```
 
 Both `--gold` and `--output` must resolve to strict subdirectories of
-`/mnt/miyaa/tmp` and remain outside the source worktree. For a candidate run,
+`/mnt/nvme/miyaa/work/tmp` and remain outside the source worktree. For a candidate run,
 gold must already exist as a directory and the two paths must be disjoint: they
 cannot be equal or ancestors of one another. The output directory is private
 and contains `receipt.json`, incremental `partial.json`, `teardown.json`, one

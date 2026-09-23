@@ -1778,11 +1778,15 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     // a pure base+offset view (no slice/insert). Phase 4's ops are all per-(h,n)-group batched ops
     // (HN batch), agnostic to (h,n) vs (n,h) ordering, so the result is bit-identical to head-major.
     auto permute_nmajor = [&](uint32_t in_base, uint32_t out_base, int64_t Dl) {
-        for (int64_t ni = 0; ni < N; ++ni)
-            rpu_launch_permute3d_spm_kernel(
-                in_base  + (uint32_t)(ni * C  * Hc * Dl * 2),   // block ni: [C, Hc, Dl]
-                out_base + (uint32_t)(ni * Hc * C  * Dl * 2),   // block ni: [Hc, C, Dl]
-                C, Hc, Dl, {1, 0, 2}, nc);
+        for (int64_t ni = 0; ni < N; ++ni) {
+            const auto input = in_base + (uint32_t)(ni * C * Hc * Dl * 2);
+            const auto output = out_base + (uint32_t)(ni * Hc * C * Dl * 2);
+            if (!qwen35_lang_source::transpose_nbc_gdn(
+                    input, output, C, Hc, Dl, action_mode_)) {
+                rpu_launch_permute3d_spm_kernel(
+                    input, output, C, Hc, Dl, {1, 0, 2}, nc);
+            }
+        }
     };
     permute_nmajor(rq,               D("gdn_c_q_h"),    Dk);
     permute_nmajor(rk,               D("gdn_c_k_h"),    Dk);
@@ -1868,11 +1872,17 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     // final transpose: core_attn_out N-major [N,Hc,C,Dv] -> token-major [L,Hc,Dv] (= [N,C,Hc,Dv]),
     // N independent 3D {1,0,2} transposes ([Hc,C,Dv]->[C,Hc,Dv]), one per sub-chunk (no 4D permute).
     // Pad rows [Lv:L] carry zeroed output; the adapter slices them off the logits.
-    for (int64_t ni = 0; ni < N; ++ni)
-        rpu_launch_permute3d_spm_kernel(
-            D("gdn_c_coreout") + (uint32_t)(ni * Hc * C * Dv * 2),   // block ni: [Hc, C, Dv]
-            D("gdn_c_out_tok") + (uint32_t)(ni * C  * Hc * Dv * 2),  // block ni: [C, Hc, Dv]
-            Hc, C, Dv, {1, 0, 2}, nc);
+    for (int64_t ni = 0; ni < N; ++ni) {
+        const auto input = D("gdn_c_coreout") +
+            (uint32_t)(ni * Hc * C * Dv * 2);
+        const auto output = D("gdn_c_out_tok") +
+            (uint32_t)(ni * C * Hc * Dv * 2);
+        if (!qwen35_lang_source::transpose_nbc_gdn(
+                input, output, Hc, C, Dv, action_mode_)) {
+            rpu_launch_permute3d_spm_kernel(
+                input, output, Hc, C, Dv, {1, 0, 2}, nc);
+        }
+    }
     }  // end prefill (chunked delta-rule)
 
     // ── Phase 6 tail (SHARED decode + prefill): RMSNormGated (norm-then-gate) + out_proj
