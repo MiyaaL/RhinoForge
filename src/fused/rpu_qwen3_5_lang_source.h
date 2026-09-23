@@ -167,10 +167,10 @@ inline void gdn_rmsnorm(std::uint32_t input, std::uint32_t output,
                         std::uint32_t weight, int64_t rows, int64_t cols,
                         double epsilon, bool action_mode) {
 #ifdef RPU_HAS_SOURCE_LANG
-    if (selected(rpu_source_ops::LangOp::RmsNorm, action_mode)) {
-        TORCH_CHECK(cols == 128 && rows >= 128 && rows <= 768 &&
-                        rows % 128 == 0 && epsilon == 1.0e-6,
-                    "source Wall GDN RMSNorm requires bucketed C128/M128..768");
+    // Decode has only a few GDN rows and retains the existing release path.
+    if (selected(rpu_source_ops::LangOp::RmsNorm, action_mode) &&
+        cols == 128 && rows >= 128 && rows <= 768 &&
+        rows % 128 == 0 && epsilon == 1.0e-6) {
         launch(abi::rmsnorm_gdn_f16({
                    offset(output), offset(input), offset(weight),
                    static_cast<std::uint32_t>(rows),
