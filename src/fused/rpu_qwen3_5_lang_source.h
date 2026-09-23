@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace qwen35_lang_source {
@@ -36,8 +37,13 @@ inline bool prefill_rows(int64_t rows) {
 }
 
 #ifdef RPU_HAS_SOURCE_LANG
+inline thread_local bool diagnostic_l0_rmsnorm_allow = false;
+
 inline bool selected(rpu_source_ops::LangOp op, bool action_mode) {
     const auto& source = rpu_source_ops::configuration();
+    if (op == rpu_source_ops::LangOp::RmsNorm &&
+        std::getenv("RPU_QWEN35_DIAG_RMSNORM_L0_ONLY") != nullptr &&
+        !diagnostic_l0_rmsnorm_allow) return false;
     return !action_mode && source.lang && source.lang_ops.selected(op);
 }
 #endif
