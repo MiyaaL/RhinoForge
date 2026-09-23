@@ -1,7 +1,28 @@
-# An approved rpu_ops checkout carries the matching public Launch headers and
-# shared library without a CMake package. This explicit mode never searches a
-# different installed SDK. Otherwise preserve the release package contract.
+# Use an explicit SDK selection first, then Launch packaged with this Python's
+# rpu_ops SDK. Older local SDKs may use the sibling operator checkout instead.
 set(RHINO_LAUNCH_DIR "" CACHE PATH "Launch root from an approved rpu_ops/runtime/launch")
+if(NOT RHINO_LAUNCH_DIR AND DEFINED ENV{RHINO_LAUNCH_DIR})
+    set(RHINO_LAUNCH_DIR "$ENV{RHINO_LAUNCH_DIR}")
+endif()
+if(NOT rhino_launch_DIR AND DEFINED ENV{rhino_launch_DIR})
+    set(rhino_launch_DIR "$ENV{rhino_launch_DIR}")
+endif()
+if(NOT RHINO_LAUNCH_DIR AND NOT rhino_launch_DIR AND rpu_ops_DIR)
+    get_filename_component(_rhino_python_package
+        "${rpu_ops_DIR}/../rhino_launch" ABSOLUTE)
+    if(EXISTS "${_rhino_python_package}/rhino_launchConfig.cmake")
+        set(rhino_launch_DIR "${_rhino_python_package}")
+        message(STATUS "Auto-detected Python Rhino Launch SDK: ${rhino_launch_DIR}")
+    endif()
+endif()
+if(NOT RHINO_LAUNCH_DIR AND NOT rhino_launch_DIR)
+    get_filename_component(_rhino_sibling
+        "${CMAKE_SOURCE_DIR}/../rpu_ops/runtime/launch" ABSOLUTE)
+    if(EXISTS "${_rhino_sibling}")
+        set(RHINO_LAUNCH_DIR "${_rhino_sibling}")
+        message(STATUS "Auto-detected sibling Rhino Launch SDK: ${RHINO_LAUNCH_DIR}")
+    endif()
+endif()
 if(RHINO_LAUNCH_DIR)
     get_filename_component(RHINO_LAUNCH_DIR "${RHINO_LAUNCH_DIR}" ABSOLUTE)
     set(_rhino_release "${RHINO_LAUNCH_DIR}/../RELEASE.txt")
@@ -30,5 +51,15 @@ if(RHINO_LAUNCH_DIR)
         INTERFACE_INCLUDE_DIRECTORIES "${RHINO_LAUNCH_DIR}/include")
     message(STATUS "Rhino Launch 1.0.0 (repository runtime): ${_rhino_library}")
 else()
-    find_package(rhino_launch 1.0.0 EXACT CONFIG REQUIRED)
+    # A bad explicit package path must not silently select a different SDK.
+    if(rhino_launch_DIR AND NOT EXISTS "${rhino_launch_DIR}/rhino_launchConfig.cmake"
+            AND NOT EXISTS "${rhino_launch_DIR}/rhino_launch-config.cmake")
+        message(FATAL_ERROR "Invalid rhino_launch_DIR: ${rhino_launch_DIR}")
+    endif()
+    if(rhino_launch_DIR)
+        find_package(rhino_launch 1.0.0 EXACT CONFIG REQUIRED
+            PATHS "${rhino_launch_DIR}" NO_DEFAULT_PATH)
+    else()
+        find_package(rhino_launch 1.0.0 EXACT CONFIG REQUIRED)
+    endif()
 endif()

@@ -56,7 +56,8 @@ dev = [
 wheel.packages = ["python/rpu_backend"]
 build.verbose = true
 cmake.build-type = "Release"
-build.tool-args = ["-j24"]
+# Torch headers make each C++ compiler process memory-heavy on the RPU host.
+build.tool-args = ["-j4"]
 install.strip = true
 wheel.exclude = [
     "tests/**",

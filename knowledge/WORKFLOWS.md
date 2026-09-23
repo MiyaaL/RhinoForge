@@ -67,11 +67,21 @@ component gates. Treat independently reproduced Prefill/Action reference-path
 anomalies as downstream findings: they invalidate full-policy evidence and do
 not decide the Vision component result.
 For local framework/operator dependency closure, keep REF and Launch in the
-approved `rpu_ops/runtime` tree and select that Launch root explicitly at build
-time. Test caller/`ENV_SH` path precedence, missing sidecar/library rejection,
+approved `rpu_ops/runtime` tree. Install its matching Launch SDK through the
+operator package and prefer this Python environment's SDK at build time.
+Test caller/`ENV_SH` path precedence, missing sidecar/library rejection,
 and sudo forwarding of source selection and a matching Python/native package.
 Do not copy opaque payloads into RhinoForge or infer admission from path
 selection alone. [Local runtime setup](../docs/runtime_assets.md#local-development-with-an-approved-rpu_ops-checkout).
+For editable developer installs, discover the operator and Launch SDKs in the
+build interpreter's site-packages even under pip build isolation. Keep explicit
+SDK paths as overrides, and check the sibling runtime only for older operator
+installations without a Launch package. Resolve the native extension through the current
+package's paths, including its editable site-packages location, and keep the
+ABI sidecar bound to that extension's directory. Do not fall back to arbitrary
+build directories or unrelated installations on `sys.path`.
+Runtime receipts must hash the extension path retained by the native loader;
+an editable package's Python directory is not the native library directory.
 
 When merging Graph segments, record the node, command and instruction census
 before changing budgets. Preserve stream fences and SDK headroom, and verify

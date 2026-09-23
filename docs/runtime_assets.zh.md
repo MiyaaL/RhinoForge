@@ -144,11 +144,22 @@ RhinoForge 链接外部 Launch 库，并读取 `RPU_KERNEL_LIB_PATH` 选择的�
 `runtime/DISTRIBUTION_TERMS.txt`，并确认获批 runtime set 的身份。这些受限文件留在
 `rpu_ops` 内；RhinoForge 不复制它们，也不检查 opaque 资产内容。
 
-对这种目录布局，原生构建可指定
-`-DRHINO_LAUNCH_DIR=/path/to/rpu_ops/runtime/launch`。该显式模式检查相邻
-`../RELEASE.txt` 中的 `launch_version=1.0.0`、公开头文件和
-`lib/librhino_launch.so`，只使用指定目录；缺失文件时不会搜索其他 SDK。未指定该选项
-时，CMake 保留精确匹配 `rhino_launch` 1.0.0 的原 package 查找方式。
+先把该算子仓安装到同一个 Python 环境。它的 SDK 包含配套的 Launch 头文件、
+共享库和 `rhino_launch` 1.0.0 CMake 配置。RhinoForge 自动从当前构建解释器的
+site-packages 定位 SDK，pip 构建隔离下也有效。常规开发安装无需传 SDK 路径：
+
+```bash
+cd /path/to/rpu_ops
+python -m pip install -e .
+cd /path/to/RhinoForge
+python -m pip install -e .
+```
+
+`rpu_ops_DIR`、`rhino_launch_DIR` 和 `RHINO_LAUNCH_DIR` 仍可显式覆盖，用于测试
+其他 SDK。旧版算子安装未包含 Launch package 时，构建会检查相邻的
+`../rpu_ops/runtime/launch`，否则使用精确匹配的 release package 查找方式。
+仓库 Launch 目录仍须通过 `RELEASE.txt`、版本、头文件和库检查；显式路径无效时
+直接报错，不会切换到另一套 SDK。
 
 Wall open-loop 脚本的 `RPU_OPS_ROOT` 默认指向脚本相邻的 `../rpu_ops` checkout，
 REF 使用其中的 `runtime/rhinoOpLib_rhinoforge_v1.0.0.ref`，动态库搜索优先使用
@@ -157,9 +168,9 @@ REF 使用其中的 `runtime/rhinoOpLib_rhinoforge_v1.0.0.ref`，动态库搜索
 `RHINO_LAUNCH_LIB_DIR` 优先于 `ENV_SH`；`ENV_SH` 中的设置优先于仓库默认值。
 缺失文件直接报错，不会改用历史外部安装。
 
-使用源码算子时，从同一个算子仓构建可选 host SDK，再通过其导出的 `rpu_ops_DIR`
-构建 RhinoForge 原生扩展；`python -m rpu_ops --cmake-dir` 可查询已安装 SDK 的
-CMake 目录。原生代码变化后，应在隔离环境重建匹配的框架扩展。
+`python -m rpu_ops --cmake-dir` 仍可查询已安装 SDK 的 CMake 目录。Editable 模式
+从 checkout 加载 Python，从 site-packages 加载原生扩展及同目录的 ABI identity；
+查找只限于当前包路径。原生代码变化后需要重新安装以构建匹配的框架扩展。
 `RPU_SOURCE_OPS` 是显式、进程启动时固定的选择，不会自动启用所有源码算子。
 脚本在 sudo 下显式传递非空的该选择和 `PYTHONPATH`，不使用 `sudo -E`。
 `PYTHONPATH` 必须指向 Python/native 匹配的包，不能只切 Python 源码而沿用无关的

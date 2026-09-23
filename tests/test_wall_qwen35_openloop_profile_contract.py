@@ -31,6 +31,102 @@ def openloop_namespace():
     return runpy.run_path(str(EXAMPLE))
 
 
+@pytest.fixture
+def runtime_provenance_env(openloop_namespace, tmp_path, monkeypatch):
+    import rpu_backend
+    from rpu_backend import _native_loader
+
+    source_package = tmp_path / "checkout/python/rpu_backend"
+    installed_package = tmp_path / "site-packages/rpu_backend"
+    source_package.mkdir(parents=True)
+    installed_package.mkdir(parents=True)
+    (source_package / "__init__.py").touch()
+    extension = installed_package / "rpu_backend.so"
+    extension.write_bytes(b"editable native extension fixture")
+    monkeypatch.setattr(rpu_backend, "__file__", str(source_package / "__init__.py"))
+    monkeypatch.setattr(rpu_backend, "__path__", [str(source_package), str(installed_package)])
+    monkeypatch.setattr(rpu_backend, "_cpp_ext", SimpleNamespace())
+    monkeypatch.setattr(_native_loader, "__file__", str(source_package / "_native_loader.py"))
+
+    runtime = tmp_path / "rpu_ops/runtime"
+    launch = runtime / "launch/lib"
+    launch.mkdir(parents=True)
+    asset = runtime / "operators.ref"
+    asset.write_bytes(b"operator fixture")
+    (launch / "librhino_launch.so.1.0.0").write_bytes(b"launch fixture")
+    monkeypatch.setenv("RPU_OPS_ROOT", str(runtime.parent))
+    monkeypatch.setenv("RPU_KERNEL_LIB_PATH", str(asset))
+    monkeypatch.setenv("RHINO_LAUNCH_LIB_DIR", str(launch))
+
+    provenance = openloop_namespace["_runtime_provenance"]
+    monkeypatch.setitem(provenance.__globals__, "_rhinoforge_source_identity",
+                        lambda path: {"python_root": str(path)})
+    monkeypatch.setitem(provenance.__globals__, "_git_source_identity",
+                        lambda path: {"root": str(path)})
+    monkeypatch.setattr(provenance.__globals__["importlib"].metadata, "version", lambda _: "1.0.0")
+    policy = SimpleNamespace(_profile=SimpleNamespace(
+        file_sha256={}, tensor_manifest_sha256="tensor-manifest",
+        action_manifest_sha256="action-manifest", base_manifest_sha256="base-manifest",
+    ))
+    return provenance, policy, rpu_backend, source_package, extension
+
+
+def test_runtime_provenance_hashes_editable_wheel_extension(runtime_provenance_env):
+    provenance, policy, _, source_package, extension = runtime_provenance_env
+
+    result = provenance(policy)
+
+    assert result["python_package"] == str(source_package)
+    assert result["extension"] == {
+        "path": str(extension.resolve()),
+        "sha256": hashlib.sha256(extension.read_bytes()).hexdigest(),
+    }
+    assert not (source_package / "rpu_backend.so").exists()
+
+
+def test_runtime_provenance_prefers_actual_loaded_extension(
+    runtime_provenance_env, tmp_path, monkeypatch,
+):
+    provenance, policy, package, _, discovered_extension = runtime_provenance_env
+    loaded_extension = tmp_path / "loaded/rpu_backend.so"
+    loaded_extension.parent.mkdir()
+    loaded_extension.write_bytes(b"the actual loaded native extension")
+    monkeypatch.setattr(package, "_cpp_ext", SimpleNamespace(
+        _native_extension_path=str(loaded_extension),
+    ))
+
+    result = provenance(policy)
+
+    assert result["extension"] == {
+        "path": str(loaded_extension.resolve()),
+        "sha256": hashlib.sha256(loaded_extension.read_bytes()).hexdigest(),
+    }
+    assert result["extension"]["sha256"] != hashlib.sha256(discovered_extension.read_bytes()).hexdigest()
+
+
+def test_runtime_provenance_reports_missing_extension(runtime_provenance_env):
+    provenance, policy, _, _, extension = runtime_provenance_env
+    extension.unlink()
+
+    with pytest.raises(RuntimeError, match="runtime provenance.*native extension.*missing.*reinstall"):
+        provenance(policy)
+
+
+def test_runtime_provenance_does_not_replace_missing_loaded_extension(
+    runtime_provenance_env, tmp_path, monkeypatch,
+):
+    provenance, policy, package, _, extension = runtime_provenance_env
+    missing_loaded = tmp_path / "removed/rpu_backend.so"
+    monkeypatch.setattr(package, "_cpp_ext", SimpleNamespace(
+        _native_extension_path=str(missing_loaded),
+    ))
+
+    with pytest.raises(RuntimeError, match="native extension.*missing or unreadable") as error:
+        provenance(policy)
+    assert str(missing_loaded) in str(error.value)
+    assert extension.is_file()
+
+
 def _profile_args(**overrides):
     values = {
         "torch_profile_dir": None,

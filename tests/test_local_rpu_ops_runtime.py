@@ -290,11 +290,87 @@ def configure_launch(tmp_path, launch=None, *, extra_args=()):
     return subprocess.run([*args, *extra_args], capture_output=True, text=True)
 
 
+def make_launch_package(root):
+    package = root / "lib/cmake/rhino_launch"
+    package.mkdir(parents=True)
+    library = root / "lib/librhino_launch.so"
+    library.touch()
+    (package / "rhino_launchConfig.cmake").write_text(
+        'if(NOT rhino_launch_FIND_VERSION STREQUAL "1.0.0" OR NOT rhino_launch_FIND_VERSION_EXACT)\n'
+        '  message(FATAL_ERROR "Missing exact Launch 1.0.0 requirement")\nendif()\n'
+        'add_library(rhino_launch::rhino_launch SHARED IMPORTED)\n'
+        f'set_target_properties(rhino_launch::rhino_launch PROPERTIES IMPORTED_LOCATION "{library}")\n'
+    )
+    (package / "rhino_launchConfigVersion.cmake").write_text(
+        'set(PACKAGE_VERSION "1.0.0")\nset(PACKAGE_VERSION_COMPATIBLE TRUE)\n'
+        'set(PACKAGE_VERSION_EXACT TRUE)\n'
+    )
+    return package, library
+
+
 def test_cmake_imports_exact_repository_library(tmp_path):
     runtime = make_runtime(tmp_path / "rpu_ops")
     result = configure_launch(tmp_path, runtime / "launch")
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"SELECTED_LAUNCH={runtime / 'launch/lib/librhino_launch.so'}" in result.stdout
+
+
+def test_cmake_defaults_to_sibling_repository_runtime(tmp_path):
+    runtime = make_runtime(tmp_path / "rpu_ops")
+    package, _ = make_launch_package(tmp_path / "installed")
+    result = configure_launch(tmp_path, extra_args=(
+        f"-DCMAKE_PREFIX_PATH={package.parents[2]}",))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"SELECTED_LAUNCH={runtime / 'launch/lib/librhino_launch.so'}" in result.stdout
+
+
+def test_explicit_cmake_root_precedes_sibling_and_package(tmp_path):
+    make_runtime(tmp_path / "rpu_ops")
+    explicit = make_runtime(tmp_path / "selected_ops")
+    package, _ = make_launch_package(tmp_path / "installed")
+    sdk, _ = make_source_sdk(tmp_path / "python_sdk")
+    make_launch_package(tmp_path / "python_sdk")
+    result = configure_launch(tmp_path, explicit / "launch", extra_args=(
+        f"-Drhino_launch_DIR={package}", f"-Drpu_ops_DIR={sdk}",))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"SELECTED_LAUNCH={explicit / 'launch/lib/librhino_launch.so'}" in result.stdout
+
+
+def test_explicit_cmake_package_precedes_sibling_repository(tmp_path):
+    make_runtime(tmp_path / "rpu_ops")
+    package, library = make_launch_package(tmp_path / "installed")
+    sdk, _ = make_source_sdk(tmp_path / "python_sdk")
+    make_launch_package(tmp_path / "python_sdk")
+    result = configure_launch(tmp_path, extra_args=(
+        f"-Drhino_launch_DIR={package}", f"-Drpu_ops_DIR={sdk}",))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"SELECTED_LAUNCH={library}" in result.stdout
+
+
+def test_cmake_uses_python_sdk_launch_before_sibling_runtime(tmp_path):
+    make_runtime(tmp_path / "rpu_ops")
+    sdk_root = tmp_path / "site-packages/rpu_ops/_sdk"
+    sdk, _ = make_source_sdk(sdk_root)
+    _, library = make_launch_package(sdk_root)
+    result = configure_launch(tmp_path, extra_args=(f"-Drpu_ops_DIR={sdk}",))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"SELECTED_LAUNCH={library}" in result.stdout
+
+
+def test_incompatible_explicit_launch_package_does_not_fall_back(tmp_path):
+    selected, _ = make_launch_package(tmp_path / "selected")
+    (selected / "rhino_launchConfigVersion.cmake").write_text(
+        'set(PACKAGE_VERSION "0.9.0")\n'
+        'set(PACKAGE_VERSION_COMPATIBLE FALSE)\n'
+        'set(PACKAGE_VERSION_EXACT FALSE)\n'
+    )
+    other, _ = make_launch_package(tmp_path / "other")
+    result = configure_launch(tmp_path, extra_args=(
+        f"-Drhino_launch_DIR={selected}",
+        f"-DCMAKE_PREFIX_PATH={other.parents[2]}",
+    ))
+    assert result.returncode != 0
+    assert "SELECTED_LAUNCH=" not in result.stdout
 
 
 @pytest.mark.parametrize("change", ["release", "version", "duplicate", "header", "library"])
@@ -326,18 +402,104 @@ def test_cmake_reconfigure_does_not_reuse_cached_library(tmp_path):
 
 
 def test_no_explicit_cmake_root_preserves_exact_package_lookup(tmp_path):
-    package = tmp_path / "installed/lib/cmake/rhino_launch"
-    package.mkdir(parents=True)
-    (package / "rhino_launchConfig.cmake").write_text(
-        'if(NOT rhino_launch_FIND_VERSION STREQUAL "1.0.0" OR NOT rhino_launch_FIND_VERSION_EXACT)\n'
-        '  message(FATAL_ERROR "Missing exact Launch 1.0.0 requirement")\nendif()\n'
-        'add_library(rhino_launch::rhino_launch SHARED IMPORTED)\n'
-        'set_target_properties(rhino_launch::rhino_launch PROPERTIES IMPORTED_LOCATION "/installed/launch.so")\n'
-    )
-    (package / "rhino_launchConfigVersion.cmake").write_text(
-        'set(PACKAGE_VERSION "1.0.0")\nset(PACKAGE_VERSION_COMPATIBLE TRUE)\n'
-        'set(PACKAGE_VERSION_EXACT TRUE)\n'
-    )
-    result = configure_launch(tmp_path, extra_args=(f"-Drhino_launch_DIR={package}",))
+    package, library = make_launch_package(tmp_path / "installed")
+    result = configure_launch(tmp_path, extra_args=(
+        f"-DCMAKE_PREFIX_PATH={package.parents[2]}",))
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "SELECTED_LAUNCH=/installed/launch.so" in result.stdout
+    assert f"SELECTED_LAUNCH={library}" in result.stdout
+
+
+@pytest.mark.parametrize("missing", [
+    "RELEASE.txt", "launch/include/rhino_launch_queue.h", "launch/lib/librhino_launch.so",
+])
+def test_invalid_sibling_runtime_does_not_fall_back_to_installed_package(tmp_path, missing):
+    runtime = make_runtime(tmp_path / "rpu_ops")
+    (runtime / missing).unlink()
+    package, library = make_launch_package(tmp_path / "installed")
+    result = configure_launch(tmp_path, extra_args=(
+        f"-DCMAKE_PREFIX_PATH={package.parents[2]}",))
+    assert result.returncode != 0
+    assert f"SELECTED_LAUNCH={library}" not in result.stdout
+
+
+def make_source_sdk(root):
+    package = root / "lib/cmake/rpu_ops"
+    package.mkdir(parents=True)
+    library = root / "lib/librpu_ops.so"
+    library.touch()
+    (package / "rpu_opsConfig.cmake").write_text(
+        'add_library(rpu_ops::rpu_ops SHARED IMPORTED)\n'
+        f'set_target_properties(rpu_ops::rpu_ops PROPERTIES IMPORTED_LOCATION "{library}")\n'
+    )
+    (package / "rpu_opsConfigVersion.cmake").write_text(
+        'set(PACKAGE_VERSION "0.2.0")\nset(PACKAGE_VERSION_COMPATIBLE TRUE)\n'
+    )
+    return package, library
+
+
+def configure_source_sdk(tmp_path, installed_sdk=None, *, extra_args=()):
+    if shutil.which("cmake") is None:
+        pytest.skip("CMake is unavailable")
+    source = tmp_path / "source"
+    source.mkdir()
+    fake_python = tmp_path / "python"
+    fake_python.write_text(
+        '#!/bin/sh\n'
+        + f"printf '%s\\n' {shlex.quote(str(installed_sdk) if installed_sdk else '')}\n"
+    )
+    fake_python.chmod(0o755)
+    (source / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.18)\nproject(SourceSdkContract NONE)\n"
+        # Ignore packages inferred from the developer shell's PATH after CMake
+        # has selected its build tool during project().
+        "set(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH FALSE)\n"
+        f'set(Python3_EXECUTABLE "{fake_python}")\n'
+        f'include("{ROOT / "cmake/RpuOps.cmake"}")\n'
+        'if(TARGET rpu_ops::rpu_ops)\n'
+        '  get_target_property(location rpu_ops::rpu_ops IMPORTED_LOCATION)\n'
+        '  message(STATUS "SELECTED_SOURCE_SDK=${location}")\n'
+        'else()\n  message(STATUS "SOURCE_SDK_UNAVAILABLE")\nendif()\n'
+    )
+    env = {k: v for k, v in os.environ.items()
+           if k not in {"rpu_ops_DIR", "rpu_ops_ROOT", "RPU_OPS_ROOT", "CMAKE_PREFIX_PATH"}}
+    return subprocess.run(
+        ["cmake", "-S", str(source), "-B", str(tmp_path / "build"), *extra_args],
+        env=env, capture_output=True, text=True,
+    )
+
+
+def test_installed_python_source_sdk_precedes_old_cmake_prefix(tmp_path):
+    installed, library = make_source_sdk(tmp_path / "site-packages/rpu_ops/_sdk")
+    old, _ = make_source_sdk(tmp_path / "old_sdk")
+    result = configure_source_sdk(tmp_path, installed, extra_args=(
+        f"-DCMAKE_PREFIX_PATH={old.parents[2]}",))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"SELECTED_SOURCE_SDK={library}" in result.stdout
+
+
+def test_explicit_source_sdk_precedes_python_install_and_old_prefix(tmp_path):
+    installed, _ = make_source_sdk(tmp_path / "site-packages/rpu_ops/_sdk")
+    explicit, library = make_source_sdk(tmp_path / "selected_sdk")
+    old, _ = make_source_sdk(tmp_path / "old_sdk")
+    result = configure_source_sdk(tmp_path, installed, extra_args=(
+        f"-Drpu_ops_DIR={explicit}", f"-DCMAKE_PREFIX_PATH={old.parents[2]}",))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"SELECTED_SOURCE_SDK={library}" in result.stdout
+
+
+def test_uninstalled_source_sdk_preserves_package_lookup(tmp_path):
+    package, library = make_source_sdk(tmp_path / "installed_sdk")
+    result = configure_source_sdk(tmp_path, extra_args=(
+        f"-DCMAKE_PREFIX_PATH={package.parents[2]}",))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"SELECTED_SOURCE_SDK={library}" in result.stdout
+
+
+def test_missing_source_sdk_remains_optional(tmp_path):
+    result = configure_source_sdk(tmp_path, extra_args=(
+        "-DCMAKE_FIND_USE_CMAKE_SYSTEM_PATH=OFF",
+        "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",
+        "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF",
+    ))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "SOURCE_SDK_UNAVAILABLE" in result.stdout

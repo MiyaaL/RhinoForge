@@ -160,12 +160,25 @@ its unchanged `.kernels` sidecar, and the matching public Launch SDK under
 the approved runtime-set identity before use. These restricted files stay in
 `rpu_ops`; RhinoForge neither copies them nor inspects the opaque asset.
 
-For that layout, configure the native build with
-`-DRHINO_LAUNCH_DIR=/path/to/rpu_ops/runtime/launch`. This explicit mode validates
-`../RELEASE.txt` (`launch_version=1.0.0`), the public headers, and
-`lib/librhino_launch.so`, then uses only that directory. It does not search a
-different SDK if a file is missing. Without this option, CMake keeps the
-existing exact `rhino_launch` 1.0.0 package lookup.
+Install that operator repository into the same Python environment first. Its
+SDK includes the matching Launch headers, shared library, and `rhino_launch`
+1.0.0 CMake package. RhinoForge discovers the installed SDK using the build
+interpreter's site-packages directory, including under pip build isolation.
+No SDK path flags are needed for the normal developer install:
+
+```bash
+cd /path/to/rpu_ops
+python -m pip install -e .
+cd /path/to/RhinoForge
+python -m pip install -e .
+```
+
+An explicit `rpu_ops_DIR`, `rhino_launch_DIR`, or `RHINO_LAUNCH_DIR` remains an
+override for testing a different SDK. For older operator installations without
+the Launch package, a sibling `../rpu_ops/runtime/launch` is the local fallback;
+otherwise CMake uses the exact release-package lookup. A repository Launch
+root must pass the existing `RELEASE.txt`, version, header, and library checks.
+An invalid explicitly selected directory fails instead of switching SDKs.
 
 The Wall open-loop wrapper defaults `RPU_OPS_ROOT` to the sibling `../rpu_ops`
 checkout, uses `runtime/rhinoOpLib_rhinoforge_v1.0.0.ref` there, and prepends
@@ -176,9 +189,12 @@ paths. Explicit caller `RPU_OPS_ROOT`, `RPU_KERNEL_LIB_PATH` and
 precedence over repository defaults. Missing files fail instead of selecting a
 historical external installation.
 
-For source kernels, build the optional host SDK from that same operator
-repository and pass its exported `rpu_ops_DIR` to the RhinoForge native build;
-`python -m rpu_ops --cmake-dir` reports the installed SDK's CMake directory.
+`python -m rpu_ops --cmake-dir` remains available for inspecting the selected
+SDK. Editable Python modules load from the checkout, while the compiled extension and its
+ABI identity sidecar are installed together in site-packages. The loader uses
+only this package's paths to locate the extension. Reinstall after C++ changes;
+editing Python alone does not rebuild the native library.
+
 Rebuild the matching framework native extension in an isolated environment
 after native changes. `RPU_SOURCE_OPS` is an explicit, process-cold selection,
 not an automatic promotion of every source kernel. The wrapper forwards a

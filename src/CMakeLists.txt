@@ -103,8 +103,7 @@ add_library(rpu_backend SHARED
 
 target_link_libraries(rpu_backend PRIVATE ${TORCH_LIBRARIES})
 # Optional source operator library. Reference-only builds retain their existing
-# dependency set. Select an installed SDK with -Drpu_ops_DIR=<prefix>/lib/cmake/rpu_ops.
-find_package(rpu_ops 0.2 CONFIG QUIET)
+# dependency set. The top-level build discovers this Python's SDK before Launch.
 if(TARGET rpu_ops::rpu_ops)
     # Pin the exact source-operator library selected for this build.  The
     # Python loader reads this installed sidecar, verifies the candidate bytes,

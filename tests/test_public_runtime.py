@@ -223,6 +223,49 @@ def test_native_loader_only_selects_packaged_extension(
     assert find_shared_object(package_dir=str(package_dir)) == str(packaged)
 
 
+def test_native_loader_finds_editable_installed_extension(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import rpu_backend
+    from rpu_backend import _native_loader as loader
+
+    source = tmp_path / "source" / "rpu_backend"
+    installed = tmp_path / "site-packages" / "rpu_backend"
+    source.mkdir(parents=True)
+    installed.mkdir(parents=True)
+    extension = installed / "rpu_backend.so"
+    extension.write_bytes(b"installed")
+    monkeypatch.setattr(loader, "__file__", str(source / "_native_loader.py"))
+    monkeypatch.setattr(rpu_backend, "__path__", [str(source), str(installed)])
+
+    assert loader.find_shared_object() == str(extension)
+    # Explicit directory queries must not escape to another package location.
+    assert loader.find_shared_object(package_dir=str(source)) is None
+    local_extension = source / "rpu_backend.so"
+    local_extension.write_bytes(b"local")
+    assert loader.find_shared_object() == str(local_extension)
+
+
+def test_native_loader_does_not_search_unrelated_paths(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import rpu_backend
+    from rpu_backend import _native_loader as loader
+
+    source = tmp_path / "source" / "rpu_backend"
+    source.mkdir(parents=True)
+    unrelated = tmp_path / "old-install" / "rpu_backend"
+    unrelated.mkdir(parents=True)
+    extension = unrelated / "rpu_backend.so"
+    extension.write_bytes(b"unrelated")
+    monkeypatch.setattr(loader, "__file__", str(source / "_native_loader.py"))
+    monkeypatch.setattr(rpu_backend, "__path__", [str(source)])
+    monkeypatch.syspath_prepend(str(unrelated.parent))
+    monkeypatch.setenv("RPU_BACKEND_SO", str(extension))
+
+    assert loader.find_shared_object() is None
+
+
 def test_rhinovla_has_no_model_source_execution_loader() -> None:
     package = ROOT / "python" / "rpu_backend" / "adapters" / "rhinovla"
     assert not (package / "checkpoint.py").exists()

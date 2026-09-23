@@ -71,10 +71,21 @@ def find_shared_object(
     *,
     package_dir: str | None = None,
 ) -> str | None:
-    """Return the packaged backend shared object, if installed."""
-    package_dir = package_dir or os.path.dirname(__file__)
-    packaged = os.path.join(package_dir, "rpu_backend.so")
-    return packaged if os.path.isfile(packaged) else None
+    """Return the backend from this package, including editable wheel paths."""
+    if package_dir is not None:
+        directories = [package_dir]
+    else:
+        directories = [os.path.dirname(__file__)]
+        # scikit-build editable installs keep Python in the checkout and the
+        # native library in site-packages; both belong to the package __path__.
+        # Do not search unrelated sys.path entries or historical build trees.
+        package = sys.modules.get(__package__)
+        directories.extend(getattr(package, "__path__", ()))
+    for directory in dict.fromkeys(directories):
+        packaged = os.path.join(directory, "rpu_backend.so")
+        if os.path.isfile(packaged):
+            return packaged
+    return None
 
 
 def _load_extension(path: str, package_name: str) -> types.ModuleType:
@@ -406,6 +417,9 @@ def load_cpp_extension(
 
     cpp_ext = types.ModuleType(f"{package_name}._cpp_ext")
     if extension is not None:
+        # Python lives in the checkout for editable installs, while this exact
+        # native file lives in site-packages. Keep provenance tied to the load.
+        cpp_ext._native_extension_path = str(Path(path).resolve())
         for name in dir(extension):
             if not name.startswith("_") or name in {
                 "_source_vision_enabled",

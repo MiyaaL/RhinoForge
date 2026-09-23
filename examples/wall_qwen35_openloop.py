@@ -510,10 +510,29 @@ def _require_action_execution_runtime() -> None:
 
 def _runtime_provenance(policy: Any) -> dict[str, Any]:
     import rpu_backend
+    from rpu_backend._native_loader import find_shared_object
 
     package_dir = Path(rpu_backend.__file__).resolve().parent
+    native = getattr(rpu_backend, "_cpp_ext", None)
+    extension_path = getattr(native, "_native_extension_path", None)
+    if extension_path is None:
+        # Older loaders did not retain the loaded path. Use the same package
+        # search as the loader, including editable wheel site-packages paths.
+        extension_path = find_shared_object()
+    if extension_path is None:
+        raise RuntimeError(
+            "cannot record runtime provenance: RhinoForge native extension "
+            "rpu_backend.so is missing; rebuild and reinstall RhinoForge"
+        )
+    try:
+        extension = Path(extension_path).resolve(strict=True)
+        extension_sha256 = _sha256(extension)
+    except OSError as exc:
+        raise RuntimeError(
+            "cannot record runtime provenance: RhinoForge native extension "
+            f"is missing or unreadable at {extension_path}; rebuild and reinstall RhinoForge"
+        ) from exc
     rpu_ops_root = Path(os.environ["RPU_OPS_ROOT"]).resolve(strict=True)
-    extension = package_dir / "rpu_backend.so"
     operator_asset = Path(os.environ["RPU_KERNEL_LIB_PATH"]).resolve(strict=True)
     launch_dir = Path(os.environ["RHINO_LAUNCH_LIB_DIR"]).resolve(strict=True)
     launch_library = (launch_dir / "librhino_launch.so.1.0.0").resolve(strict=True)
@@ -534,7 +553,7 @@ def _runtime_provenance(policy: Any) -> dict[str, Any]:
         "python_package": str(package_dir),
         "rhinoforge_source": _rhinoforge_source_identity(package_dir),
         "rpu_ops_source": _git_source_identity(rpu_ops_root),
-        "extension": {"path": str(extension), "sha256": _sha256(extension)},
+        "extension": {"path": str(extension), "sha256": extension_sha256},
         "operator_asset": {
             "path": str(operator_asset),
             "sha256": _sha256(operator_asset),
