@@ -844,16 +844,16 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
                 input_residual, norm_input_base, chunk.len * h, NUM_CORES);
         }
 #ifdef RPU_HAS_SOURCE_LANG
-        // Diagnostic: retain only layer-0 input RMSNorm as source in this
+        // Diagnostic: retain only input RMSNorm as source in this
         // mixed model Graph; all other RMSNorm sites use the release path.
-        qwen35_lang_source::diagnostic_l0_rmsnorm_allow = (layer_idx == 0);
+        qwen35_lang_source::diagnostic_input_rmsnorm_allow = true;
 #endif
         qwen35_lang_source::rmsnorm(
             input_residual, addr(0, "input_norm"),
             layer_addr(layer_idx, 0, "norm_w"), chunk.len, h, eps_,
             action_mode_);
 #ifdef RPU_HAS_SOURCE_LANG
-        qwen35_lang_source::diagnostic_l0_rmsnorm_allow = false;
+        qwen35_lang_source::diagnostic_input_rmsnorm_allow = false;
 #endif
         if (get_debug_export() && ctx().seq_len > 1
             && per_layer_norm_output_debug_buf_.defined()) {
