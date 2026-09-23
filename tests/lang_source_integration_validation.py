@@ -81,7 +81,7 @@ FULL_ATTENTION_LAYERS = 6
 GDN_LAYERS = 18
 MLP_LAYERS = 24
 DEBUG_DMA_STREAMS = 8
-DEBUG_TAPS_PER_PREFILL = 3 * NUM_LAYERS + 1  # layer output, norm input/output, decoder
+DEBUG_TAPS_PER_PREFILL = 5 * NUM_LAYERS + 2 * GDN_LAYERS + 1
 DEBUG_FENCE_BARRIERS_PER_TAP = 2 * (DEBUG_DMA_STREAMS - 1)
 DEBUG_FENCE_NODES_PER_TAP = DEBUG_FENCE_BARRIERS_PER_TAP + 1
 DEBUG_FENCE_DATA_NODE_DELTA = DEBUG_TAPS_PER_PREFILL * DEBUG_FENCE_NODES_PER_TAP
@@ -1794,11 +1794,23 @@ def debug_layers(physical_rows: int, logical_rows: int):
     )
     norm_inputs = torch.empty_like(layers)
     norm_outputs = torch.empty_like(layers)
+    post_norm_inputs = torch.empty_like(layers)
+    post_norm_outputs = torch.empty_like(layers)
+    gdn_width = HIDDEN_SIZE // 8
+    gdn_norm_core0_inputs = torch.zeros(
+        (NUM_LAYERS, 1, logical_rows, gdn_width), dtype=torch.float16
+    )
+    gdn_norm_core0_outputs = torch.zeros_like(gdn_norm_core0_inputs)
+    gdn_indices = tuple(index for index in range(NUM_LAYERS) if index % 4 != 3)
     names = set(torch.rpu.list_debug_tensors())
     expected = (
         {f"L{index}_layer_output" for index in range(NUM_LAYERS)}
         | {f"L{index}_norm_input" for index in range(NUM_LAYERS)}
         | {f"L{index}_norm_output" for index in range(NUM_LAYERS)}
+        | {f"L{index}_norm_post_{suffix}"
+           for index in range(NUM_LAYERS) for suffix in ("input", "output")}
+        | {f"L{index}_norm_gdn_{suffix}"
+           for index in gdn_indices for suffix in ("input", "output")}
         | {"L23_decoder_output", "L23_final_norm_output"}
     )
     missing = sorted(expected - names)
@@ -1818,6 +1830,31 @@ def debug_layers(physical_rows: int, logical_rows: int):
                     f"debug L{index} norm {suffix} has shape {tuple(norm.shape)}"
                 )
             stage[index].copy_(norm[:, :logical_rows])
+        for suffix, stage in (
+            ("input", post_norm_inputs), ("output", post_norm_outputs)
+        ):
+            norm = torch.rpu.get_debug_tensor(
+                f"L{index}_norm_post_{suffix}"
+            ).cpu()
+            if tuple(norm.shape) != (1, physical_rows, HIDDEN_SIZE):
+                raise RuntimeError(
+                    f"debug L{index} post norm {suffix} has shape {tuple(norm.shape)}"
+                )
+            stage[index].copy_(norm[:, :logical_rows])
+        if index in gdn_indices:
+            for suffix, stage in (
+                ("input", gdn_norm_core0_inputs),
+                ("output", gdn_norm_core0_outputs),
+            ):
+                norm = torch.rpu.get_debug_tensor(
+                    f"L{index}_norm_gdn_{suffix}"
+                ).cpu()
+                if tuple(norm.shape) != (1, physical_rows, gdn_width):
+                    raise RuntimeError(
+                        f"debug L{index} GDN core-0 norm {suffix} "
+                        f"has shape {tuple(norm.shape)}"
+                    )
+                stage[index].copy_(norm[:, :logical_rows])
     decoder = torch.rpu.get_debug_tensor("L23_decoder_output").cpu().clone()
     final = torch.rpu.get_debug_tensor("L23_final_norm_output").cpu().clone()
     if tuple(decoder.shape) != (1, physical_rows, HIDDEN_SIZE):
@@ -1830,6 +1867,10 @@ def debug_layers(physical_rows: int, logical_rows: int):
         "layers": layers,
         "norm_inputs": norm_inputs,
         "norm_outputs": norm_outputs,
+        "post_norm_inputs": post_norm_inputs,
+        "post_norm_outputs": post_norm_outputs,
+        "gdn_norm_core0_inputs": gdn_norm_core0_inputs,
+        "gdn_norm_core0_outputs": gdn_norm_core0_outputs,
         "last_decoder_output": decoder[:, :logical_rows].contiguous(),
         "final": final[:, :logical_rows].contiguous(),
     }
@@ -2321,7 +2362,11 @@ def _validate_candidate_body(
                 ))
                 for index in range(NUM_LAYERS)
             ]
-            for name in ("norm_inputs", "norm_outputs")
+            for name in (
+                "norm_inputs", "norm_outputs", "post_norm_inputs",
+                "post_norm_outputs", "gdn_norm_core0_inputs",
+                "gdn_norm_core0_outputs",
+            )
         }
         debug_aux_bit_exact = {
             name: bool(torch.equal(debug_a_first[name], debug_a_second[name]))
@@ -2442,6 +2487,8 @@ def _validate_candidate_body(
                     name: tensor_hash(run[name])
                     for name in (
                         "layers", "norm_inputs", "norm_outputs",
+                        "post_norm_inputs", "post_norm_outputs",
+                        "gdn_norm_core0_inputs", "gdn_norm_core0_outputs",
                         "last_decoder_output", "final", "result_final"
                     )
                 }

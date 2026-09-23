@@ -714,6 +714,25 @@ at::Tensor Qwen3_5Model::forward_impl(
         };
         ensure_norm_stage(per_layer_norm_input_debug_buf_);
         ensure_norm_stage(per_layer_norm_output_debug_buf_);
+        ensure_norm_stage(per_layer_post_norm_input_debug_buf_);
+        ensure_norm_stage(per_layer_post_norm_output_debug_buf_);
+        TORCH_CHECK(h % NUM_CORES == 0,
+                    "GDN core-0 debug width requires divisible hidden size");
+        auto ensure_gdn_stage = [&](at::Tensor& stage) {
+            if (!stage.defined()
+                || stage.size(0) != num_layers()
+                || stage.size(1) != batch_size
+                || stage.size(2) != seq_len
+                || stage.size(3) != h / NUM_CORES) {
+                stage = at::empty(
+                    {num_layers(), batch_size, seq_len, h / NUM_CORES},
+                    at::TensorOptions()
+                        .dtype(at::kHalf)
+                        .device(at::kPrivateUse1));
+            }
+        };
+        ensure_gdn_stage(per_layer_gdn_norm_input_debug_buf_);
+        ensure_gdn_stage(per_layer_gdn_norm_output_debug_buf_);
     }
 
     // Fast replay skips build_gdn(), so refresh every mutable cache base before
@@ -761,6 +780,16 @@ at::Tensor Qwen3_5Model::forward_impl(
                 per_layer_norm_input_debug_buf_[layer_idx];
             g_debug_tensors[norm_prefix + "output"] =
                 per_layer_norm_output_debug_buf_[layer_idx];
+            g_debug_tensors[norm_prefix + "post_input"] =
+                per_layer_post_norm_input_debug_buf_[layer_idx];
+            g_debug_tensors[norm_prefix + "post_output"] =
+                per_layer_post_norm_output_debug_buf_[layer_idx];
+            if (!layer_is_full_[layer_idx]) {
+                g_debug_tensors[norm_prefix + "gdn_input"] =
+                    per_layer_gdn_norm_input_debug_buf_[layer_idx];
+                g_debug_tensors[norm_prefix + "gdn_output"] =
+                    per_layer_gdn_norm_output_debug_buf_[layer_idx];
+            }
         }
         const std::string last_prefix =
             "L" + std::to_string(num_layers() - 1);
@@ -1846,9 +1875,31 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     const uint32_t gated_buf = decode ? D("gdn_gated") : D("gdn_c_gated");
     const uint32_t z_buf     = decode ? D("gdn_z")     : D("gdn_c_z");
     const uint32_t m_buf     = decode ? D("gdn_m")     : D("gdn_c_m");
+    if (get_debug_export() && !action_mode_ && ctx().seq_len > 1
+        && per_layer_gdn_norm_input_debug_buf_.defined()) {
+        TORCH_CHECK(value_dim == hidden,
+                    "GDN norm debug export requires value_dim == hidden_size");
+        c10::Half* stage =
+            per_layer_gdn_norm_input_debug_buf_.data_ptr<c10::Half>()
+            + layer_idx * per_layer_gdn_norm_input_debug_buf_.size(1)
+                * per_layer_gdn_norm_input_debug_buf_.size(2) * lval
+            + chunk.offset * lval;
+        rpu_launch_spm_copy_ddr_dma_fenced(
+            out_buf, stage, L * lval, nc);
+    }
     qwen35_lang_source::rmsnorm(
         out_buf, gated_buf, D("gdn_normw"), L * Hc, Dv, 1e-6,
         action_mode_);
+    if (get_debug_export() && !action_mode_ && ctx().seq_len > 1
+        && per_layer_gdn_norm_output_debug_buf_.defined()) {
+        c10::Half* stage =
+            per_layer_gdn_norm_output_debug_buf_.data_ptr<c10::Half>()
+            + layer_idx * per_layer_gdn_norm_output_debug_buf_.size(1)
+                * per_layer_gdn_norm_output_debug_buf_.size(2) * lval
+            + chunk.offset * lval;
+        rpu_launch_spm_copy_ddr_dma_fenced(
+            gated_buf, stage, L * lval, nc);
+    }
     // gate = silu(z) · normed as TWO SEPARATE ops (EltwiseUnary silu(z) in place
     // followed by EltwiseBinary mul). The fused llama_silu_mul operator applies
     // SILU to the other operand and therefore does not implement this contract.
@@ -1949,10 +2000,30 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
         apply_adaptive_norm(
             addr(0, "input_norm"), addr(0, "residual1"), chunk);
     } else {
+        if (get_debug_export() && ctx().seq_len > 1
+            && per_layer_post_norm_input_debug_buf_.defined()) {
+            c10::Half* stage =
+                per_layer_post_norm_input_debug_buf_.data_ptr<c10::Half>()
+                + layer_idx * per_layer_post_norm_input_debug_buf_.size(1)
+                    * per_layer_post_norm_input_debug_buf_.size(2) * h
+                + chunk.offset * h;
+            rpu_launch_spm_copy_ddr_dma_fenced(
+                addr(0, "input_norm"), stage, seq_len * h, NUM_CORES);
+        }
         qwen35_lang_source::rmsnorm(
             addr(0, "input_norm"), addr(0, "residual1"),
             layer_addr(layer_idx, 0, "post_norm_w"), seq_len, h, eps_,
             action_mode_);
+        if (get_debug_export() && ctx().seq_len > 1
+            && per_layer_post_norm_output_debug_buf_.defined()) {
+            c10::Half* stage =
+                per_layer_post_norm_output_debug_buf_.data_ptr<c10::Half>()
+                + layer_idx * per_layer_post_norm_output_debug_buf_.size(1)
+                    * per_layer_post_norm_output_debug_buf_.size(2) * h
+                + chunk.offset * h;
+            rpu_launch_spm_copy_ddr_dma_fenced(
+                addr(0, "residual1"), stage, seq_len * h, NUM_CORES);
+        }
     }
     // MLP (SwiGLU) + reduce + residual → residual1.
     if (wall_action_mode_) {

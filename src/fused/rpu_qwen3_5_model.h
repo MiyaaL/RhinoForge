@@ -257,6 +257,10 @@ private:
     // Debug-only RMSNorm boundary snapshots; fixed DDR storage for replay.
     at::Tensor                 per_layer_norm_input_debug_buf_;
     at::Tensor                 per_layer_norm_output_debug_buf_;
+    at::Tensor                 per_layer_post_norm_input_debug_buf_;
+    at::Tensor                 per_layer_post_norm_output_debug_buf_;
+    at::Tensor                 per_layer_gdn_norm_input_debug_buf_;
+    at::Tensor                 per_layer_gdn_norm_output_debug_buf_;
     // Separate pre-final-norm output of the last decoder layer. The regular
     // last per-layer slot intentionally contains post-final-norm output; this
     // debug-only buffer splits those two numerical stages for localization.
