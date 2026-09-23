@@ -699,6 +699,21 @@ at::Tensor Qwen3_5Model::forward_impl(
                     .dtype(at::kHalf)
                     .device(at::kPrivateUse1));
         }
+        auto ensure_norm_stage = [&](at::Tensor& stage) {
+            if (!stage.defined()
+                || stage.size(0) != num_layers()
+                || stage.size(1) != batch_size
+                || stage.size(2) != seq_len
+                || stage.size(3) != h) {
+                stage = at::empty(
+                    {num_layers(), batch_size, seq_len, h},
+                    at::TensorOptions()
+                        .dtype(at::kHalf)
+                        .device(at::kPrivateUse1));
+            }
+        };
+        ensure_norm_stage(per_layer_norm_input_debug_buf_);
+        ensure_norm_stage(per_layer_norm_output_debug_buf_);
     }
 
     // Fast replay skips build_gdn(), so refresh every mutable cache base before
@@ -740,6 +755,12 @@ at::Tensor Qwen3_5Model::forward_impl(
             const std::string key =
                 "L" + std::to_string(layer_idx) + "_layer_output";
             g_debug_tensors[key] = per_layer_debug_buf_[layer_idx];
+            const std::string norm_prefix =
+                "L" + std::to_string(layer_idx) + "_norm_";
+            g_debug_tensors[norm_prefix + "input"] =
+                per_layer_norm_input_debug_buf_[layer_idx];
+            g_debug_tensors[norm_prefix + "output"] =
+                per_layer_norm_output_debug_buf_[layer_idx];
         }
         const std::string last_prefix =
             "L" + std::to_string(num_layers() - 1);
@@ -780,10 +801,34 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
         apply_adaptive_norm(
             input_residual, addr(0, "input_norm"), chunk);
     } else {
+        // These two exports are confined to the separate debug Graph. They
+        // bracket the exact RMSNorm invocation and use stable staging across
+        // BUILD/REPLAY, including the physical padding rows.
+        if (get_debug_export() && ctx().seq_len > 1
+            && per_layer_norm_input_debug_buf_.defined()) {
+            c10::Half* norm_input_base =
+                per_layer_norm_input_debug_buf_.data_ptr<c10::Half>()
+                + layer_idx * per_layer_norm_input_debug_buf_.size(1)
+                    * per_layer_norm_input_debug_buf_.size(2) * h
+                + chunk.offset * h;
+            rpu_launch_spm_copy_ddr_dma_fenced(
+                input_residual, norm_input_base, chunk.len * h, NUM_CORES);
+        }
         qwen35_lang_source::rmsnorm(
             input_residual, addr(0, "input_norm"),
             layer_addr(layer_idx, 0, "norm_w"), chunk.len, h, eps_,
             action_mode_);
+        if (get_debug_export() && ctx().seq_len > 1
+            && per_layer_norm_output_debug_buf_.defined()) {
+            c10::Half* norm_output_base =
+                per_layer_norm_output_debug_buf_.data_ptr<c10::Half>()
+                + layer_idx * per_layer_norm_output_debug_buf_.size(1)
+                    * per_layer_norm_output_debug_buf_.size(2) * h
+                + chunk.offset * h;
+            rpu_launch_spm_copy_ddr_dma_fenced(
+                addr(0, "input_norm"), norm_output_base,
+                chunk.len * h, NUM_CORES);
+        }
     }
     // ③ token mixer (reads "input_norm"; ends with an all_reduce that adds the h_in residual).
     if (wall_action_mode_ && !wall_action_full_mask_[layer_idx]) {

@@ -81,7 +81,7 @@ FULL_ATTENTION_LAYERS = 6
 GDN_LAYERS = 18
 MLP_LAYERS = 24
 DEBUG_DMA_STREAMS = 8
-DEBUG_TAPS_PER_PREFILL = NUM_LAYERS + 1
+DEBUG_TAPS_PER_PREFILL = 3 * NUM_LAYERS + 1  # layer output, norm input/output, decoder
 DEBUG_FENCE_BARRIERS_PER_TAP = 2 * (DEBUG_DMA_STREAMS - 1)
 DEBUG_FENCE_NODES_PER_TAP = DEBUG_FENCE_BARRIERS_PER_TAP + 1
 DEBUG_FENCE_DATA_NODE_DELTA = DEBUG_TAPS_PER_PREFILL * DEBUG_FENCE_NODES_PER_TAP
@@ -1792,10 +1792,15 @@ def debug_layers(physical_rows: int, logical_rows: int):
     layers = torch.empty(
         (NUM_LAYERS, 1, logical_rows, HIDDEN_SIZE), dtype=torch.float16
     )
+    norm_inputs = torch.empty_like(layers)
+    norm_outputs = torch.empty_like(layers)
     names = set(torch.rpu.list_debug_tensors())
-    expected = {f"L{index}_layer_output" for index in range(NUM_LAYERS)} | {
-        "L23_decoder_output", "L23_final_norm_output"
-    }
+    expected = (
+        {f"L{index}_layer_output" for index in range(NUM_LAYERS)}
+        | {f"L{index}_norm_input" for index in range(NUM_LAYERS)}
+        | {f"L{index}_norm_output" for index in range(NUM_LAYERS)}
+        | {"L23_decoder_output", "L23_final_norm_output"}
+    )
     missing = sorted(expected - names)
     if missing:
         raise RuntimeError("language debug export is missing: " + ", ".join(missing))
@@ -1804,6 +1809,15 @@ def debug_layers(physical_rows: int, logical_rows: int):
         if tuple(value.shape) != (1, physical_rows, HIDDEN_SIZE):
             raise RuntimeError(f"debug L{index} has shape {tuple(value.shape)}")
         layers[index].copy_(value[:, :logical_rows])
+        for suffix, stage in (("input", norm_inputs), ("output", norm_outputs)):
+            norm = torch.rpu.get_debug_tensor(
+                f"L{index}_norm_{suffix}"
+            ).cpu()
+            if tuple(norm.shape) != (1, physical_rows, HIDDEN_SIZE):
+                raise RuntimeError(
+                    f"debug L{index} norm {suffix} has shape {tuple(norm.shape)}"
+                )
+            stage[index].copy_(norm[:, :logical_rows])
     decoder = torch.rpu.get_debug_tensor("L23_decoder_output").cpu().clone()
     final = torch.rpu.get_debug_tensor("L23_final_norm_output").cpu().clone()
     if tuple(decoder.shape) != (1, physical_rows, HIDDEN_SIZE):
@@ -1814,6 +1828,8 @@ def debug_layers(physical_rows: int, logical_rows: int):
         raise RuntimeError(f"debug final output has shape {tuple(final.shape)}")
     return {
         "layers": layers,
+        "norm_inputs": norm_inputs,
+        "norm_outputs": norm_outputs,
         "last_decoder_output": decoder[:, :logical_rows].contiguous(),
         "final": final[:, :logical_rows].contiguous(),
     }
@@ -2297,12 +2313,24 @@ def _validate_candidate_body(
             ))
             for index in range(NUM_LAYERS)
         ]
+        debug_norm_bit_exact = {
+            name: [
+                bool(torch.equal(
+                    debug_a_first[name][index],
+                    debug_a_second[name][index],
+                ))
+                for index in range(NUM_LAYERS)
+            ]
+            for name in ("norm_inputs", "norm_outputs")
+        }
         debug_aux_bit_exact = {
             name: bool(torch.equal(debug_a_first[name], debug_a_second[name]))
             for name in ("last_decoder_output", "final", "result_final")
         }
         debug_exact_repeat = bool(
-            all(debug_layer_bit_exact) and all(debug_aux_bit_exact.values())
+            all(debug_layer_bit_exact)
+            and all(all(rows) for rows in debug_norm_bit_exact.values())
+            and all(debug_aux_bit_exact.values())
         )
 
         comparisons = {}
@@ -2399,6 +2427,7 @@ def _validate_candidate_body(
             "a_b_outputs_distinct": distinct,
             "debug_exact_a_b_a_repeatability": debug_exact_repeat,
             "debug_layer_bit_exact": debug_layer_bit_exact,
+            "debug_norm_bit_exact": debug_norm_bit_exact,
             "debug_aux_bit_exact": debug_aux_bit_exact,
             "debug_matches_production": debug_matches_production,
             "debug_a2_cpu_fp32": debug_a2_comparison,
@@ -2412,7 +2441,8 @@ def _validate_candidate_body(
                 label: {
                     name: tensor_hash(run[name])
                     for name in (
-                        "layers", "last_decoder_output", "final", "result_final"
+                        "layers", "norm_inputs", "norm_outputs",
+                        "last_decoder_output", "final", "result_final"
                     )
                 }
                 for label, run in zip(debug_labels, debug_runs)

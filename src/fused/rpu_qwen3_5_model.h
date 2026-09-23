@@ -254,6 +254,9 @@ private:
     // Its address is baked into a dedicated debug prefill graph and therefore
     // stays stable across that graph's REPLAY. Undefined on the default path.
     at::Tensor                 per_layer_debug_buf_;
+    // Debug-only RMSNorm boundary snapshots; fixed DDR storage for replay.
+    at::Tensor                 per_layer_norm_input_debug_buf_;
+    at::Tensor                 per_layer_norm_output_debug_buf_;
     // Separate pre-final-norm output of the last decoder layer. The regular
     // last per-layer slot intentionally contains post-final-norm output; this
     // debug-only buffer splits those two numerical stages for localization.

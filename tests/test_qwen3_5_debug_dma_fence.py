@@ -100,8 +100,8 @@ def test_qwen_debug_taps_use_only_the_fenced_helper_and_single_segment_cache():
     declarations = DECLS.read_text(encoding="utf-8")
     adapter = ADAPTER.read_text(encoding="utf-8")
 
-    assert model.count("rpu_launch_spm_copy_ddr_dma_fenced(") == 2
-    assert model.count("chunk.len * h, NUM_CORES);") == 2
+    assert model.count("rpu_launch_spm_copy_ddr_dma_fenced(") == 4
+    assert model.count("chunk.len * h, NUM_CORES);") == 4
     assert "void rpu_launch_spm_copy_ddr_dma_fenced(" in declarations
     assert "max_entries=1, require_single_segment=True" in adapter
 
@@ -127,7 +127,7 @@ def _plan_with_fenced_taps(taps: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def test_debug_plan_contract_requires_25_exact_fenced_tap_sequences():
+def test_debug_plan_contract_requires_73_exact_fenced_tap_sequences():
     validation = _load_validation()
     production = _plan_with_fenced_taps(0)
     debug = _plan_with_fenced_taps(validation.DEBUG_TAPS_PER_PREFILL)
@@ -135,10 +135,10 @@ def test_debug_plan_contract_requires_25_exact_fenced_tap_sequences():
     assert result["passed"]
     assert result["observed_delta"] == result["expected_delta"]
     assert result["observed_delta"]["kind_counts"] == {
-        "Barrier": 350,
-        "Dma": 25,
+        "Barrier": 1022,
+        "Dma": 73,
     }
-    assert result["observed_delta"]["fenced_tap_sequences"] == 25
+    assert result["observed_delta"]["fenced_tap_sequences"] == 73
 
     broken = debug.replace(
         "self_stream=0 target_stream=14\n", "self_stream=14 target_stream=0\n", 1
@@ -146,7 +146,7 @@ def test_debug_plan_contract_requires_25_exact_fenced_tap_sequences():
     assert not validation.debug_fence_plan_contract(production, broken)["passed"]
 
 
-def test_debug_snapshot_contract_requires_exact_375_node_delta():
+def test_debug_snapshot_contract_requires_exact_1095_node_delta():
     validation = _load_validation()
     production = {
         "current": {"data_node_count": 4533, "kernel_count": 3535},
@@ -154,14 +154,14 @@ def test_debug_snapshot_contract_requires_exact_375_node_delta():
     debug = {
         "max_entries": 1,
         "current": {
-            "data_node_count": 4533 + 375,
+            "data_node_count": 4533 + 1095,
             "kernel_count": 3535,
             "segment_count": 1,
         },
     }
     result = validation.debug_graph_fence_contract(production, debug)
     assert result["passed"]
-    assert result["expected_data_node_delta"] == 375
+    assert result["expected_data_node_delta"] == 1095
 
     debug["current"]["data_node_count"] -= 1
     assert not validation.debug_graph_fence_contract(production, debug)["passed"]
