@@ -1714,6 +1714,8 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     };
     auto slice_pc = [&](uint32_t s, uint32_t d, const std::vector<int64_t>& is,
                         const std::vector<int64_t>& os, const std::vector<int64_t>& b) {
+        if (qwen35_lang_source::slice_last_gdn(
+                s, d, is, os, b, action_mode_)) return;
         for (int cc = 0; cc < nc; ++cc)
             rpu_launch_slice_spm_kernel(pc_addr(s, cc), pc_addr(d, cc), is, os, b, 1);
     };

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace qwen35_lang_source {
 
@@ -71,8 +72,8 @@ inline std::uint64_t ddr(const at::Tensor& tensor, const char* operation) {
 }
 
 inline void launch(abi::LaunchPlan plan, const char* operation) {
-    TORCH_CHECK(abi::version == 7,
-                "Wall language source integration requires rpu_ops ABI 7");
+    TORCH_CHECK(abi::version == 10,
+                "Wall language source integration requires rpu_ops ABI 10");
     TORCH_CHECK(plan.cores == 8,
                 "Wall language source ", operation,
                 " requires an eight-core launch plan");
@@ -91,6 +92,43 @@ inline void launch(abi::LaunchPlan plan, const char* operation) {
         {0, 1, 2, 3, 4, 5, 6, 7});
 }
 #endif
+
+// Copy the exact Wall GDN last-axis slices in one TP8 broadcast launch.
+// The release helper emits eight per-core launches for the same operation.
+inline bool slice_last_gdn(std::uint32_t input, std::uint32_t output,
+                           const std::vector<int64_t>& input_shape,
+                           const std::vector<int64_t>& output_shape,
+                           const std::vector<int64_t>& start,
+                           bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    if (!selected(rpu_source_ops::LangOp::Slice, action_mode)) return false;
+    const bool padded_gate =
+        input_shape.size() == 2 && output_shape.size() == 2 &&
+        start.size() == 2 && start[0] == 0 && start[1] == 0 &&
+        input_shape[0] == output_shape[0] &&
+        input_shape[0] >= 64 && input_shape[0] <= 384 &&
+        input_shape[0] % 64 == 0 && input_shape[1] == 16 &&
+        output_shape[1] == 2;
+    const bool chunk_last =
+        input_shape.size() == 2 && output_shape.size() == 2 &&
+        start.size() == 2 && start[0] == 0 && start[1] == 63 &&
+        input_shape[0] == 2 && output_shape[0] == 2 &&
+        input_shape[1] == 64 && output_shape[1] == 1;
+    if (!padded_gate && !chunk_last) return false;
+    launch(abi::lang_slice_last_f16({
+               offset(output), offset(input),
+               static_cast<std::uint32_t>(input_shape[0]),
+               static_cast<std::uint32_t>(input_shape[1]),
+               static_cast<std::uint32_t>(output_shape[1]),
+               static_cast<std::uint32_t>(start[1])}),
+           "GDN last-dimension slice");
+    return true;
+#else
+    (void)input; (void)output; (void)input_shape; (void)output_shape;
+    (void)start; (void)action_mode;
+    return false;
+#endif
+}
 
 // Return true only when this exact linear was emitted through the source ABI.
 // Gate/up and every packed projection intentionally fall through.

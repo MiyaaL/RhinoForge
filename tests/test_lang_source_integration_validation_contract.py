@@ -202,6 +202,7 @@ def test_exact_source_counts_encode_full_gdn_mlp_topology():
     assert m320["fill"]["prefill"] == {"fill_f16": 144}
     assert m320["rope"]["prefill"] == {"rope_f16": 12}
     assert m320["silu"]["prefill"] == {"silu_mul_fp16": 42}
+    assert m320["slice"]["prefill"] == {"lang_slice_last_f16": 216}
     assert m320["bmm"]["prefill"] == {
         "bmm_fp16_spm_128x128x64_colcol": 90,
         "bmm_fp16_spm_64x64x128_rowrow": 108,
@@ -209,6 +210,7 @@ def test_exact_source_counts_encode_full_gdn_mlp_topology():
         "bmm_fp16_spm_64x128x128_rowcol": 180,
     }
     m384 = validation.source_kernel_exact_counts(384)
+    assert m384["slice"]["prefill"] == {"lang_slice_last_f16": 252}
     assert m384["bmm"]["prefill"] == {
         "bmm_fp16_spm_128x128x64_colcol": 108,
         "bmm_fp16_spm_64x64x128_rowrow": 126,

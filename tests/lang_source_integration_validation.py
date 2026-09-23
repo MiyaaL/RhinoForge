@@ -112,7 +112,7 @@ THRESHOLDS = {
 LANG_OPS = (
     "rmsnorm", "qkv", "qkv_zba", "compact_qkv", "gateup", "o",
     "down", "conv", "scan", "tril", "bmm", "allreduce", "fill",
-    "rope", "cache", "resident_attention", "silu",
+    "rope", "cache", "resident_attention", "silu", "slice",
 )
 LANG_BITS = {name: 1 << index for index, name in enumerate(LANG_OPS)}
 DEFAULT_ALL_OPS = tuple(name for name in LANG_OPS if name != "compact_qkv")
@@ -154,6 +154,7 @@ CATALOG_KERNELS = {
         "causal_sdpa_prefix_spm_d256_f16",
     ),
     "silu": ("silu_mul_fp16",),
+    "slice": ("lang_slice_last_f16",),
 }
 
 # The generic BMM is loaded for ABI coverage, while the exact Wall graph must
@@ -226,6 +227,9 @@ def source_kernel_exact_counts(bucket: int) -> dict[str, dict[str, dict[str, int
         "resident_attention": {},
         # One GDN output gate plus one MLP SwiGLU per corresponding layer.
         "silu": {"prefill": {"silu_mul_fp16": GDN_LAYERS + MLP_LAYERS}},
+        "slice": {"prefill": {
+            "lang_slice_last_f16": GDN_LAYERS * (2 + 2 * subchunks),
+        }},
     }
 
 
