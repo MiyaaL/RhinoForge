@@ -339,11 +339,12 @@ def test_packed_install_rejects_old_native_without_mutation(monkeypatch):
     assert vars(tower) == before
 
 
-def test_source_install_rejects_unavailable_native_before_swizzle(monkeypatch):
+@pytest.mark.parametrize("selector", ["vision", "1"])
+def test_source_install_rejects_unavailable_native_before_swizzle(monkeypatch, selector):
     cfg = SimpleNamespace(num_heads=16, hidden_size=1024, intermediate_size=4096,
                           spatial_merge_size=2)
     tower = SimpleNamespace(blocks=[object()] * 24, merger=object(), config=cfg)
-    monkeypatch.setenv("RPU_SOURCE_OPS", "vision")
+    monkeypatch.setenv("RPU_SOURCE_OPS", selector)
     monkeypatch.setattr(vision.rpu_backend, "_cpp_ext", SimpleNamespace())
     before = vars(tower).copy()
     with pytest.raises(RuntimeError, match="ABI 6 native build"):

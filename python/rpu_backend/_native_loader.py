@@ -22,8 +22,6 @@ _PROC_SELF_MAPS = "/proc/self/maps"
 _SHA256_HEX = frozenset("0123456789abcdef")
 _SOURCE_OPS_IDENTITY = "rpu_ops_identity.json"
 _SOURCE_OPS_HANDLES: list[ctypes.CDLL] = []
-_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
-_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
 
 def device_nodes_accessible(
@@ -156,36 +154,23 @@ def _mapped_source_ops_libraries(
 
 def _source_ops_requested() -> bool:
     raw = os.environ.get("RPU_SOURCE_OPS", "")
-    # Native parsing accepts only the exact empty string as the disabled form.
+    # Both 0 and the legacy empty diagnostic selector disable source kernels.
     # A malformed non-empty value must still take the verified preload path so
     # an arbitrary DT_NEEDED candidate cannot enter the process before native
     # parsing rejects the selector.
-    return raw != ""
+    return raw not in {"", "0"}
 
 
-def _apply_wall_action_prefix_default() -> tuple[str, str]:
-    """Resolve the cold source selector before the native module is loaded.
+def _source_ops_selection() -> tuple[str, str]:
+    """Record the cold selector; Graph presets never select source kernels.
 
-    ``RPU_SOURCE_OPS`` remains an exact diagnostic override, including an
-    explicitly empty value.  The production Wall switch needs no second
-    selector: an explicitly enabled ``WALL_QWEN35_OPT`` selects the Action
-    source implementation before KernelCache freezes its configuration.  The
-    ``action`` selector includes the Action Prefix copy program.
-    A generic package import with no Wall switch keeps source operators off.
+    The Wall shell runner supplies its default RPU_SOURCE_OPS=1 explicitly.
+    Generic imports retain reference kernels when the variable is absent.
     """
 
     if "RPU_SOURCE_OPS" in os.environ:
         return os.environ["RPU_SOURCE_OPS"], "explicit"
-    raw = os.environ.get("WALL_QWEN35_OPT")
-    if raw is None:
-        return "", "unset"
-    value = raw.lower()
-    if value in _TRUE_VALUES:
-        os.environ["RPU_SOURCE_OPS"] = "action"
-        return "action", "wall_qwen35_opt"
-    if value in _FALSE_VALUES:
-        return "", "wall_qwen35_opt"
-    raise ImportError("WALL_QWEN35_OPT must be boolean (1 or 0)")
+    return "", "unset"
 
 
 def _read_source_ops_identity(package_dir: Path) -> dict[str, object]:
@@ -393,14 +378,14 @@ def load_cpp_extension(
     package_name: str = "rpu_backend",
 ) -> tuple[types.ModuleType, bool]:
     """Load the backend and install its public symbols in ``package._cpp_ext``."""
-    effective_selector, selection_origin = _apply_wall_action_prefix_default()
+    effective_selector, selection_origin = _source_ops_selection()
     path = find_shared_object()
     extension = None
     source_ops_identity = None
     source_ops_mapping = None
     if path is not None and device_nodes_accessible():
         # A source-linked extension has a DT_NEEDED dependency on the exact
-        # ABI build even when an explicit empty selector chooses reference
+        # ABI build even when 0 or an empty selector chooses reference
         # kernels.  Preload and verify it whenever the build sidecar exists;
         # source requests without a sidecar still fail closed below.
         source_linked = (Path(path).parent / _SOURCE_OPS_IDENTITY).is_file()

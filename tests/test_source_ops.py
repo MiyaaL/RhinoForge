@@ -110,6 +110,8 @@ def test_native_loader_rejects_invalid_source_ops_identity(
     [
         (None, False),
         ("", False),
+        ("0", False),
+        ("1", True),
         (",,", True),
         (" \t,  ,", True),
         ("vision", True),
@@ -133,15 +135,18 @@ def test_native_loader_normalizes_source_ops_request(monkeypatch, raw, requested
     ("wall", "selector", "expected", "origin", "present"),
     [
         (None, None, "", "unset", False),
-        ("1", None, "action", "wall_qwen35_opt", True),
-        ("true", None, "action", "wall_qwen35_opt", True),
-        ("0", None, "", "wall_qwen35_opt", False),
-        ("false", None, "", "wall_qwen35_opt", False),
+        ("1", None, "", "unset", False),
+        ("true", None, "", "unset", False),
+        ("0", None, "", "unset", False),
+        ("false", None, "", "unset", False),
+        ("1", "0", "0", "explicit", True),
+        ("0", "1", "1", "explicit", True),
+        ("1", "1", "1", "explicit", True),
         ("1", "", "", "explicit", True),
         ("1", "vision", "vision", "explicit", True),
     ],
 )
-def test_wall_opt_applies_action_prefix_before_native_load(
+def test_source_selection_is_independent_of_wall_opt(
     monkeypatch, wall, selector, expected, origin, present
 ):
     from rpu_backend import _native_loader as loader
@@ -155,19 +160,10 @@ def test_wall_opt_applies_action_prefix_before_native_load(
     else:
         monkeypatch.setenv("RPU_SOURCE_OPS", selector)
 
-    assert loader._apply_wall_action_prefix_default() == (expected, origin)
+    assert loader._source_ops_selection() == (expected, origin)
     assert ("RPU_SOURCE_OPS" in os.environ) is present
     if present:
         assert os.environ["RPU_SOURCE_OPS"] == expected
-
-
-def test_wall_opt_rejects_invalid_value_before_native_load(monkeypatch):
-    from rpu_backend import _native_loader as loader
-
-    monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
-    monkeypatch.setenv("WALL_QWEN35_OPT", "enabled")
-    with pytest.raises(ImportError, match="must be boolean"):
-        loader._apply_wall_action_prefix_default()
 
 
 def test_native_loader_discovers_installed_rpu_ops_sdk(tmp_path, monkeypatch):
@@ -186,8 +182,9 @@ def test_native_loader_discovers_installed_rpu_ops_sdk(tmp_path, monkeypatch):
     assert loader._candidate_paths("librpu_ops.so.6") == (library,)
 
 
+@pytest.mark.parametrize("selector", [None, "0"])
 def test_source_linked_reference_arm_still_preloads_verified_dependency(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, selector
 ):
     from rpu_backend import _native_loader as loader
 
@@ -202,6 +199,8 @@ def test_source_linked_reference_arm_still_preloads_verified_dependency(
     calls = []
     monkeypatch.setitem(sys.modules, parent.__name__, parent)
     monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
+    if selector is not None:
+        monkeypatch.setenv("RPU_SOURCE_OPS", selector)
     monkeypatch.setenv("WALL_QWEN35_OPT", "0")
     monkeypatch.setattr(loader, "find_shared_object", lambda: str(extension_path))
     monkeypatch.setattr(loader, "device_nodes_accessible", lambda: True)
@@ -230,8 +229,9 @@ def test_source_linked_reference_arm_still_preloads_verified_dependency(
     ]
 
 
-def test_reference_only_build_does_not_preload_without_selector(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("selector", [None, "0"])
+def test_reference_only_build_does_not_preload_when_disabled(
+    tmp_path, monkeypatch, selector
 ):
     from rpu_backend import _native_loader as loader
 
@@ -243,6 +243,8 @@ def test_reference_only_build_does_not_preload_without_selector(
     parent = types.ModuleType("reference_only")
     monkeypatch.setitem(sys.modules, parent.__name__, parent)
     monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
+    if selector is not None:
+        monkeypatch.setenv("RPU_SOURCE_OPS", selector)
     monkeypatch.setenv("WALL_QWEN35_OPT", "0")
     monkeypatch.setattr(loader, "find_shared_object", lambda: str(extension_path))
     monkeypatch.setattr(loader, "device_nodes_accessible", lambda: True)
@@ -553,6 +555,12 @@ def test_source_configuration_and_process_freeze(tmp_path):
 int main() {
   using namespace rpu_source_ops;
   assert(!parse(nullptr).gelu && !parse("").layernorm);
+  for (auto value : {"0", "1"}) {
+    const auto c = parse(value);
+    const bool enabled = std::string(value) == "1";
+    assert(c.vision == enabled && c.action == enabled && c.action_prefix == enabled);
+    assert(!c.gelu && !c.layernorm && !c.rmsnorm && !c.embedding);
+  }
   assert(parse("gelu").gelu && !parse("gelu").layernorm);
   assert(parse("layernorm,gelu").gelu && parse("layernorm,gelu").layernorm);
   assert(parse("rmsnorm").rmsnorm && !parse("rmsnorm").gelu);
@@ -563,17 +571,17 @@ int main() {
   assert(parse("action").action && parse("action").action_prefix);
   assert(parse("embedding").embedding && !parse("embedding").vision);
   assert(parse("vision,embedding").vision && parse("vision,embedding").embedding);
+  assert(parse("vision,action").vision && parse("vision,action").action_prefix);
   for (auto value : {"all", "rope", "GELU", "gelu,", ",gelu", "gelu,unknown",
-                     "vision,action", "action,vision", "vision,action_prefix",
-                     "action_prefix,vision"}) {
+                     "2", "1,vision", "0,action"}) {
     bool rejected = false;
     try { parse(value); } catch (const std::invalid_argument&) { rejected = true; }
     assert(rejected);
   }
-  setenv("RPU_SOURCE_OPS", "gelu", 1);
-  assert(configuration().gelu && !configuration().layernorm);
-  setenv("RPU_SOURCE_OPS", "layernorm", 1);
-  assert(configuration().gelu && !configuration().layernorm);
+  setenv("RPU_SOURCE_OPS", "1", 1);
+  assert(configuration().vision && configuration().action && !configuration().embedding);
+  setenv("RPU_SOURCE_OPS", "0", 1);
+  assert(configuration().vision && configuration().action && !configuration().embedding);
 }
 ''')
 

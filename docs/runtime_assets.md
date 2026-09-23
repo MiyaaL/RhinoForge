@@ -197,8 +197,10 @@ editing Python alone does not rebuild the native library.
 
 Rebuild the matching framework native extension in an isolated environment
 after native changes. `RPU_SOURCE_OPS` is an explicit, process-cold selection,
-not an automatic promotion of every source kernel. The wrapper forwards a
-nonempty selection and `PYTHONPATH` explicitly through sudo, without `sudo -E`.
+not an automatic promotion of every source kernel. The Wall wrapper accepts only
+`0/1`, defaults to `1` (Vision + Action source), and uses reference kernels with
+`0`; Prefill/embedding remain reference. It forwards either value and
+`PYTHONPATH` explicitly through sudo, without `sudo -E`.
 `PYTHONPATH` must identify a matching Python/native package, not merely a source
 tree with an unrelated installed extension. Operators without an admitted
 source replacement continue to use the complete repository REF.

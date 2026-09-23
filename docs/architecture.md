@@ -35,12 +35,14 @@ kernel names only.
 An optional `rpu_ops` SDK supplies source implementations through a host shared
 library, alongside the complete reference asset. Builds locate it with
 `rpu_ops_DIR`; an installed SDK is discovered through `rpu_ops.get_prefix()`.
-`RPU_SOURCE_OPS` explicitly selects source wrappers and remains an exact
-override, including an explicitly empty reference selection. In a source-linked
-build, an explicit `WALL_QWEN35_OPT=1` with no `RPU_SOURCE_OPS` selects the
-bounded Wall Action source path, including its prefix copy; a generic import with neither setting keeps
-source operators off. Shape, aliasing, address and core-count guards run before
-selection. The separate `rmsnorm` selector is a diagnostic eight-core candidate:
+`RPU_SOURCE_OPS=1` selects the bounded Wall Vision and Action source paths,
+including Action Prefix copy; `0` uses reference kernels. The Wall open-loop
+shell runner defaults to `1` and accepts only `0/1`. Prefill and embedding stay
+reference. `WALL_QWEN35_OPT` controls execution planning independently. Generic
+imports with no source setting keep source off; named selectors and the empty
+reference selector remain available to direct component diagnostics. Shape,
+aliasing, address and core-count guards run before selection. The separate
+`rmsnorm` selector is a diagnostic eight-core candidate:
 it requires a capable SDK and rejects unsupported calls, so a stability test
 cannot silently mix implementations. Source Programs have distinct cache names
 and use the normal named-kernel Graph capture/replay path. The process owns one

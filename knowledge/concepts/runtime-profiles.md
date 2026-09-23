@@ -35,6 +35,14 @@ Therefore:
 - never infer that changing `os.environ` reconfigured an existing model or
   Graph.
 
+The Wall open-loop shell runner has one source-kernel switch,
+`RPU_SOURCE_OPS=0/1`, default `1`. It enables Vision and Action together or
+selects reference kernels; Prefill and embedding remain reference. The
+`WALL_QWEN35_OPT` Graph preset never changes source selection. The shell forwards
+the caller's value through environment activation and sudo, and the native
+selection stays fixed for the process. Direct diagnostic tools retain named
+component selectors; generic imports without a source setting use reference.
+
 ## Safe profile changes
 
 Classify a setting before changing it:

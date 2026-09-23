@@ -273,8 +273,14 @@ same-noise BF16/MXFP8/RPU evidence and FP64 aggregate metrics are in
 Torch profiling has one entry point: `--torch-profile-dir DIR`. It requests
 CPU and `PrivateUse1` activities and exports each post-install inference request
 as a separate `qwen35_generate_flow_action_batch_*.trace.json.gz`. Filenames
-include the timestamp, PID, request index and nanosecond timestamp. Shapes and
-source stacks are always enabled; memory events are disabled. A fresh profiler
+include the timestamp, PID, request index and nanosecond timestamp. Profile
+directories retain mode 0700 and trace files mode 0600. After a sudo/root run
+finishes (including a failed run), the shell wrapper assigns the selected Torch
+profile directory and its immediate `qwen35_generate_flow_action_batch_*.trace.json.gz`
+files to `hx:hx`. It preserves permissions and the inference exit status, without
+recursively changing subdirectories or unrelated files. Direct Python execution
+does not change ownership.
+Shapes and source stacks are always enabled; memory events are disabled. A fresh profiler
 is used for each request with `acc_events=True`, without accumulating previous
 requests' events. The reference `generate_flow_action_batch` range and the
 `wall_qwen35_preprocess`, `wall_qwen35_vision_text_prefill`,

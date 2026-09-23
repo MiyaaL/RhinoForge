@@ -358,6 +358,10 @@ def test_openloop_metadata_uses_fresh_cryptographic_run_id(openloop_namespace) -
     [
         ("", False, False, False, False, [], "reference", "reference",
          "reference", "reference"),
+        ("0", False, False, False, False, [], "reference", "reference",
+         "reference", "reference"),
+        ("1", True, True, True, False, ["action", "vision"], "source", "source",
+         "source", "reference"),
         (
             "action_prefix", False, True, False, False, ["action_prefix"],
             "reference", "source", "reference", "reference",

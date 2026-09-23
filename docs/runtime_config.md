@@ -2,10 +2,11 @@
 
 Wall pre-Vision defaults: `WALL_QWEN35_OPT=1` (also the policy's unset default)
 enables padded on-device FP16 embedding and caching allocation during the live
-policy. The open-loop runner exports that enabled value before backend import;
-for a source-linked build with no `RPU_SOURCE_OPS`, it also selects the
-Graph-integrated Action source path, including Action Prefix copy. An explicit `RPU_SOURCE_OPS`,
-including empty, remains authoritative.
+policy. Source selection is independent: the open-loop shell runner accepts only
+`RPU_SOURCE_OPS=0/1`, defaulting to `1` before backend import. `1` enables Vision
+and Action source kernels (including Action Prefix copy); `0` uses reference
+kernels. Prefill and embedding remain reference in both modes. Caller selection
+survives `ENV_SH` activation and sudo; stale selectors in `ENV_SH` are ignored.
 The previous allocator setting is restored on close or installation failure.
 `WALL_QWEN35_OPT=0` retains the legacy embedding path and does not change the
 allocator setting. No additional environment switch is required. The default
@@ -135,7 +136,7 @@ and silently create an unvalidated combination.
 |---|---|---|---|
 | `RPU_KERNEL_LIB_PATH` | Combined reference operator asset beside the extension; existing file path with an adjacent `.kernels` manifest | First asset access / **IMPORT** | Process-wide reference selection. A missing or incompatible asset/manifest fails initialization. |
 | `RPU_OPS_LIBRARY` | Unset; exact path to the ABI-matched `librpu_ops.so.N` when source operators are selected | Source-operator preload / **IMPORT** | Pins the candidate whose hash and SONAME must match `rpu_ops_identity.json`; otherwise candidates are discovered first through the installed `rpu_ops.get_prefix()` SDK and then through `LD_LIBRARY_PATH`. It cannot override the build identity. |
-| `RPU_SOURCE_OPS` | An explicit empty value uses reference; otherwise a comma-separated `gelu`, `layernorm`, `rmsnorm`, `vision`, `action`, `action_prefix`, `embedding` explicitly selects source wrappers. If absent while an explicit `WALL_QWEN35_OPT=1` is imported, `action` is derived automatically; with both variables absent, source remains off | Backend import / **IMPORT**, frozen at first native use | Requires a build linked with `rpu_ops` (`rpu_ops_DIR`). `action` requires ABI 10 and covers all compute kernels in the exact Wall horizon-32 Action graph, including the ABI 6 prefix copy; DMA, barriers, and Graph orchestration remain framework operations. `action_prefix` selects only the six-layer K/V prefix copy and bucket-gap clear. GELU/LayerNorm retain their eligible single-core contracts; `rmsnorm` is a diagnostic eight-core selector. `vision`, `action_prefix`, and `embedding` require ABI 6. Unsupported source geometry fails closed. `embedding` selects the exact Wall `[256277,2048]`, at most 384-row padded gather source. `vision` cannot be combined with `action` or `action_prefix`. Configuration is immutable, and local source receipts remain non-release artifacts. |
+| `RPU_SOURCE_OPS` | `0` uses reference; `1` selects only Vision and Action source kernels, including Action Prefix. The Wall shell runner defaults to `1` and accepts only `0/1`; a generic import with this variable absent keeps source off, independently of `WALL_QWEN35_OPT`. Direct component diagnostics also retain the legacy empty or comma-separated `gelu`, `layernorm`, `rmsnorm`, `vision`, `action`, `action_prefix`, `embedding` selectors | Backend import / **IMPORT**, frozen at first native use | Requires a build linked with `rpu_ops` (`rpu_ops_DIR`). `action` requires ABI 10 and covers all compute kernels in the exact Wall horizon-32 Action graph, including the ABI 6 prefix copy; DMA, barriers, and Graph orchestration remain framework operations. `action_prefix` selects only the six-layer K/V prefix copy and bucket-gap clear. GELU/LayerNorm retain their eligible single-core contracts; `rmsnorm` is a diagnostic eight-core selector. `vision`, `action_prefix`, and `embedding` require ABI 6. Unsupported source geometry fails closed. `embedding` selects the exact Wall `[256277,2048]`, at most 384-row padded gather source. Configuration is immutable, and local source receipts remain non-release artifacts. |
 | `RPU_MODEL_CACHE` | `~/.cache/rhinoforge/models`; directory path | Package bootstrap for HF defaults / **IMPORT**, alias resolution / **CALL** | Root for RhinoForge model aliases. An explicit value also supplies HF cache defaults; a post-import change affects later aliases but does not reliably reconfigure already imported HF components. |
 | `RPU_LOG_LEVEL` | `3`; decimal integer `0..5`; invalid values warn and fall back to `3` | Native-extension load / **IMPORT** | Process logging: `0` silent through `5` trace. High levels add output and may expose paths or request metadata. |
 | `RPU_WARMUP` | `0`; integer, invalid becomes `0`, negative clamps to `0` | Adapter construction / **MODEL** | Warmup forward count for adapters that support it. Adds startup work and can consume diagnostic budgets. |
@@ -207,10 +208,9 @@ still split a Graph. Inspect actual segment counts and validate parity and
 replay before accepting an enlarged profile. `0` does not mean unlimited.
 Wall uses one cold switch, `WALL_QWEN35_OPT` (default `1`): enabled requests
 Vision1 + Prefill1 + Action1; `0` restores Vision3 + Prefill3 + Action10 on the
-recorded open-loop episode. The open-loop runner exports the enabled value
-before backend import, so a source-linked build also derives the Graph-integrated
-Action Prefix selector unless `RPU_SOURCE_OPS` is explicitly supplied. Both
-modes use FP16 Action math with ACC32 GEMMs,
+recorded open-loop episode. This switch never selects source kernels;
+`RPU_SOURCE_OPS` controls that independently. Both modes use FP16 Action math
+with ACC32 GEMMs,
 not the historical FP32 host path. Independent per-stage options are removed.
 The switch owns and overrides all six Graph/SDK values: enabled
 32768 entries / 8 MiB command / 64 MiB instruction, SDK 65536 / 16 / 128;
@@ -234,7 +234,7 @@ numerical/task-quality support.
 
 | Variable | Unset/default and accepted values | Read / change | Scope, effect, and risk |
 |---|---|---|---|
-| `WALL_QWEN35_OPT` | `1`; `1/true/yes/on` or `0/false/no/off` (case-insensitive); empty/invalid fails | Backend import for Action source selection, then Wall policy binding / **MODEL** plus cold process budgets; fresh process | Unified Wall-only 1+1+1 versus recorded-episode 3+3+10 preset. When explicitly enabled and `RPU_SOURCE_OPS` is absent, a source-linked build derives `action`; an explicit selector including empty wins. Overrides all six Graph/SDK budget variables; FP16 Action math in both modes. |
+| `WALL_QWEN35_OPT` | `1`; `1/true/yes/on` or `0/false/no/off` (case-insensitive); empty/invalid fails | Wall policy binding / **MODEL** plus cold process budgets; fresh process | Unified Wall-only 1+1+1 versus recorded-episode 3+3+10 preset. Source kernels are controlled independently by `RPU_SOURCE_OPS`. Overrides all six Graph/SDK budget variables; FP16 Action math in both modes. |
 | `RPU_GRAPH_MAX_SEGMENT_ENTRIES` | `8192`; strict decimal integer `1..32768`; malformed/empty/zero fails | First native segment planning / **NATIVE**; fresh process after changes | Entry soft budget, clamped to half `LKN_MAX_BATCH_ENTRIES`. Other resource guards and DMA fences remain active. Larger batches require exact-profile board validation. |
 | `RPU_GRAPH_MAX_SEGMENT_COMMAND_MB` | `4`; strict decimal integer `1..8` | First native segment planning / **NATIVE** | Command soft budget in MiB, clamped to half `LKN_KD_BUF_MB`. The experimental Wall preset requests `8` with SDK capacity `16` MiB. A smaller SDK capacity can still force segmentation. |
 | `RPU_GRAPH_MAX_SEGMENT_INSTRUCTION_MB` | `32`; strict decimal integer `1..64` | First native segment planning / **NATIVE** | Instruction soft budget in MiB, clamped to half `LKN_INSTR_BUF_MB`. The experimental Wall preset requests `64` with SDK capacity `128` MiB. Larger capacities can increase host-side batch memory; no operator math or SPM chunk topology changes. |

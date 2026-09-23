@@ -13,6 +13,12 @@ inline Configuration parse(const char* value) {
     Configuration config;
     if (!value || !*value) return config;
     const std::string text(value);
+    if (text == "0") return config;
+    if (text == "1") {
+        config.vision = config.action = config.action_prefix = true;
+        return config;
+    }
+    // Named selectors remain available to standalone component diagnostics.
     std::size_t start = 0;
     while (true) {
         const auto comma = text.find(',', start);
@@ -28,13 +34,10 @@ inline Configuration parse(const char* value) {
         else if (token == "action_prefix") config.action_prefix = true;
         else if (token == "embedding") config.embedding = true;
         else throw std::invalid_argument(
-            "RPU_SOURCE_OPS accepts only gelu,layernorm,rmsnorm,vision,action,action_prefix,embedding or an empty value");
+            "RPU_SOURCE_OPS accepts 0 (reference), 1 (Vision+Action source), "
+            "or diagnostic selectors gelu,layernorm,rmsnorm,vision,action,action_prefix,embedding or an empty value");
         if (comma == std::string::npos) break;
         start = comma + 1;
-    }
-    if (config.vision && config.action_prefix) {
-        throw std::invalid_argument(
-            "RPU_SOURCE_OPS=vision and action_prefix cannot be selected together");
     }
     return config;
 }

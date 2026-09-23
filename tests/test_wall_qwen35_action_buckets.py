@@ -343,17 +343,19 @@ def test_source_prefix_requires_graph_submit_before_state_commit():
     )
 
 
-def test_source_prefix_graph_requires_dedicated_native_abi(monkeypatch):
+@pytest.mark.parametrize("selector", ["action_prefix", "1"])
+def test_source_prefix_graph_requires_dedicated_native_abi(monkeypatch, selector):
     import rpu_backend
     from types import SimpleNamespace
 
-    monkeypatch.setenv("RPU_SOURCE_OPS", "action_prefix")
+    monkeypatch.setenv("RPU_SOURCE_OPS", selector)
     monkeypatch.setattr(
         rpu_backend,
         "_cpp_ext",
         SimpleNamespace(
             graph_single_segment_abi=1,
             _source_action_prefix_enabled=lambda: True,
+            _source_action_enabled=lambda: True,
         ),
     )
     monkeypatch.setattr(

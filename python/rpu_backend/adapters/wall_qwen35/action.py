@@ -1008,8 +1008,9 @@ def _source_action_prefix_selected() -> bool:
     """Match Python policy to the immutable native source-op selection."""
     import rpu_backend
 
-    tokens = os.environ.get("RPU_SOURCE_OPS", "").split(",")
-    selected_action = "action" in tokens
+    source_selector = os.environ.get("RPU_SOURCE_OPS", "")
+    tokens = source_selector.split(",")
+    selected_action = source_selector == "1" or "action" in tokens
     selected = selected_action or "action_prefix" in tokens
     query = getattr(
         getattr(rpu_backend, "_cpp_ext", None),

@@ -722,14 +722,15 @@ def _install_qwen3_5_vision_for_rpu_impl(
             f"shared 2B/4B tower {supported_profile} is recognized for "
             "controlled evaluation."
         )
-    source_vision = "vision" in os.environ.get("RPU_SOURCE_OPS", "").split(",")
+    source_selector = os.environ.get("RPU_SOURCE_OPS", "")
+    source_vision = source_selector == "1" or "vision" in source_selector.split(",")
     native_selection = getattr(
         getattr(rpu_backend, "_cpp_ext", None), "_source_vision_enabled", None
     )
     if source_vision and (native_selection is None or not native_selection()):
         raise RuntimeError(
             "Vision source operators require an ABI 6 native build and "
-            "RPU_SOURCE_OPS=vision before import"
+            "RPU_SOURCE_OPS=1 (or diagnostic vision selector) before import"
         )
     if not source_vision and native_selection is not None and native_selection():
         raise RuntimeError(

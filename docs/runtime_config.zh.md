@@ -2,10 +2,10 @@
 
 Wall Vision 前置路径继承 `WALL_QWEN35_OPT=1`（未设置时也是 policy 默认值）：
 启用板上 FP16 padded embedding，并在策略存活期间启用缓存分配器。open-loop runner
-会在 backend 导入前显式导出开启值；对链接 source 的构建，若未设置
-`RPU_SOURCE_OPS`，它还会选择 Graph 内的完整 Action source 路径，包括 Action
-Prefix copy。显式
-`RPU_SOURCE_OPS`（包括空值）始终优先。
+使用独立的 `RPU_SOURCE_OPS=0/1` 开关，默认在 backend 导入前设为 `1`：
+`1` 同时启用 Vision 和 Action 源码 kernel（包括 Action Prefix copy），`0` 使用
+reference kernel；两种模式的 Prefill 和 embedding 均保持 reference。
+调用方设置经过 `ENV_SH` 激活和 sudo 后仍生效，`ENV_SH` 中的旧 selector 被忽略。
 关闭策略或安装失败时恢复原分配器设置。`WALL_QWEN35_OPT=0` 保留旧
 embedding 路径且不改变分配器设置，无需新增环境变量。默认 kernel
 仍为 release；ABI 6 的 `gather_embedding_f16` source 仅供诊断，不具备发布资格。
@@ -120,7 +120,7 @@ profiler 字段和所有适用的 `rpu_execution` stage。
 |---|---|---|---|
 | `RPU_KERNEL_LIB_PATH` | 扩展旁的 combined operator asset；现有文件路径及相邻 `.kernels` manifest | 首次访问 asset / **IMPORT** | 进程级 asset 选择。资产或 manifest 缺失、不兼容或不受信任都会阻止安全执行。 |
 | `RPU_OPS_LIBRARY` | 未设置；选择源码算子时指向 ABI 匹配的 `librpu_ops.so.N` 路径 | 源码算子预加载 / **IMPORT** | 固定候选文件，其 hash 与 SONAME 必须匹配 `rpu_ops_identity.json`；否则先通过已安装的 `rpu_ops.get_prefix()` SDK、再通过 `LD_LIBRARY_PATH` 查找候选。该变量不能覆盖构建 identity。 |
-| `RPU_SOURCE_OPS` | 显式空值使用 reference；其他值为以逗号分隔的 `gelu`、`layernorm`、`rmsnorm`、`vision`、`action`、`action_prefix`、`embedding` source selector。若变量缺失但导入时显式 `WALL_QWEN35_OPT=1`，自动派生 `action`；两者都缺失时 source 保持关闭 | backend 导入 / **IMPORT**，首次原生调用后冻结 | 要求构建时链接 `rpu_ops`（`rpu_ops_DIR`）。`action` 要求 ABI 10，覆盖精确 Wall horizon-32 Action Graph 内的全部计算 kernel，包括 ABI 6 的 prefix copy；DMA、barrier 和 Graph 编排仍由框架负责。`action_prefix` 只选择六层 K/V prefix copy 与 bucket gap 清零。GELU/LayerNorm 保留既有单核契约；`rmsnorm` 是八核诊断 selector。`vision`、`action_prefix` 与 `embedding` 要求 ABI 6。不支持的 source 形状会直接报错。`embedding` 选择精确 Wall `[256277,2048]`、不超过 384 行的 padded gather source。`vision` 不能与 `action` 或 `action_prefix` 同时选择。配置在进程内固定，本地 source receipt 不属于 release 资产。 |
+| `RPU_SOURCE_OPS` | `0` 使用 reference；`1` 只启用 Vision 和 Action 源码 kernel，包括 Action Prefix。Wall shell runner 默认 `1`，只接受 `0/1`；通用导入时若缺失该变量则 source 关闭，与 `WALL_QWEN35_OPT` 无关。直接运行模块诊断仍兼容旧空值或逗号分隔的 `gelu`、`layernorm`、`rmsnorm`、`vision`、`action`、`action_prefix`、`embedding` selector | backend 导入 / **IMPORT**，首次原生调用后冻结 | 要求构建时链接 `rpu_ops`（`rpu_ops_DIR`）。`action` 要求 ABI 10，覆盖精确 Wall horizon-32 Action Graph 内的全部计算 kernel，包括 ABI 6 的 prefix copy；DMA、barrier 和 Graph 编排仍由框架负责。`action_prefix` 只选择六层 K/V prefix copy 与 bucket gap 清零。GELU/LayerNorm 保留既有单核契约；`rmsnorm` 是八核诊断 selector。`vision`、`action_prefix` 与 `embedding` 要求 ABI 6。不支持的 source 形状会直接报错。`embedding` 选择精确 Wall `[256277,2048]`、不超过 384 行的 padded gather source。配置在进程内固定，本地 source receipt 不属于 release 资产。 |
 | `RPU_MODEL_CACHE` | `~/.cache/rhinoforge/models`；目录路径 | 为 HF 默认值执行包 bootstrap / **IMPORT**，alias 解析 / **CALL** | RhinoForge 模型 alias 的根目录。显式值也会提供 HF cache 默认值；导入后修改会影响之后的 alias，但无法可靠地重新配置已导入的 HF 组件。 |
 | `RPU_LOG_LEVEL` | `3`；十进制整数 `0..5`；无效值会告警并回退到 `3` | 原生扩展加载 / **IMPORT** | 进程日志级别：`0` 静默，最高 `5` trace。较高级别会增加输出，并可能暴露路径或请求 metadata。 |
 | `RPU_WARMUP` | `0`；整数；无效值变为 `0`，负数收窄为 `0` | Adapter 构造 / **MODEL** | 支持 warmup 的 adapter 的 warmup forward 次数。会增加启动工作，并可能消耗诊断预算。 |
@@ -185,8 +185,7 @@ segment 节点预算不是 token 或 chunk 数。`RPU_GRAPH_MAX_SEGMENT_ENTRIES=
 数值一致性和 replay 后才能接受更大的执行配置。`0` 不表示无限制。
 Wall 统一冷开关为 `WALL_QWEN35_OPT`，默认 `1`：开启 Vision1 + Prefill1 +
 Action1，`0` 恢复录制 open-loop 数据集的 Vision3 + Prefill3 + Action10。
-open-loop runner 会在 backend 导入前导出开启值，因此链接 source 的构建会派生
-Graph 内的完整 Action selector，除非调用方显式提供 `RPU_SOURCE_OPS`。两者均为
+该开关不选择源码 kernel，源码选择由 `RPU_SOURCE_OPS` 独立控制。两者均为
 FP16 Action 运算、ACC32 GEMM，不恢复历史 FP32 host 路径；
 不再提供逐阶段选项。
 开关覆盖六项 Graph/SDK 预算：开启为 32768 entries / 8 MiB command /
@@ -205,7 +204,7 @@ Full Attention 与 GDN 临时区使用互斥生命周期。容量不足会报错
 
 | 变量 | 未设置时的默认值与接受值 | 读取 / 更改 | 作用域、效果与风险 |
 |---|---|---|---|
-| `WALL_QWEN35_OPT` | `1`；`1/true/yes/on` 或 `0/false/no/off`，不区分大小写；空/非法报错 | backend 导入时选择 Action source，随后 Wall policy 绑定 / **MODEL** 及进程冷预算；切换需新进程 | Wall 专用统一 1+1+1 与录制数据集 3+3+10 preset；显式开启且缺少 `RPU_SOURCE_OPS` 时，链接 source 的构建派生 `action`，显式 selector（包括空值）优先；覆盖六项 Graph/SDK 预算，两者均为 FP16 Action。 |
+| `WALL_QWEN35_OPT` | `1`；`1/true/yes/on` 或 `0/false/no/off`，不区分大小写；空/非法报错 | Wall policy 绑定 / **MODEL** 及进程冷预算；切换需新进程 | Wall 专用统一 1+1+1 与录制数据集 3+3+10 preset；源码 kernel 由 `RPU_SOURCE_OPS` 独立控制；覆盖六项 Graph/SDK 预算，两者均为 FP16 Action。 |
 | `RPU_GRAPH_MAX_SEGMENT_ENTRIES` | `8192`；严格十进制整数 `1..32768`；非法/空/零报错 | 首次原生 segment 规划 / **NATIVE**；修改后使用新进程 | 节点软预算，限制在 `LKN_MAX_BATCH_ENTRIES` 的一半以内；保留其他资源检查和 DMA fence。更大的 batch 需精确配置实板验证。 |
 | `RPU_GRAPH_MAX_SEGMENT_COMMAND_MB` | `4`；严格十进制整数 `1..8` | 首次原生 segment 规划 / **NATIVE** | command 软预算，单位 MiB，限制在 `LKN_KD_BUF_MB` 的一半以内。Wall 实验 preset 请求 `8` 及 SDK 容量 `16` MiB；更小的 SDK 容量仍可能触发切段。 |
 | `RPU_GRAPH_MAX_SEGMENT_INSTRUCTION_MB` | `32`；严格十进制整数 `1..64` | 首次原生 segment 规划 / **NATIVE** | instruction 软预算，单位 MiB，限制在 `LKN_INSTR_BUF_MB` 的一半以内。Wall 实验 preset 请求 `64` 及 SDK 容量 `128` MiB；更大的容量可能增加 host batch 内存，不改变算子数学或 SPM 分块拓扑。 |

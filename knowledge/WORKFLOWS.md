@@ -29,8 +29,15 @@ framework's named-kernel Graph path, and freeze selection for the process.
 Validate parameter/address units and fallback geometry before board runs;
 record standalone Launch-batch results separately from Graph BUILD/REPLAY and
 model quality. [Source-library boundary](concepts/launch-runtime.md).
-For the complete Wall Vision source path, select `RPU_SOURCE_OPS=vision` before
-import and verify ABI 6 before weight conversion. Use an empty selector for the
+For the Wall open-loop shell runner, use only `RPU_SOURCE_OPS=0/1` (default
+`1`): enable source kernels for Vision and Action together, including Action
+Prefix, or use reference kernels throughout. Prefill/embedding stay reference.
+Keep this selection independent of `WALL_QWEN35_OPT` and test both switches,
+caller precedence across environment activation, sudo forwarding, native
+process freezing, and receipt consistency. Generic imports default to reference;
+legacy named selectors remain available only through direct diagnostic tools.
+For the complete Wall Vision component diagnostic, select `RPU_SOURCE_OPS=vision`
+before import and verify ABI 6 before weight conversion. Use an empty selector for the
 Reference Vision arm so the component comparison changes only Vision.
 Check every retained Vision compute node against the source entry list; test
 aligned cache/weight ownership, expanded RoPE refresh, independent merger LN
@@ -111,7 +118,11 @@ extra. Reinstall Python changes before testing the installed-package wrapper.
 For the Wall open-loop runner, profiling uses only `--torch-profile-dir DIR`
 and `--hw-perf-dir DIR` (with the existing hardware dump bound). Torch records
 one compressed trace per request with shapes/stacks enabled and memory events
-disabled. The first trace includes lazy setup/BUILD; do not infer frozen READY
+disabled. Keep profile ownership handling in the shell wrapper: after a
+sudo/root run returns, assign the selected Torch directory and its immediate
+named trace files to `hx:hx`, including on inference failure. Preserve file
+modes and the original exit status; do not recursively change unrelated files
+or add ownership handling to Python. The first trace includes lazy setup/BUILD; do not infer frozen READY
 or steady-state latency from it. Keep historical READY-probe commands bound to
 their measured revision when updating the [testing guide](../docs/model_testing.md).
 For Wall host-preparation changes, compare every prepared tensor against the

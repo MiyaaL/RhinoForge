@@ -19,9 +19,11 @@ numerical conclusions and kernel identities are not automatically transferable
 to ABI 6. Re-run every numerical, hard-semantic and retained-Graph gate against
 the exact ABI 6 library before making a current support or performance claim.
 
-`vision` and `action_prefix` remain separate selectors. Selecting both in one
-process is rejected because neither their combined execution profile nor their
-prior individual ABI-4 evidence has been revalidated for this ABI-6 build.
+The Wall shell runner now defaults to `RPU_SOURCE_OPS=1`, selecting Vision and
+Action together (Action requires ABI 10); `0` uses reference kernels. Direct
+component diagnostics retain the named selectors above. The combined switch
+removes the former selector exclusion; it does not transfer the historical
+component evidence to a full-policy numerical or lifecycle claim.
 
 ## Exact component profile
 

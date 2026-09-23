@@ -580,7 +580,7 @@ def _source_operator_selection() -> dict[str, Any]:
     effective = getattr(native, "_source_ops_effective_selector", None)
     origin = getattr(native, "_source_ops_selection_origin", None)
     if not isinstance(effective, str) or origin not in {
-        "explicit", "wall_qwen35_opt", "unset"
+        "explicit", "unset"
     }:
         raise RuntimeError(
             "the installed RhinoForge package cannot report the immutable "
@@ -590,7 +590,10 @@ def _source_operator_selection() -> dict[str, Any]:
         raise RuntimeError(
             "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
         )
-    tokens = [] if effective == "" else effective.split(",")
+    if effective == "1":
+        tokens = ["vision", "action"]
+    else:
+        tokens = [] if effective in {"", "0"} else effective.split(",")
     allowed = {
         "gelu", "layernorm", "rmsnorm", "vision", "action", "action_prefix",
         "embedding"

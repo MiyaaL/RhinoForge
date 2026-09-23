@@ -31,16 +31,17 @@ kernel 名称。
 
 ## Runtime 分层
 
-构建时可通过 `rpu_ops_DIR` 可选链接外部 `librpu_ops.so`。当前接入契约为 ABI 6；
+构建时可通过 `rpu_ops_DIR` 可选链接外部 `librpu_ops.so`。完整 Wall Action 要求 ABI 10；
 打包的 extension 会记录并在加载时校验 SDK 的 ABI、SONAME、文件哈希以及实际映射的
-动态库身份。进程启动前可用 `RPU_SOURCE_OPS` 从 `gelu`、`layernorm`、`rmsnorm`、
-`vision`、`action_prefix`、`embedding` 中显式选择源码实现，未选择时默认仍使用
-reference，完整 reference 资产及 manifest 始终必需。源码 Program 使用独立缓存名称，
+动态库身份。`RPU_SOURCE_OPS=1` 同时选择 Wall Vision 和 Action 源码实现，
+包括 Action Prefix copy；`0` 使用 reference。Wall open-loop shell runner 默认 `1`，
+只接受 `0/1`，Prefill 和 embedding 保持 reference。直接模块诊断仍兼容空值及
+`gelu`、`layernorm`、`rmsnorm`、`vision`、`action`、`action_prefix`、`embedding`
+selector。完整 reference 资产及 manifest 始终必需。源码 Program 使用独立缓存名称，
 并沿用框架原有 Graph 记录、持有、克隆和重放路径；库不拥有队列、张量或模型状态。
-选择在进程内固定，切换实现后应使用新进程。显式 `RPU_SOURCE_OPS`（包括空值）始终
-优先；对链接了 source SDK 的构建，若显式设置 `WALL_QWEN35_OPT=1` 且未设置
-`RPU_SOURCE_OPS`，bootstrap 只会默认选择 `action_prefix`。两者都未设置的通用导入
-仍不启用 source 算子。已安装 SDK 可通过 `rpu_ops.get_prefix()` 自动发现。
+选择在进程内固定，切换实现后应使用新进程。`WALL_QWEN35_OPT` 独立控制执行规划，
+不再选择 source 算子。通用导入时未设置 `RPU_SOURCE_OPS` 则不启用 source 算子。
+已安装 SDK 可通过 `rpu_ops.get_prefix()` 自动发现。
 
 `gelu`、`layernorm` 只替换符合约束的单核 FP16 SPM 调用；LayerNorm 不含 fused skip，
 且输入数值须符合算子库约定。`rmsnorm` 是仅供诊断的八核候选，不支持的调用直接报错，
@@ -66,7 +67,8 @@ table 和独立 merger LayerNorm output。复现方法及 release 边界见
 内容和地址迁移都与消费者保持有序。Action denoise/decoder 仍由现有
 `qwen3_5_wall_action_loop`、`qwen3_5_action_forward` 路径管理 Graph、RoPE、cache 和
 FP16 Euler 流程。该 source 路径不修改 combined `.ref/.kernels`，也不具备发布资格。
-当前联合 profile 尚未准入，因此同一进程不能同时选择 `vision` 与 `action_prefix`。
+`RPU_SOURCE_OPS=1` 在同一进程启用 Vision 和完整 Action（要求 ABI 10），包括
+Action Prefix。联合开关不代表完整策略的数值、生命周期或任务质量已获准入。
 
 Wall 私有 prefill assembly 在 Graph capture 外调用
 `rpu::gather_embedding_padded(vocab, ids, valid_rows, output_rows)`。它只接受准确的

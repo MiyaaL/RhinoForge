@@ -33,11 +33,15 @@ restricted library and combined operator asset remain outside the source tree.
 ## Public wrapper contract
 
 The optional `rpu_ops` host SDK can coexist with the complete reference asset.
-CMake finds its exported target through `rpu_ops_DIR`; `RPU_SOURCE_OPS` opts in
-to eligible single-core SPM GELU/LayerNorm wrappers. Source names have separate
+CMake finds its exported target through `rpu_ops_DIR`. The Wall shell runner
+uses `RPU_SOURCE_OPS=0/1` (default `1`) for reference versus Vision + Action
+source kernels; Prefill/embedding remain reference. Named component selectors
+remain available to direct diagnostics, including eligible single-core SPM
+GELU/LayerNorm wrappers. Source names have separate
 Program/Kernel cache entries and are recorded through the existing named Graph
-path. Unsupported shapes, layouts, aliases or core counts use reference before
-submission; loading/execution failures are errors. Selection is immutable for
+path. Unsupported standalone GELU/LayerNorm shapes, layouts, aliases or core
+counts use reference before submission. Selected Vision/Action paths reject
+unsupported geometry; loading/execution failures are errors. Selection is immutable for
 the process. [Selection contract](../../src/core/rpu_source_ops.h),
 [source loading](../../src/core/rpu_kernel_cache.inc),
 [runtime control](../../docs/runtime_config.md).

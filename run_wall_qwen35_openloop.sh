@@ -13,12 +13,7 @@ WALL_INPUT_KERNEL_LIB_PATH="${RPU_KERNEL_LIB_PATH:-}"
 WALL_INPUT_LAUNCH_LIB_DIR="${RHINO_LAUNCH_LIB_DIR:-}"
 WALL_INPUT_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
 WALL_INPUT_RPU_OPS_LIBRARY="${RPU_OPS_LIBRARY:-}"
-WALL_INPUT_RPU_SOURCE_OPS_SET=0
-WALL_INPUT_RPU_SOURCE_OPS=''
-if [[ ${RPU_SOURCE_OPS+x} == x ]]; then
-    WALL_INPUT_RPU_SOURCE_OPS_SET=1
-    WALL_INPUT_RPU_SOURCE_OPS="$RPU_SOURCE_OPS"
-fi
+RPU_SOURCE_OPS="${RPU_SOURCE_OPS-1}"
 WALL_INPUT_PYTHONPATH="${PYTHONPATH:-}"
 INSTRUCTION_SOURCE="${INSTRUCTION_SOURCE:-distribute}"
 ROBOT_ID="${ROBOT_ID:-10070}"
@@ -50,12 +45,13 @@ camera frames at each chunk start, and compares decoded RPU predictions with
 the recorded master-arm absolute trajectory. It never commands a robot.
 
 WALL_QWEN35_OPT=1 (default): Vision 1 + Language/Prefill 1 + Action 1 Graph.
-It also enables padded on-device embedding, caching allocation, and the
-Graph-integrated Action source kernels, including Action Prefix copy, for the
-live Wall policy. The
-default embedding kernel remains the release implementation.
+It also enables padded on-device embedding and caching allocation for the
+live Wall policy. The default embedding kernel remains the release implementation.
 WALL_QWEN35_OPT=0: Vision 3 + Language/Prefill 3 + Action 10 Graphs on this episode.
 It retains the legacy embedding path and leaves allocator selection unchanged.
+RPU_SOURCE_OPS=1 (default): source kernels for Vision and Action, including
+Action Prefix copy. RPU_SOURCE_OPS=0: reference kernels throughout.
+Source selection is independent of WALL_QWEN35_OPT; Prefill/embedding stay reference.
 Both arms use FP16 Action I/O/Euler with FP32 GEMM accumulation; time/Ada
 conditioning remains a one-time CPU FP32 precompute. Optimized Prefill executes
 its entire 64..384-row prefix bucket in one outer chunk; the internal 64-row
@@ -89,6 +85,7 @@ Options:
                                *.trace.json.gz per inference request, including
                                first-request setup/BUILD (no extra warmup).
                                Shapes and stacks on; memory events off.
+                               After the run, root-written profiles go to hx:hx.
       --hw-perf-dir DIR        Enable r4 hardware kernel/DMA Chrome traces.
                                Filenames carry
                                timestamp, PID, phase, and segment index.
@@ -110,12 +107,13 @@ Environment overrides:
   RPU_OPS_ROOT (default: ../rpu_ops beside this script),
   RPU_KERNEL_LIB_PATH (default: RPU_OPS_ROOT/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref),
   RHINO_LAUNCH_LIB_DIR (default: RPU_OPS_ROOT/runtime/launch/lib),
-  RPU_SOURCE_OPS (explicit diagnostic override, including an empty value),
+  RPU_SOURCE_OPS (0=reference, 1=Vision+Action source; default 1),
   RPU_OPS_LIBRARY, PYTHONPATH, RUN_ID.
 Runtime path precedence: explicit caller override, ENV_SH, repository default.
 The REF sidecar and Launch shared library must exist; no legacy path fallback.
 
 Examples:
+  RPU_SOURCE_OPS=0 bash run_wall_qwen35_openloop.sh --max-requests 1
   WALL_QWEN35_OPT=0 bash run_wall_qwen35_openloop.sh --max-requests 1
   bash run_wall_qwen35_openloop.sh --check
   bash run_wall_qwen35_openloop.sh --max-requests 1
@@ -301,6 +299,8 @@ while (($#)); do
 done
 
 normalize_bool WALL_QWEN35_OPT WALL_QWEN35_OPT "$WALL_QWEN35_OPT"
+[[ "$RPU_SOURCE_OPS" == 0 || "$RPU_SOURCE_OPS" == 1 ]] \
+    || fatal "RPU_SOURCE_OPS must be 0 or 1: $RPU_SOURCE_OPS"
 # One cold preset owns every Graph/SDK budget. Do not inherit stale per-stage
 # overrides from a previous experiment. Keep in sync with wall_qwen35/execution.py.
 SDK_MAX_BATCH_ENTRIES=65536
@@ -351,26 +351,15 @@ if ((check_only && hw_perf_enabled)); then
 fi
 
 [[ -f "$ENV_SH" ]] || fatal "environment script is missing: $ENV_SH"
-# shellcheck disable=SC1090
-source "$ENV_SH"
+# Keep the caller's single switch (or default 1) across environment activation.
+# Legacy selectors in ENV_SH are confined to this function's local variable.
+source_wall_environment() {
+    local RPU_SOURCE_OPS
+    # shellcheck disable=SC1090
+    source "$ENV_SH"
+}
+source_wall_environment
 [[ -n "${CONDA_PREFIX:-}" ]] || fatal "ENV_SH did not set CONDA_PREFIX"
-if ((WALL_INPUT_RPU_SOURCE_OPS_SET)); then
-    # An explicit empty value is meaningful: it selects the reference arm and
-    # must override a stale source-operator default in ENV_SH.
-    RPU_SOURCE_OPS="$WALL_INPUT_RPU_SOURCE_OPS"
-    EFFECTIVE_RPU_SOURCE_OPS="$RPU_SOURCE_OPS"
-else
-    # The Python bootstrap derives the production default directly from
-    # WALL_QWEN35_OPT before native initialization.  Keep RPU_SOURCE_OPS truly
-    # absent so the receipt can distinguish that default from an explicit
-    # diagnostic override, and discard stale selectors supplied by ENV_SH.
-    unset RPU_SOURCE_OPS
-    if ((WALL_QWEN35_OPT)); then
-        EFFECTIVE_RPU_SOURCE_OPS=action
-    else
-        EFFECTIVE_RPU_SOURCE_OPS=''
-    fi
-fi
 RPU_OPS_ROOT="${WALL_INPUT_RPU_OPS_ROOT:-${RPU_OPS_ROOT:-$SCRIPT_DIR/../rpu_ops}}"
 RPU_KERNEL_LIB_PATH="${WALL_INPUT_KERNEL_LIB_PATH:-${RPU_KERNEL_LIB_PATH:-$RPU_OPS_ROOT/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref}}"
 RHINO_LAUNCH_LIB_DIR="${WALL_INPUT_LAUNCH_LIB_DIR:-${RHINO_LAUNCH_LIB_DIR:-$RPU_OPS_ROOT/runtime/launch/lib}}"
@@ -519,7 +508,7 @@ printf '  %-22s %s\n' 'Python:' "$PYTHON_BIN"
 printf '  %-22s %s\n' 'rpu_ops root:' "$RPU_OPS_ROOT"
 printf '  %-22s %s\n' 'operator reference:' "$RPU_KERNEL_LIB_PATH"
 printf '  %-22s %s\n' 'Rhino Launch:' "$RHINO_LAUNCH_LIB_DIR/librhino_launch.so"
-printf '  %-22s %s\n' 'source operators:' "${EFFECTIVE_RPU_SOURCE_OPS:-reference only}"
+printf '  %-22s %s\n' 'RPU_SOURCE_OPS:' "$RPU_SOURCE_OPS"
 printf '  %-22s %s\n' 'checkpoint:' "$CHECKPOINT_PATH"
 printf '  %-22s %s\n' 'dataset:' "$DATASET_DIR"
 printf '  %-22s %s\n' 'instruction source:' "$INSTRUCTION_SOURCE"
@@ -564,6 +553,7 @@ printf '  %-22s %s\n' 'output:' "$([[ $check_only == 1 ]] && printf none || prin
 
 ENV_ARGS=(
     "WALL_QWEN35_OPT=$WALL_QWEN35_OPT"
+    "RPU_SOURCE_OPS=$RPU_SOURCE_OPS"
     "RPU_OPS_ROOT=$RPU_OPS_ROOT"
     "PATH=$CONDA_PREFIX/bin:$PATH"
     "LD_LIBRARY_PATH=$RUNTIME_LD_LIBRARY_PATH"
@@ -585,9 +575,6 @@ ENV_ARGS=(
     "MPLBACKEND=Agg"
     "MPLCONFIGDIR=/tmp/rhinoforge-matplotlib"
 )
-if [[ ${RPU_SOURCE_OPS+x} == x ]]; then
-    ENV_ARGS+=("RPU_SOURCE_OPS=$RPU_SOURCE_OPS")
-fi
 if [[ -n "$SELECTED_RPU_OPS_LIBRARY" ]]; then
     ENV_ARGS+=("RPU_OPS_LIBRARY=$SELECTED_RPU_OPS_LIBRARY")
 fi
@@ -620,6 +607,20 @@ pipeline_status=("${PIPESTATUS[@]}")
 set -e
 status=${pipeline_status[0]}
 ((status == 0 && pipeline_status[1] != 0)) && status=${pipeline_status[1]}
+# Post-process even a failed run, without changing its exit status or file modes.
+if ((profile_enabled && (use_sudo || EUID == 0))); then
+    PROFILE_OWNER_COMMAND=()
+    ((EUID == 0)) || PROFILE_OWNER_COMMAND=(sudo)
+    if "${PROFILE_OWNER_COMMAND[@]}" test -d "$TORCH_PROFILE_DIR"; then
+        if ! "${PROFILE_OWNER_COMMAND[@]}" find -P "$TORCH_PROFILE_DIR" -maxdepth 1 \
+            -type f -name 'qwen35_generate_flow_action_batch_*.trace.json.gz' \
+            -exec chown --no-dereference hx:hx -- {} + \
+            || ! "${PROFILE_OWNER_COMMAND[@]}" chown --no-dereference hx:hx -- "$TORCH_PROFILE_DIR"; then
+            printf '[wall-qwen35-openloop] warning: could not restore Torch profile ownership to hx:hx\n' >&2
+        fi
+    fi
+fi
+
 relocate_log() {
     local destination="$OUTPUT_DIR/run.log"
     [[ -d "$OUTPUT_DIR" && -f "$LOG_FILE" && ! -e "$destination" ]] || return 0
