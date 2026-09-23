@@ -2772,6 +2772,16 @@ void rpu_launch_spm_copy_ddr_dma(
     int64_t           dst_offset_elements,
     int64_t           num_elements);
 
+// Diagnostic core-0 SPM → DDR capture bracketed by a full multi-stream fence.
+// Use this only for taps inserted between multi-core Graph kernels.  Stream 0
+// first joins every peer stream, performs the channel-0 DMA, then releases the
+// peers so later multi-core work cannot overlap the DDR write.
+void rpu_launch_spm_copy_ddr_dma_fenced(
+    uint32_t   spm_addr_unified,
+    c10::Half* ddr_ptr,
+    int64_t    num_elements,
+    int        num_streams = 8);
+
 // FMB-only schema-v12 canonical Graph wrappers.  Physical peers and byte
 // ranges are derived by FusedModelBase from a current-callback opaque member
 // ref; raw callers cannot emit because Graph requires FMB's private burst

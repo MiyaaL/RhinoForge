@@ -80,6 +80,11 @@ NUM_LAYERS = 24
 FULL_ATTENTION_LAYERS = 6
 GDN_LAYERS = 18
 MLP_LAYERS = 24
+DEBUG_DMA_STREAMS = 8
+DEBUG_TAPS_PER_PREFILL = NUM_LAYERS + 1
+DEBUG_FENCE_BARRIERS_PER_TAP = 2 * (DEBUG_DMA_STREAMS - 1)
+DEBUG_FENCE_NODES_PER_TAP = DEBUG_FENCE_BARRIERS_PER_TAP + 1
+DEBUG_FENCE_DATA_NODE_DELTA = DEBUG_TAPS_PER_PREFILL * DEBUG_FENCE_NODES_PER_TAP
 WALL_MAX_SEQ_LENGTH = 780
 MIN_CACHE_BLOCKS = 49  # ceil(780 / 16)
 CASE_LOGICAL_LENGTHS = {
@@ -1282,6 +1287,149 @@ def parse_plan_kernels(plan: str) -> Counter:
     return Counter(re.findall(r"\bkind=Kernel\s+[^\n]*?\bkernel=(\S+)", plan))
 
 
+def parse_plan_nodes(plan: str) -> dict:
+    """Return a pointer-free inventory of replay-plan data-node ordering."""
+    kinds = Counter()
+    barriers = Counter()
+    dma_channels = Counter()
+    records = []
+    for line in plan.splitlines():
+        match = re.match(r"\s*node\[\d+\]\s+kind=(\w+)\b", line)
+        if match is None:
+            continue
+        kind = match.group(1)
+        kinds[kind] += 1
+        if kind == "Barrier":
+            barrier = re.search(
+                r"\bself_stream=(\d+)\s+target_stream=(\d+)\b", line
+            )
+            if barrier is None:
+                raise RuntimeError("Barrier replay-plan node lacks stream metadata")
+            pair = (int(barrier.group(1)), int(barrier.group(2)))
+            barriers[pair] += 1
+            records.append((kind, *pair))
+        elif kind == "Dma":
+            dma = re.search(r"\bchannel=(\d+)\b", line)
+            if dma is None:
+                raise RuntimeError("DMA replay-plan node lacks channel metadata")
+            channel = int(dma.group(1))
+            dma_channels[channel] += 1
+            records.append((kind, channel))
+        elif kind == "Kernel":
+            kernel = re.search(r"\bkernel=(\S+)", line)
+            records.append((kind, kernel.group(1) if kernel else ""))
+        else:
+            records.append((kind,))
+
+    fence = tuple(
+        [("Barrier", 0, channel * 2) for channel in range(1, DEBUG_DMA_STREAMS)]
+        + [("Dma", 0)]
+        + [("Barrier", channel * 2, 0) for channel in range(1, DEBUG_DMA_STREAMS)]
+    )
+    fence_occurrences = sum(
+        tuple(records[index:index + len(fence)]) == fence
+        for index in range(max(0, len(records) - len(fence) + 1))
+    )
+    return {
+        "kind_counts": dict(sorted(kinds.items())),
+        "barrier_pairs": {
+            f"{self_stream}->{target_stream}": count
+            for (self_stream, target_stream), count in sorted(barriers.items())
+        },
+        "dma_channels": {
+            str(channel): count for channel, count in sorted(dma_channels.items())
+        },
+        "fenced_tap_sequences": int(fence_occurrences),
+    }
+
+
+def _counter_delta(candidate: dict, baseline: dict) -> dict:
+    return {
+        key: int(candidate.get(key, 0)) - int(baseline.get(key, 0))
+        for key in sorted(set(candidate) | set(baseline))
+        if int(candidate.get(key, 0)) != int(baseline.get(key, 0))
+    }
+
+
+def debug_fence_plan_contract(production_plan: str, debug_plan: str) -> dict:
+    production = parse_plan_nodes(production_plan)
+    debug = parse_plan_nodes(debug_plan)
+    expected_barriers = {
+        **{
+            f"0->{channel * 2}": DEBUG_TAPS_PER_PREFILL
+            for channel in range(1, DEBUG_DMA_STREAMS)
+        },
+        **{
+            f"{channel * 2}->0": DEBUG_TAPS_PER_PREFILL
+            for channel in range(1, DEBUG_DMA_STREAMS)
+        },
+    }
+    observed = {
+        "kind_counts": _counter_delta(
+            debug["kind_counts"], production["kind_counts"]
+        ),
+        "barrier_pairs": _counter_delta(
+            debug["barrier_pairs"], production["barrier_pairs"]
+        ),
+        "dma_channels": _counter_delta(
+            debug["dma_channels"], production["dma_channels"]
+        ),
+        "fenced_tap_sequences": (
+            debug["fenced_tap_sequences"]
+            - production["fenced_tap_sequences"]
+        ),
+    }
+    expected = {
+        "kind_counts": {
+            "Barrier": DEBUG_TAPS_PER_PREFILL * DEBUG_FENCE_BARRIERS_PER_TAP,
+            "Dma": DEBUG_TAPS_PER_PREFILL,
+        },
+        "barrier_pairs": dict(sorted(expected_barriers.items())),
+        "dma_channels": {"0": DEBUG_TAPS_PER_PREFILL},
+        "fenced_tap_sequences": DEBUG_TAPS_PER_PREFILL,
+    }
+    result = {
+        "production": production,
+        "debug": debug,
+        "expected_delta": expected,
+        "observed_delta": observed,
+        "kernel_counts_equal": (
+            parse_plan_kernels(production_plan) == parse_plan_kernels(debug_plan)
+        ),
+    }
+    result["passed"] = bool(
+        result["kernel_counts_equal"] and observed == expected
+    )
+    return result
+
+
+def debug_graph_fence_contract(production_state: dict, debug_state: dict) -> dict:
+    production = production_state["current"]
+    debug = debug_state["current"]
+    result = {
+        "streams": DEBUG_DMA_STREAMS,
+        "taps": DEBUG_TAPS_PER_PREFILL,
+        "barriers_per_tap": DEBUG_FENCE_BARRIERS_PER_TAP,
+        "nodes_per_tap": DEBUG_FENCE_NODES_PER_TAP,
+        "expected_data_node_delta": DEBUG_FENCE_DATA_NODE_DELTA,
+        "observed_data_node_delta": (
+            debug["data_node_count"] - production["data_node_count"]
+        ),
+        "expected_kernel_delta": 0,
+        "observed_kernel_delta": (
+            debug["kernel_count"] - production["kernel_count"]
+        ),
+        "debug_cache_max_entries": debug_state["max_entries"],
+    }
+    result["passed"] = bool(
+        result["observed_data_node_delta"] == DEBUG_FENCE_DATA_NODE_DELTA
+        and result["observed_kernel_delta"] == 0
+        and result["debug_cache_max_entries"] == 1
+        and debug["segment_count"] == 1
+    )
+    return result
+
+
 def _entry_dict(entry) -> dict:
     return {
         "signature": repr(getattr(entry, "signature", None)),
@@ -1680,6 +1828,7 @@ def compare_case(anchor, production, debug) -> dict:
         "production_prefill": [metrics(value, anchor["final"]) for value in production["prefill"]],
         "production_decode": [metrics(value, anchor["decode_final"]) for value in production["decode"]],
         "debug_final": metrics(debug["final"], anchor["final"]),
+        "debug_result_final": metrics(debug["result_final"], anchor["final"]),
         "debug_last_decoder_output": metrics(
             debug["last_decoder_output"], anchor["last_decoder_output"]
         ),
@@ -1693,6 +1842,7 @@ def compare_case(anchor, production, debug) -> dict:
         all(value["passed"] for value in result["production_prefill"])
         and all(value["passed"] for value in result["production_decode"])
         and result["debug_final"]["passed"]
+        and result["debug_result_final"]["passed"]
         and result["debug_last_decoder_output"]["passed"]
         and all(value["passed"] for value in layer_metrics)
     )
@@ -2118,10 +2268,23 @@ def _validate_candidate_body(
                 tensors["case"] = case_name
                 debug_runs.append(tensors)
                 debug_sig = state.prefill_debug_graph_sig
-                debug_cache_states.append(graph_state(
+                debug_state = graph_state(
                     state.prefill_debug_graph_cache, debug_sig,
                     expected_size=1, expected_replays=local_index,
-                ))
+                )
+                fence_state = debug_graph_fence_contract(
+                    data["graph_states"][local_index], debug_state
+                )
+                debug_state["debug_fence_contract"] = fence_state
+                debug_state["passed"] &= fence_state["passed"]
+                debug_cache_states.append(debug_state)
+            debug_plan_path = output / f"M{bucket}.debug-prefill.replay-plan.txt"
+            debug_plan, debug_kernels = dump_plan(
+                state.prefill_debug_graph_cache, debug_sig, debug_plan_path
+            )
+            debug_plan_contract = debug_fence_plan_contract(
+                _prefill_plan, debug_plan
+            )
         finally:
             torch.rpu.set_debug_export(False)
             torch.rpu.clear_debug_tensors()
@@ -2143,6 +2306,7 @@ def _validate_candidate_body(
         )
 
         comparisons = {}
+        debug_a2_comparison = None
         debug_first = {"a": debug_a_first, "b": debug_b}
         for case_name in ("a", "b"):
             anchor = torch.load(
@@ -2152,7 +2316,14 @@ def _validate_candidate_body(
             comparisons[case_name] = compare_case(
                 anchor, production[case_name], debug_first[case_name]
             )
+            if case_name == "a":
+                debug_a2_comparison = compare_case(
+                    anchor, production[case_name], debug_a_second
+                )
             del anchor
+        if debug_a2_comparison is None:
+            raise RuntimeError("debug A2 CPU FP32 comparison was not computed")
+        debug_a2_passed = bool(debug_a2_comparison["passed"])
 
         exact_repeat = bool(
             torch.equal(
@@ -2190,6 +2361,7 @@ def _validate_candidate_body(
         hard = bool(
             data["input_ok"] and exact_repeat and distinct
             and debug_exact_repeat and debug_matches_production
+            and debug_a2_passed
             and all(row["prefill"]["passed"] for row in output_contracts)
             and all(
                 contract["passed"]
@@ -2197,13 +2369,16 @@ def _validate_candidate_body(
             )
             and all(run["output_contract"]["passed"] for run in debug_runs)
         )
-        numeric = all(value["passed"] for value in comparisons.values())
-        graph_ok = all(
+        numeric = bool(
+            all(value["passed"] for value in comparisons.values())
+            and debug_a2_passed
+        )
+        graph_ok = bool(debug_plan_contract["passed"] and all(
             value["passed"] for value in (
                 data["graph_states"] + data["decode_states"]
                 + debug_cache_states
             )
-        )
+        ))
         coverage = source_coverage(
             selected, bucket, prefill_kernels, decode_kernels
         )
@@ -2226,6 +2401,7 @@ def _validate_candidate_body(
             "debug_layer_bit_exact": debug_layer_bit_exact,
             "debug_aux_bit_exact": debug_aux_bit_exact,
             "debug_matches_production": debug_matches_production,
+            "debug_a2_cpu_fp32": debug_a2_comparison,
             "output_contracts": output_contracts,
             "comparisons": comparisons,
             "prefill_graph_states": data["graph_states"],
@@ -2245,6 +2421,12 @@ def _validate_candidate_body(
                 "path": str(prefill_plan_path),
                 "sha256": sha256(prefill_plan_path),
                 "kernel_counts": dict(prefill_kernels),
+            },
+            "debug_prefill_plan": {
+                "path": str(debug_plan_path),
+                "sha256": sha256(debug_plan_path),
+                "kernel_counts": dict(debug_kernels),
+                "fence_contract": debug_plan_contract,
             },
         }
         report["buckets"][str(bucket)] = bucket_report

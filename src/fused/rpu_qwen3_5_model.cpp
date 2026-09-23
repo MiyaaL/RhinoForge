@@ -1992,8 +1992,8 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
         c10::Half* decoder_base =
             last_layer_decoder_debug_buf_.data_ptr<c10::Half>()
             + chunk.offset * h;
-        rpu_launch_spm_copy_ddr_dma(
-            addr(0, "residual1"), decoder_base, chunk.len * h);
+        rpu_launch_spm_copy_ddr_dma_fenced(
+            addr(0, "residual1"), decoder_base, chunk.len * h, NUM_CORES);
     }
     // final_norm fuse at the last layer (Qwen3.5 last layer is full_attention).
     if (is_last_layer) {
@@ -2017,8 +2017,8 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
             + layer_idx * per_layer_debug_buf_.size(1)
                 * per_layer_debug_buf_.size(2) * h
             + chunk.offset * h;
-        rpu_launch_spm_copy_ddr_dma(
-            addr(0, "residual1"), layer_base, chunk.len * h);
+        rpu_launch_spm_copy_ddr_dma_fenced(
+            addr(0, "residual1"), layer_base, chunk.len * h, NUM_CORES);
     }
     if (!ctx().output_to_spm && !(action_step_active_ && is_last_layer)) {
         emit_layer_output_dma(layer_idx, chunk);

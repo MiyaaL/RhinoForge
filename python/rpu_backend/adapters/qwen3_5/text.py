@@ -1304,7 +1304,9 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
             if debug_export:
                 debug_cache = getattr(st, "prefill_debug_graph_cache", None)
                 if debug_cache is None:
-                    debug_cache = _rb.graph.GraphCache(max_entries=1)
+                    debug_cache = _rb.graph.GraphCache(
+                        max_entries=1, require_single_segment=True
+                    )
                     st.prefill_debug_graph_cache = debug_cache
                     st.prefill_debug_graph_sig = None
                 active_cache = debug_cache
