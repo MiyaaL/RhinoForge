@@ -844,7 +844,7 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
                 input_residual, norm_input_base, chunk.len * h, NUM_CORES);
         }
 #ifdef RPU_HAS_SOURCE_LANG
-        // Diagnostic: retain only input RMSNorm as source in this
+        // Diagnostic: retain input and GDN RMSNorm as source in this
         // mixed model Graph; all other RMSNorm sites use the release path.
         qwen35_lang_source::diagnostic_input_rmsnorm_allow = true;
 #endif
@@ -1895,9 +1895,15 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         rpu_launch_spm_copy_ddr_dma_fenced(
             out_buf, stage, L * lval, nc);
     }
+#ifdef RPU_HAS_SOURCE_LANG
+    qwen35_lang_source::diagnostic_input_rmsnorm_allow = true;
+#endif
     qwen35_lang_source::rmsnorm(
         out_buf, gated_buf, D("gdn_normw"), L * Hc, Dv, 1e-6,
         action_mode_);
+#ifdef RPU_HAS_SOURCE_LANG
+    qwen35_lang_source::diagnostic_input_rmsnorm_allow = false;
+#endif
     if (get_debug_export() && !action_mode_ && ctx().seq_len > 1
         && per_layer_gdn_norm_output_debug_buf_.defined()) {
         c10::Half* stage =

@@ -42,7 +42,7 @@ inline thread_local bool diagnostic_input_rmsnorm_allow = false;
 inline bool selected(rpu_source_ops::LangOp op, bool action_mode) {
     const auto& source = rpu_source_ops::configuration();
     if (op == rpu_source_ops::LangOp::RmsNorm &&
-        std::getenv("RPU_QWEN35_DIAG_RMSNORM_INPUT_ONLY") != nullptr &&
+        std::getenv("RPU_QWEN35_DIAG_RMSNORM_INPUT_GDN") != nullptr &&
         !diagnostic_input_rmsnorm_allow) return false;
     return !action_mode && source.lang && source.lang_ops.selected(op);
 }
