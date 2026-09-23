@@ -844,9 +844,9 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
                 input_residual, norm_input_base, chunk.len * h, NUM_CORES);
         }
 #ifdef RPU_HAS_SOURCE_LANG
-        // Diagnostic: retain input and GDN RMSNorm as source in this
+        // Diagnostic: retain only GDN RMSNorm as source in this
         // mixed model Graph; all other RMSNorm sites use the release path.
-        qwen35_lang_source::diagnostic_input_rmsnorm_allow = true;
+        qwen35_lang_source::diagnostic_input_rmsnorm_allow = false;
 #endif
         qwen35_lang_source::rmsnorm(
             input_residual, addr(0, "input_norm"),
