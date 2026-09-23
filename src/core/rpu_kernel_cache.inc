@@ -505,6 +505,8 @@ void KernelCache::initialize() {
                              std::make_pair("layernorm_f16", source.layernorm || source.vision),
                              std::make_pair("rmsnorm_f16", source.rmsnorm ||
                                  lang_selected(rpu_source_ops::LangOp::RmsNorm)),
+                             std::make_pair("rmsnorm_gdn_f16", source.rmsnorm ||
+                                 lang_selected(rpu_source_ops::LangOp::RmsNorm)),
                              std::make_pair("rope_f16", source.vision ||
                                  lang_selected(rpu_source_ops::LangOp::Rope)),
                              std::make_pair("vision_qkv", source.vision),

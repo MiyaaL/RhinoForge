@@ -19,20 +19,20 @@ This program has two process-isolated phases:
 
 Artifacts contain checkpoint-derived activations.  They must be written to a
 private directory outside the repository.  The current campaign uses
-``TMPDIR=/mnt/miyaa/tmp`` and output directories below that root.  Run the
+``TMPDIR=/mnt/nvme/miyaa/work/tmp`` and output directories below that root.  Run the
 candidate under the canonical board lease in a fresh process.
 
 Example::
 
-    TMPDIR=/mnt/miyaa/tmp \\
+    TMPDIR=/mnt/nvme/miyaa/work/tmp \\
       PYTHONPATH=/path/to/exact/RhinoForge/worktree/python \\
       RPU_SOURCE_OPS= \\
       RPU_QWEN35_LANG_SOURCE_OPS= \\
       python tests/lang_source_integration_validation.py gold \\
-      --output /mnt/miyaa/tmp/wall-lang-gold
+      --output /mnt/nvme/miyaa/work/tmp/wall-lang-gold
 
-    TMPDIR=/mnt/miyaa/tmp \\
-      MPLCONFIGDIR=/mnt/miyaa/tmp/wall-lang-mplconfig \\
+    TMPDIR=/mnt/nvme/miyaa/work/tmp \\
+      MPLCONFIGDIR=/mnt/nvme/miyaa/work/tmp/wall-lang-mplconfig \\
       PYTHONPATH=/path/to/reviewed/artifact/package \\
       LD_LIBRARY_PATH=/path/to/rpu_ops/install/lib:/path/to/rhino/launch/lib \\
       RPU_KERNEL_LIB_PATH=/path/to/release/kernel.ref \\
@@ -45,9 +45,9 @@ Example::
       RPU_GRAPH_MAX_SEGMENT_INSTRUCTION_MB=64 \\
       LKN_MAX_BATCH_ENTRIES=65536 LKN_KD_BUF_MB=16 LKN_INSTR_BUF_MB=128 \\
       python tests/lang_source_integration_validation.py candidate \\
-      --gold /mnt/miyaa/tmp/wall-lang-gold \\
+      --gold /mnt/nvme/miyaa/work/tmp/wall-lang-gold \\
       --rpu-ops-root /path/to/the/exact/rpu_ops/worktree \\
-      --output /mnt/miyaa/tmp/wall-lang-candidate
+      --output /mnt/nvme/miyaa/work/tmp/wall-lang-candidate
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CAMPAIGN_TMP_ROOT = Path("/mnt/miyaa/tmp")
+CAMPAIGN_TMP_ROOT = Path("/mnt/nvme/miyaa/work/tmp")
 DEFAULT_CHECKPOINT = Path("/mnt/nvme/miyaa/work/ckpt/0_200000")
 ALL_BUCKETS = (64, 128, 192, 256, 320, 384)
 CORE_BUCKETS = frozenset((320, 384))
@@ -121,7 +121,7 @@ DEFAULT_ALL_OPS = tuple(name for name in LANG_OPS if name != "compact_qkv")
 # coverage below is narrower: decode-only and exact-M384 routes are checked in
 # the stage where they execute.
 CATALOG_KERNELS = {
-    "rmsnorm": ("rmsnorm_f16",),
+    "rmsnorm": ("rmsnorm_f16", "rmsnorm_gdn_f16"),
     "qkv": ("lang_qkv",),
     "qkv_zba": ("lang_qkv_zba",),
     "compact_qkv": ("tp_qkv_compact_f16", "qkv_expand_kv_f16"),
@@ -185,10 +185,10 @@ def source_kernel_exact_counts(bucket: int) -> dict[str, dict[str, dict[str, int
         raise ValueError(f"unsupported Wall language bucket {bucket}")
     subchunks = bucket // 64
     return {
-        "rmsnorm": {"prefill": {"rmsnorm_f16": (
-            2 * NUM_LAYERS + 2 * FULL_ATTENTION_LAYERS +
-            GDN_LAYERS + 1
-        )}},
+        "rmsnorm": {"prefill": {
+            "rmsnorm_f16": 2 * NUM_LAYERS + 2 * FULL_ATTENTION_LAYERS + 1,
+            "rmsnorm_gdn_f16": GDN_LAYERS,
+        }},
         "qkv": {"prefill": {"lang_qkv": FULL_ATTENTION_LAYERS}},
         "qkv_zba": {"prefill": {"lang_qkv_zba": GDN_LAYERS}},
         "compact_qkv": {"prefill": {
@@ -373,7 +373,7 @@ def require_canonical_selector(
 def require_campaign_tmp(raw: str | None = None) -> Path:
     raw = os.environ.get("TMPDIR", "") if raw is None else raw
     if not raw:
-        raise RuntimeError("TMPDIR must be set to /mnt/miyaa/tmp for this campaign")
+        raise RuntimeError("TMPDIR must be set to /mnt/nvme/miyaa/work/tmp for this campaign")
     value = Path(raw).expanduser().resolve()
     if value != CAMPAIGN_TMP_ROOT.resolve() or not value.is_dir():
         raise RuntimeError(
@@ -1548,6 +1548,12 @@ def source_coverage(
         for stage, kernels in exact[op].items():
             destination = expected_prefill if stage == "prefill" else expected_decode
             destination.update(kernels)
+
+    # Site ablation deliberately leaves the other 61 RMSNorm sites on the
+    # release path. Only the 18 GDN source nodes are required in that mode.
+    if (selected_set == {"rmsnorm"} and
+            os.environ.get("RPU_QWEN35_DIAG_RMSNORM_GDN_ONLY") == "1"):
+        expected_prefill["rmsnorm_f16"] = 0
 
     cache_selected = "cache" in selected_set
     resident_selected = "resident_attention" in selected_set

@@ -74,8 +74,8 @@ def test_process_selectors_are_strict_and_all_excludes_compact_qkv():
 
 def test_campaign_temp_and_graph_budget_fail_closed(tmp_path):
     validation = _load_module()
-    assert validation.require_campaign_tmp("/mnt/miyaa/tmp") == Path(
-        "/mnt/miyaa/tmp"
+    assert validation.require_campaign_tmp("/mnt/nvme/miyaa/work/tmp") == Path(
+        "/mnt/nvme/miyaa/work/tmp"
     )
     with pytest.raises(RuntimeError, match="TMPDIR"):
         validation.require_campaign_tmp(str(tmp_path))
@@ -192,7 +192,7 @@ def test_plan_parser_and_conv_coverage_require_exact_prefill_and_decode_counts()
 def test_exact_source_counts_encode_full_gdn_mlp_topology():
     validation = _load_module()
     m320 = validation.source_kernel_exact_counts(320)
-    assert m320["rmsnorm"]["prefill"] == {"rmsnorm_f16": 79}
+    assert m320["rmsnorm"]["prefill"] == {"rmsnorm_f16": 61, "rmsnorm_gdn_f16": 18}
     assert m320["qkv"]["prefill"] == {"lang_qkv": 6}
     assert m320["qkv_zba"]["prefill"] == {"lang_qkv_zba": 18}
     assert m320["gateup"]["prefill"] == {"lang_gateup": 24}
@@ -307,10 +307,10 @@ def test_ordinary_sdpa_source_override_is_absent():
 
 def test_artifacts_must_be_strict_campaign_subdirectories():
     validation = _load_module()
-    validation.ensure_campaign_artifact_path(Path("/mnt/miyaa/tmp/evidence"))
+    validation.ensure_campaign_artifact_path(Path("/mnt/nvme/miyaa/work/tmp/evidence"))
     for path in (
-        Path("/mnt/miyaa/tmp"), ROOT / "evidence",
-        Path("/mnt/miyaa/not-campaign"),
+        Path("/mnt/nvme/miyaa/work/tmp"), ROOT / "evidence",
+        Path("/mnt/nvme/miyaa/not-campaign"),
     ):
         with pytest.raises(ValueError, match="strict subdirectories"):
             validation.ensure_campaign_artifact_path(path)
@@ -318,7 +318,7 @@ def test_artifacts_must_be_strict_campaign_subdirectories():
 
 def test_candidate_artifact_paths_require_existing_disjoint_gold(tmp_path):
     validation = _load_module()
-    assert Path("/mnt/miyaa/tmp") in (tmp_path, *tmp_path.parents)
+    assert Path("/mnt/nvme/miyaa/work/tmp") in (tmp_path, *tmp_path.parents)
     gold = tmp_path / "gold"
     output = tmp_path / "candidate"
     gold.mkdir()

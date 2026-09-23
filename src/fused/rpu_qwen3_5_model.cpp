@@ -1898,7 +1898,7 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
 #ifdef RPU_HAS_SOURCE_LANG
     qwen35_lang_source::diagnostic_input_rmsnorm_allow = true;
 #endif
-    qwen35_lang_source::rmsnorm(
+    qwen35_lang_source::gdn_rmsnorm(
         out_buf, gated_buf, D("gdn_normw"), L * Hc, Dv, 1e-6,
         action_mode_);
 #ifdef RPU_HAS_SOURCE_LANG
