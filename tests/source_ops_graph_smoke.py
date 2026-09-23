@@ -7,7 +7,9 @@ covers all H2048 buckets in one six-entry Graph cache.
 """
 import argparse
 import ctypes
+import json
 from pathlib import Path
+import secrets
 
 
 def main():
@@ -49,13 +51,36 @@ def main():
         hook = native.rpu_test_source_causal_cache_graph
     elif args.allreduce:
         args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.unlink(missing_ok=True)
+        run_nonce = secrets.token_hex(16)
         hook = native.rpu_test_source_allreduce_graph
-        hook.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        hook.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p]
         hook.restype = ctypes.c_int
-        return hook(
+        status = hook(
             str(args.report.resolve()).encode(),
             int(args.producer_before_allreduce),
+            run_nonce.encode(),
         )
+        if status != 0:
+            return status
+        try:
+            report = json.loads(args.report.read_text())
+        except (OSError, json.JSONDecodeError) as error:
+            raise RuntimeError(
+                f"AllReduce hook returned success without a valid fresh report: {error}"
+            ) from error
+        expected_producer = bool(args.producer_before_allreduce)
+        if (
+            report.get("schema") != "rhinoforge_source_allreduce_graph_smoke_v2"
+            or report.get("run_nonce") != run_nonce
+            or report.get("passed") is not True
+            or report.get("producer_before_allreduce") is not expected_producer
+            or report.get("arm_count") != 3
+        ):
+            raise RuntimeError(
+                "AllReduce hook report failed schema/nonce/pass/producer/arm validation"
+            )
+        return 0
     else:
         hook = native.rpu_test_source_ops_graph
     hook.argtypes = []
