@@ -61,8 +61,10 @@ ADD/SUB/MUL/MAX path only while building the language Graph; the validator
 requires source binary nodes in Prefill and Decode and zero remaining release
 `binary_sameshape` nodes. `scalar` selects the GDN FP16 multiply-by-scalar
 path for the exact -1 and 1/sqrt(128) constants, requiring 36 source nodes and
-zero release `binary_scalar` nodes in each stage. Other shape profiles retain
-the release path. These selectors do not extend the Decode source envelope. `all` selects
+zero release `binary_scalar` nodes in each stage. The `rmsnorm` candidate also
+selects the existing source program for exact Decode rows 1/2 with
+C128/C256/C2048; its Graph and performance gates are pending. Other shape
+profiles retain the release path. `all` selects
 ordinary QKV and excludes compact QKV. Compact QKV must run in a
 separate fresh process because it has a different intermediate layout and is
 the final, higher-risk board case.

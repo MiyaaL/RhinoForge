@@ -193,6 +193,7 @@ def test_exact_source_counts_encode_full_gdn_mlp_topology():
     validation = _load_module()
     m320 = validation.source_kernel_exact_counts(320)
     assert m320["rmsnorm"]["prefill"] == {"rmsnorm_f16": 61, "rmsnorm_gdn_f16": 18}
+    assert m320["rmsnorm"]["decode"] == {"rmsnorm_f16": 79}
     assert m320["qkv"]["prefill"] == {"lang_qkv": 6}
     assert m320["qkv_zba"]["prefill"] == {"lang_qkv_zba": 18}
     assert m320["gateup"]["prefill"] == {"lang_gateup": 24}

@@ -195,10 +195,16 @@ def source_kernel_exact_counts(bucket: int) -> dict[str, dict[str, dict[str, int
         raise ValueError(f"unsupported Wall language bucket {bucket}")
     subchunks = bucket // 64
     return {
-        "rmsnorm": {"prefill": {
-            "rmsnorm_f16": 2 * NUM_LAYERS + 2 * FULL_ATTENTION_LAYERS + 1,
-            "rmsnorm_gdn_f16": GDN_LAYERS,
-        }},
+        "rmsnorm": {
+            "prefill": {
+                "rmsnorm_f16": 2 * NUM_LAYERS + 2 * FULL_ATTENTION_LAYERS + 1,
+                "rmsnorm_gdn_f16": GDN_LAYERS,
+            },
+            "decode": {
+                "rmsnorm_f16": 2 * NUM_LAYERS + 2 * FULL_ATTENTION_LAYERS
+                + 1 + GDN_LAYERS,
+            },
+        },
         "qkv": {"prefill": {"lang_qkv": FULL_ATTENTION_LAYERS}},
         "qkv_zba": {"prefill": {"lang_qkv_zba": GDN_LAYERS}},
         "compact_qkv": {"prefill": {

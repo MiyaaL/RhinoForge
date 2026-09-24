@@ -206,7 +206,9 @@ inline void rmsnorm(std::uint32_t input, std::uint32_t output,
     const bool exact_shape =
         (cols == 2048 && prefill_rows(rows)) ||
         (cols == 256 && prefill_rows(rows)) ||
-        (cols == 128 && rows >= 128 && rows <= 768 && rows % 128 == 0);
+        (cols == 128 && rows >= 128 && rows <= 768 && rows % 128 == 0) ||
+        ((rows == 1 || rows == 2) &&
+         (cols == 128 || cols == 256 || cols == 2048));
     if (selected(rpu_source_ops::LangOp::RmsNorm, action_mode) && exact_shape) {
         launch(abi::rmsnorm_f16({
                    offset(output), offset(input), offset(weight),

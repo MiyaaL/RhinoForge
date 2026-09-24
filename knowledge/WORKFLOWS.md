@@ -41,6 +41,9 @@ release `binary_sameshape` name is absent in both Prefill and Decode.
 For GDN scalar multiplications, bind the exact FP16 -1 and 1/sqrt(128)
 constants through the source ABI and require the release `binary_scalar`
 name to disappear in both stages.
+For Decode RMSNorm, admit only the measured rows 1/2 and C128/C256/C2048
+source profiles; require all 79 `llama_rms_norm` Decode nodes to disappear
+and check independent FP32 accuracy and repeated Graph replay before promotion.
 For the complete Wall Vision source path, select `RPU_SOURCE_OPS=vision` before
 import and verify ABI 6 before weight conversion. Use an empty selector for the
 Reference Vision arm so the component comparison changes only Vision.
