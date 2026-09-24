@@ -758,3 +758,20 @@ def test_binary_source_coverage_requires_complete_two_stage_replacement():
     assert not absent["passed"]
     unselected = validation.source_coverage((), 384, prefill, {})
     assert not unselected["passed"]
+
+
+def test_scalar_source_coverage_requires_exact_two_stage_replacement():
+    validation = _load_module()
+    name = validation.CATALOG_KERNELS["scalar"][0]
+    prefill = {name: 36}
+    decode = {name: 36}
+    good = validation.source_coverage(("scalar",), 384, prefill, decode)
+    assert good["passed"] and good["scalar_route"]["passed"]
+    missing = validation.source_coverage(
+        ("scalar",), 384, {**prefill, "binary_scalar": 1}, decode
+    )
+    assert not missing["passed"]
+    absent = validation.source_coverage(("scalar",), 384, prefill, {})
+    assert not absent["passed"]
+    unselected = validation.source_coverage((), 384, prefill, decode)
+    assert not unselected["passed"]

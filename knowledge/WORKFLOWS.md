@@ -38,6 +38,9 @@ and Graph gates. For generic binary SPM calls, set a scoped language Graph
 build flag; a process-wide `lang` selector alone would also affect Vision and
 Action callers of the same launcher. Prove source nodes are present and the
 release `binary_sameshape` name is absent in both Prefill and Decode.
+For GDN scalar multiplications, bind the exact FP16 -1 and 1/sqrt(128)
+constants through the source ABI and require the release `binary_scalar`
+name to disappear in both stages.
 For the complete Wall Vision source path, select `RPU_SOURCE_OPS=vision` before
 import and verify ABI 6 before weight conversion. Use an empty selector for the
 Reference Vision arm so the component comparison changes only Vision.

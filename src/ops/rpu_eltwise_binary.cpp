@@ -1669,6 +1669,31 @@ void rpu_launch_eltwise_binary_scalar_spm_kernel(
     int64_t num_elements,              // Total elements per core
     ValuOpType op_type, int num_cores)
 {
+#ifdef RPU_HAS_SOURCE_LANG
+  const auto& source = rpu_source_ops::configuration();
+  if (rpu_source_ops::language_graph_build_active && source.lang &&
+      source.lang_ops.selected(rpu_source_ops::LangOp::Scalar)) {
+    TORCH_CHECK(num_cores == 8 && num_elements > 0 &&
+                    num_elements <= std::numeric_limits<std::uint32_t>::max() &&
+                    op_type == ValuOpType::MUL,
+                "selected Wall language scalar requires TP8 FP16 multiplication");
+    const auto plan = rpu_ops::abi::lang_scalar_mul_f16({
+        rpu_ops::abi::local_spm_offset(output_spm_addr),
+        rpu_ops::abi::local_spm_offset(a_spm_addr),
+        static_cast<std::uint32_t>(num_elements), scalar_val.x});
+    auto* source_kernel = GET_KERNEL(rpu_ops::abi::name(plan.entry));
+    TORCH_CHECK(source_kernel != nullptr,
+                "selected Wall language scalar program is unavailable");
+    TORCH_CHECK(rpu_ops::abi::apply(*source_kernel, plan) == 0,
+                "selected Wall language scalar ABI application failed");
+    auto* source_queue = GET_QUEUE(8);
+    source_queue->set_broadcast_mode(true);
+    source_queue->enqueu_kernel(*source_kernel,
+        {plan.grid[0], plan.grid[1], plan.grid[2]},
+        {0, 1, 2, 3, 4, 5, 6, 7});
+    return;
+  }
+#endif
   TORCH_CHECK(num_cores >= 1 && num_cores <= NUM_CORES_BINARY,
               "scalar spm: num_cores must be in [1,8]");
   std::vector<uint8_t> core_list;

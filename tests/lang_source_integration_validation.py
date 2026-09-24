@@ -113,6 +113,7 @@ LANG_OPS = (
     "rmsnorm", "qkv", "qkv_zba", "compact_qkv", "gateup", "o",
     "down", "conv", "scan", "tril", "bmm", "allreduce", "fill",
     "rope", "cache", "resident_attention", "silu", "slice", "transpose", "binary",
+    "scalar",
 )
 LANG_BITS = {name: 1 << index for index, name in enumerate(LANG_OPS)}
 DEFAULT_ALL_OPS = tuple(name for name in LANG_OPS if name != "compact_qkv")
@@ -162,6 +163,7 @@ CATALOG_KERNELS = {
         "lang_binary_add_f16", "lang_binary_sub_f16",
         "lang_binary_mul_f16", "lang_binary_max_f16",
     ),
+    "scalar": ("lang_scalar_mul_f16",),
 }
 
 # The generic BMM is loaded for ABI coverage, while the exact Wall graph must
@@ -242,6 +244,10 @@ def source_kernel_exact_counts(bucket: int) -> dict[str, dict[str, dict[str, int
             "lang_transpose_nbc_c1_f16": GDN_LAYERS * 2 * subchunks,
         }},
         "binary": {},
+        "scalar": {
+            "prefill": {"lang_scalar_mul_f16": 2 * GDN_LAYERS},
+            "decode": {"lang_scalar_mul_f16": 2 * GDN_LAYERS},
+        },
     }
 
 
@@ -1611,6 +1617,17 @@ def source_coverage(
             and binary_route["decode_release_nodes"] == 0
         )
     )
+    scalar_selected = "scalar" in selected_set
+    scalar_route = {
+        "prefill_release_nodes": int(prefill_kernels.get("binary_scalar", 0)),
+        "decode_release_nodes": int(decode_kernels.get("binary_scalar", 0)),
+    }
+    scalar_route["passed"] = (
+        not scalar_selected or (
+            scalar_route["prefill_release_nodes"] == 0
+            and scalar_route["decode_release_nodes"] == 0
+        )
+    )
 
     # Generic BMM is an ABI/catalog probe only and must never enter this exact
     # Wall graph. Every unselected source program also remains exactly absent.
@@ -1648,6 +1665,7 @@ def source_coverage(
     all_requirements = prefill_requirements + decode_requirements
     passed = bool(
         ordinary_route["passed"] and binary_route["passed"]
+        and scalar_route["passed"]
         and all(row["passed"] for row in all_requirements)
     )
     report = {
@@ -1661,6 +1679,7 @@ def source_coverage(
         "requirements": all_requirements,
         "ordinary_sdpa_route": ordinary_route,
         "binary_route": binary_route,
+        "scalar_route": scalar_route,
         "operators": {},
         "observed_source_kernel_counts": {
             "prefill": {
