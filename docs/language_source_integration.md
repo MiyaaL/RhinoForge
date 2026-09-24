@@ -21,10 +21,10 @@ The verifier admits only the checkpoint accepted by
   retaining at least 49 physical 16-row blocks;
 - retained one-segment prefill Graphs and a retained decode Graph.
 
-M320 and M384 are mandatory. M384 is the only admitted source cache/resident
-attention envelope. At M320 the receipt must explicitly show the established
-reference cache/attention fallback and must not show an M384 source cache
-program. Other selected language operators remain source-routed at M320.
+M320 and M384 are mandatory. Every physical bucket M64..M384 is a source
+cache/resident attention envelope: the initial prefill writes one complete
+bucket at position zero, and the resident SDPA restricts the M384 warp cover
+`{w,15-w,16+w}` to the bucket's `M/16` query groups.
 
 ## Numerical truth
 
@@ -117,12 +117,13 @@ For `N=M/64`, the four fixed BMM counts are respectively `18N`,
 54 source step-convolution launches when `conv` is selected; all other source
 programs must be zero.
 
-At M384, `cache` requires six source K inserts and six ordinary V inserts;
+In every bucket, `cache` requires six source K inserts and six ordinary V inserts;
 staged V and resident SDPA must be zero. Ordinary SDPA remains on the release
 route: the source KernelCache override is a static hard failure. The resident
 selector instead requires six K inserts, six staged V inserts, and six resident
-SDPA launches, while ordinary V and ordinary SDPA are zero. Outside M384 every
-source cache and resident-attention program must be zero.
+SDPA launches, while ordinary V and ordinary SDPA are zero. Once `cache` is
+selected, release `llama_insert_kcache*`/`llama_insert_vcache*` Prefill nodes
+must be absent, and resident attention also forbids the release Prefill SDPA.
 
 Before a PASS receipt is written, the verifier clears the debug, prefill, and
 decode GraphCaches, checks their empty invariants, and invokes the model handle

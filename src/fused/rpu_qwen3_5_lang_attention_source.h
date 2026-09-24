@@ -56,8 +56,9 @@ inline bool resident_attention_exact_profile(
         int64_t tensor_parallel, bool causal) {
     return selected(rpu_source_ops::LangOp::ResidentAttention, action_mode) &&
         selected(rpu_source_ops::LangOp::Cache, action_mode) && causal &&
-        position == 0 && physical_rows == 384 && chunk_offset == 0 &&
-        chunk_rows == 384 && kv_rows == 384 && q_heads == 8 &&
+        position == 0 && physical_prefill_bucket(physical_rows) &&
+        chunk_offset == 0 && chunk_rows == physical_rows &&
+        kv_rows == physical_rows && q_heads == 8 &&
         kv_heads == 8 && head_dim == 256 && tensor_parallel == 8;
 }
 

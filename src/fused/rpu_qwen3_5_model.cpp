@@ -2262,8 +2262,9 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
     decls.push_back({"v",          kv,   2, 4, StorageClass::Temp, 0, nullptr});
     decls.push_back({"output",     q,    3, 5, StorageClass::Temp, 0, nullptr});
     const bool source_resident_layout =
-        !action_mode_ && cs == 384 && h == 2048 && nq == 8 && nkv == 8 &&
-        hd == 256 && tp == 8 &&
+        !action_mode_ &&
+        qwen35_lang_attention_source::physical_prefill_bucket(cs) &&
+        h == 2048 && nq == 8 && nkv == 8 && hd == 256 && tp == 8 &&
         qwen35_lang_attention_source::selected(
             rpu_source_ops::LangOp::Cache, action_mode_) &&
         qwen35_lang_attention_source::selected(

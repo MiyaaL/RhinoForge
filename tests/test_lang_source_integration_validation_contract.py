@@ -255,13 +255,13 @@ def _selected_counts(validation, selected, bucket):
     if "binary" in selected:
         prefill["lang_binary_add_f16"] = 1
         decode["lang_binary_mul_f16"] = 1
-    if bucket == 384 and "resident_attention" in selected:
+    if "resident_attention" in selected:
         prefill.update({
             "kcache_insert_d256_f16": 6,
             "vcache_insert_staged_d256_f16": 6,
             "causal_sdpa_prefix_spm_d256_f16": 6,
         })
-    elif bucket == 384 and "cache" in selected:
+    elif "cache" in selected:
         prefill.update({
             "kcache_insert_d256_f16": 6,
             "vcache_insert_d256_f16": 6,
@@ -272,15 +272,25 @@ def _selected_counts(validation, selected, bucket):
 def test_cache_and_resident_coverage_are_bucket_exact():
     validation = _load_module()
     selected = ("cache", "resident_attention")
-    fallback = validation.source_coverage(selected, 320, {}, {})
-    assert fallback["passed"]
-    assert not fallback["operators"]["cache"]["eligible"]
-    assert "fallback" in fallback["operators"]["cache"]["decision"]
-
-    out_of_envelope = validation.source_coverage(
+    # Every physical bucket requires the complete resident source chain.
+    for bucket in validation.ALL_BUCKETS:
+        counts, decode = _selected_counts(validation, selected, bucket)
+        bucket_report = validation.source_coverage(
+            selected, bucket, counts, decode)
+        assert bucket_report["passed"]
+        assert bucket_report["operators"]["cache"]["eligible"]
+    assert not validation.source_coverage(selected, 320, {}, {})["passed"]
+    partial = validation.source_coverage(
         selected, 320, {"kcache_insert_d256_f16": 6}, {}
     )
-    assert not out_of_envelope["passed"]
+    assert not partial["passed"]
+    counts, decode = _selected_counts(validation, selected, 320)
+    for release in ("llama_insert_vcache_multiwarp_v16",
+                    "llm_fp16_32b_prefill_flash_attn_univ_dp"):
+        residual = validation.source_coverage(
+            selected, 320, {**counts, release: 6}, decode)
+        assert not residual["passed"]
+        assert not residual["attention_route"]["passed"]
 
     resident_counts, resident_decode = _selected_counts(
         validation, selected, 384

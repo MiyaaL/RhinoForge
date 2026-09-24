@@ -519,8 +519,8 @@ static bool source_causal_cache_exact_profile(
         (source.lang &&
          source.lang_ops.selected(rpu_source_ops::LangOp::Cache));
     return enabled &&
-        position == 0 && rows == 384 && num_kv_heads == 8 &&
-        head_dim == 256 && num_cores == 8;
+        position == 0 && rows >= 64 && rows <= 384 && rows % 64 == 0 &&
+        num_kv_heads == 8 && head_dim == 256 && num_cores == 8;
 }
 
 static void validate_source_causal_cache_operand(
@@ -650,7 +650,7 @@ void rpu_launch_insert_kcache_spm_unified(
                 part_seq_len, part_position, num_kv_heads, head_dim,
                 num_cores);
             TORCH_CHECK(source_plan,
-                        "source K-cache ABI rejected the exact D256/M384 profile");
+                        "source K-cache ABI rejected the exact D256 bucket profile");
             rpu_ddr_flush(k_cache_operand.data_ptr<c10::Half>());
             auto* kernel =
                 RpuKernelGraph::active().get_kernel_reset(kernel_name);
@@ -886,7 +886,7 @@ void rpu_launch_insert_vcache_spm_unified(
                 part_seq_len, part_position, num_kv_heads, head_dim,
                 num_cores);
             TORCH_CHECK(source_plan,
-                        "source V-cache ABI rejected the exact D256/M384 profile");
+                        "source V-cache ABI rejected the exact D256 bucket profile");
             rpu_ddr_flush(v_cache_operand.data_ptr<c10::Half>());
             auto* kernel =
                 RpuKernelGraph::active().get_kernel_reset(kernel_name);

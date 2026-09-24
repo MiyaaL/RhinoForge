@@ -239,8 +239,8 @@ def source_kernel_exact_counts(bucket: int) -> dict[str, dict[str, dict[str, int
         # Per GDN: two cold-state fills, five fixed guard fills, one decay fill.
         "fill": {"prefill": {"fill_f16": 8 * GDN_LAYERS}},
         "rope": {"prefill": {"rope_f16": 2 * FULL_ATTENTION_LAYERS}},
-        # Cache and resident attention are handled below because only M384 is
-        # eligible and the two paths have mutually exclusive V/SDPA programs.
+        # Cache and resident attention are handled below because the two
+        # paths have mutually exclusive V/SDPA programs.
         "cache": {},
         "resident_attention": {},
         # One GDN output gate plus one MLP SwiGLU per corresponding layer.
@@ -1612,13 +1612,13 @@ def source_coverage(
 
     cache_selected = "cache" in selected_set
     resident_selected = "resident_attention" in selected_set
-    if bucket == 384 and resident_selected:
+    if resident_selected:
         expected_prefill.update({
             "kcache_insert_d256_f16": FULL_ATTENTION_LAYERS,
             "vcache_insert_staged_d256_f16": FULL_ATTENTION_LAYERS,
             "causal_sdpa_prefix_spm_d256_f16": FULL_ATTENTION_LAYERS,
         })
-    elif bucket == 384 and cache_selected:
+    elif cache_selected:
         expected_prefill.update({
             "kcache_insert_d256_f16": FULL_ATTENTION_LAYERS,
             "vcache_insert_d256_f16": FULL_ATTENTION_LAYERS,
@@ -1732,17 +1732,31 @@ def source_coverage(
         ),
         "passed": bool(ordinary_override_disabled),
     }
-    if resident_selected and bucket == 384:
+    if resident_selected:
         # The resident path bypasses ordinary SDPA entirely, so even the release
         # plan name must be absent for all six full-attention layers.
         ordinary_route["expected_plan_count"] = 0
         ordinary_route["passed"] &= ordinary_plan_count == 0
+    # Every physical bucket runs the source K/V chain once cache is selected;
+    # resident attention also replaces the release Prefill SDPA.
+    attention_release = ("llama_insert_kcache", "llama_insert_vcache")
+    if resident_selected:
+        attention_release += ("llm_fp16_32b_prefill_flash_attn",)
+    attention_route = {
+        "prefill_release_nodes": sum(
+            int(count) for name, count in prefill_kernels.items()
+            if name.startswith(attention_release)),
+    }
+    attention_route["passed"] = (
+        not cache_selected or attention_route["prefill_release_nodes"] == 0
+    )
 
     all_requirements = prefill_requirements + decode_requirements
     passed = bool(
         ordinary_route["passed"] and binary_route["passed"]
         and scalar_route["passed"] and unary_route["passed"]
         and bcast_route["passed"] and l2norm_route["passed"]
+        and attention_route["passed"]
         and all(row["passed"] for row in all_requirements)
     )
     report = {
@@ -1760,6 +1774,7 @@ def source_coverage(
         "unary_route": unary_route,
         "bcast_route": bcast_route,
         "l2norm_route": l2norm_route,
+        "attention_route": attention_route,
         "operators": {},
         "observed_source_kernel_counts": {
             "prefill": {
@@ -1784,19 +1799,17 @@ def source_coverage(
             continue
         names = set(CATALOG_KERNELS[op])
         rows = [row for row in all_requirements if row["kernel"] in names]
-        if op in {"cache", "resident_attention"} and bucket != 384:
-            decision = "explicit reference fallback outside exact M384 envelope"
-        elif op == "cache" and resident_selected:
-            decision = "resident attention owns the exact M384 cache chain"
-        elif op == "cache" and bucket == 384:
-            decision = "exact M384 K/V inserts; ordinary SDPA stays reference"
+        if op == "cache" and resident_selected:
+            decision = "resident attention owns the exact bucket cache chain"
+        elif op == "cache":
+            decision = "exact bucket K/V inserts; ordinary SDPA stays reference"
         else:
             decision = "exact source route and structural count required"
         report["operators"][op] = {
             "decision": decision,
-            "eligible": op not in {"cache", "resident_attention"} or bucket == 384,
+            "eligible": True,
             "requirements": rows,
-            "passed": bool(ordinary_route["passed"] and all(
+            "passed": bool(ordinary_route["passed"] and attention_route["passed"] and all(
                 row["passed"] for row in rows
             )),
         }

@@ -281,8 +281,9 @@ inline std::optional<rpu_ops::abi::LaunchPlan> causal_cache_plan(
     std::uint64_t cache_ddr_bytes, std::int64_t rows,
     std::int64_t position, std::int64_t num_kv_heads,
     std::int64_t head_dim, int cores) {
-    if (!enabled || rows != 384 || position != 0 || num_kv_heads != 8 ||
-        head_dim != 256 || cores != 8) return {};
+    if (!enabled || rows < 64 || rows > 384 || rows % 64 != 0 ||
+        position != 0 || num_kv_heads != 8 || head_dim != 256 || cores != 8)
+        return {};
     return rpu_ops::abi::causal_cache_insert({
         rpu_ops::abi::local_spm_offset(source),
         static_cast<std::uint32_t>(rows),
