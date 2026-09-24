@@ -1572,9 +1572,9 @@ void rpu_launch_eltwise_binary_spm_kernel(
       source.lang_ops.selected(rpu_source_ops::LangOp::Binary)) {
     TORCH_CHECK(num_cores == 8 && num_elements > 0 &&
                     num_elements <= std::numeric_limits<std::uint32_t>::max() &&
-                    num_elements % 256 == 0 && alpha.x == 0x3c00,
+                    alpha.x == 0x3c00,
                 "selected Wall language binary requires TP8, alpha=1, "
-                "and 256-element local-SPM tiles");
+                "and a positive local-SPM element count");
     rpu_ops::abi::LangBinaryOp operation;
     switch (op_type) {
       case ValuOpType::ADD: operation = rpu_ops::abi::LangBinaryOp::Add; break;
