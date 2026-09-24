@@ -44,6 +44,12 @@ name to disappear in both stages.
 For Decode RMSNorm, admit only the measured rows 1/2 and C128/C256/C2048
 source profiles; require all 79 `llama_rms_norm` Decode nodes to disappear
 and check independent FP32 accuracy and repeated Graph replay before promotion.
+For GDN broadcast binaries, derive exact per-bucket counts from the chunked
+delta-rule topology: rows of 2 or up to 256 columns run one row per thread,
+while [HN,4096] masks and the [2,16384] state decay run 4096-element tiles.
+Require every release `binary_Nx1_NxC`, `binary_1xC_NxC` and
+`binary_Bx1xC_BxNxC` variant, and the release `l2norm`, to disappear in both
+stages when `bcast` and `l2norm` are selected.
 For the complete Wall Vision source path, select `RPU_SOURCE_OPS=vision` before
 import and verify ABI 6 before weight conversion. Use an empty selector for the
 Reference Vision arm so the component comparison changes only Vision.

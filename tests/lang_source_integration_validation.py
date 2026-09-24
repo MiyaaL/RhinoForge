@@ -113,7 +113,7 @@ LANG_OPS = (
     "rmsnorm", "qkv", "qkv_zba", "compact_qkv", "gateup", "o",
     "down", "conv", "scan", "tril", "bmm", "allreduce", "fill",
     "rope", "cache", "resident_attention", "silu", "slice", "transpose", "binary",
-    "scalar", "unary",
+    "scalar", "unary", "bcast", "l2norm",
 )
 LANG_BITS = {name: 1 << index for index, name in enumerate(LANG_OPS)}
 DEFAULT_ALL_OPS = tuple(name for name in LANG_OPS if name != "compact_qkv")
@@ -165,6 +165,8 @@ CATALOG_KERNELS = {
     ),
     "scalar": ("lang_scalar_mul_f16",),
     "unary": ("lang_unary_f16",),
+    "bcast": ("lang_bcast_rows_f16", "lang_bcast_tiles_f16"),
+    "l2norm": ("lang_l2norm_f16",),
 }
 
 # The generic BMM is loaded for ABI coverage, while the exact Wall graph must
@@ -262,6 +264,22 @@ def source_kernel_exact_counts(bucket: int) -> dict[str, dict[str, dict[str, int
             "prefill": {"lang_unary_f16":
                         6 * GDN_LAYERS + MLP_LAYERS + GDN_LAYERS * subchunks},
             "decode": {"lang_unary_f16": 174},
+        },
+        # Per GDN Prefill layer: two [L,2] column, five [2L,C<=128] row/group
+        # and three per-subchunk row broadcasts run one row per thread; three
+        # [HN,4096] masks plus one [2,16384] state decay per subchunk run
+        # 4096-element tiles. Decode's recurrent step has 7 row plus 2 column
+        # C128 broadcasts per GDN layer.
+        "bcast": {
+            "prefill": {
+                "lang_bcast_rows_f16": GDN_LAYERS * (7 + 3 * subchunks),
+                "lang_bcast_tiles_f16": GDN_LAYERS * (3 + subchunks),
+            },
+            "decode": {"lang_bcast_rows_f16": 9 * GDN_LAYERS},
+        },
+        "l2norm": {
+            "prefill": {"lang_l2norm_f16": 2 * GDN_LAYERS},
+            "decode": {"lang_l2norm_f16": 2 * GDN_LAYERS},
         },
     }
 
@@ -1657,6 +1675,36 @@ def source_coverage(
         )
     )
 
+    def release_nodes(kernels: Counter, prefixes: tuple[str, ...]) -> int:
+        return sum(int(count) for name, count in kernels.items()
+                   if name.startswith(prefixes))
+
+    bcast_selected = "bcast" in selected_set
+    bcast_release = (
+        "binary_Nx1_NxC", "binary_1xC_NxC", "binary_Bx1xC_BxNxC",
+    )
+    bcast_route = {
+        "prefill_release_nodes": release_nodes(prefill_kernels, bcast_release),
+        "decode_release_nodes": release_nodes(decode_kernels, bcast_release),
+    }
+    bcast_route["passed"] = (
+        not bcast_selected or (
+            bcast_route["prefill_release_nodes"] == 0
+            and bcast_route["decode_release_nodes"] == 0
+        )
+    )
+    l2norm_selected = "l2norm" in selected_set
+    l2norm_route = {
+        "prefill_release_nodes": int(prefill_kernels.get("l2norm", 0)),
+        "decode_release_nodes": int(decode_kernels.get("l2norm", 0)),
+    }
+    l2norm_route["passed"] = (
+        not l2norm_selected or (
+            l2norm_route["prefill_release_nodes"] == 0
+            and l2norm_route["decode_release_nodes"] == 0
+        )
+    )
+
     # Generic BMM is an ABI/catalog probe only and must never enter this exact
     # Wall graph. Every unselected source program also remains exactly absent.
     expected_prefill["bmm_fp16_spm"] = 0
@@ -1694,6 +1742,7 @@ def source_coverage(
     passed = bool(
         ordinary_route["passed"] and binary_route["passed"]
         and scalar_route["passed"] and unary_route["passed"]
+        and bcast_route["passed"] and l2norm_route["passed"]
         and all(row["passed"] for row in all_requirements)
     )
     report = {
@@ -1709,6 +1758,8 @@ def source_coverage(
         "binary_route": binary_route,
         "scalar_route": scalar_route,
         "unary_route": unary_route,
+        "bcast_route": bcast_route,
+        "l2norm_route": l2norm_route,
         "operators": {},
         "observed_source_kernel_counts": {
             "prefill": {

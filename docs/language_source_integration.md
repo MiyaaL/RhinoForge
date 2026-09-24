@@ -64,8 +64,13 @@ path for the exact -1 and 1/sqrt(128) constants, requiring 36 source nodes and
 zero release `binary_scalar` nodes in each stage. `unary` selects the TP8 FP16
 SIGMOID/EXP/SILU/SOFTPLUS local-SPM candidate; the verifier requires
 `132+18N` Prefill nodes for `N=M/64`, 174 Decode nodes, and zero release
-`unary`/`unary_softplus` nodes. Its model numerical and performance gates are
-pending. The `rmsnorm` selection also routes exact Decode rows 1/2 with
+`unary`/`unary_softplus` nodes. A fresh-boot M320/M384 E2E receipt passed
+hard, FP32-anchor, Graph and source coverage gates. `bcast` selects the Nx1,
+1xC and Bx1xC ADD/SUB/MUL broadcasts: `18(7+3N)` Prefill and 162 Decode
+row-per-thread nodes plus `18(3+N)` Prefill 4096-element tile nodes, with zero
+release `binary_Nx1_NxC*`, `binary_1xC_NxC*` and `binary_Bx1xC_BxNxC*` nodes.
+`l2norm` selects the C128 L2 normalization, 36 nodes per stage, with zero
+release `l2norm` nodes. The `rmsnorm` selection also routes exact Decode rows 1/2 with
 C128/C256/C2048; two fresh-process M320/M384 E2E receipts passed hard,
 FP32-anchor, Graph and source coverage gates. Other shape
 profiles retain the release path. `all` selects

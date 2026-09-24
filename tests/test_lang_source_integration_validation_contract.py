@@ -205,6 +205,11 @@ def test_exact_source_counts_encode_full_gdn_mlp_topology():
     assert m320["silu"]["prefill"] == {"silu_mul_fp16": 42}
     assert m320["unary"]["prefill"] == {"lang_unary_f16": 222}
     assert m320["unary"]["decode"] == {"lang_unary_f16": 174}
+    # Audited release M320 totals: Nx1 342+90, 1xC 54+36, Bx1xC 18.
+    assert m320["bcast"]["prefill"] == {
+        "lang_bcast_rows_f16": 396,
+        "lang_bcast_tiles_f16": 144,
+    }
     assert m320["slice"]["prefill"] == {"lang_slice_last_f16": 216}
     assert m320["transpose"]["prefill"] == {
         "lang_transpose_nbc_c128_f16": 360,
@@ -218,6 +223,13 @@ def test_exact_source_counts_encode_full_gdn_mlp_topology():
     }
     m384 = validation.source_kernel_exact_counts(384)
     assert m384["unary"]["prefill"] == {"lang_unary_f16": 240}
+    assert m384["bcast"]["prefill"] == {
+        "lang_bcast_rows_f16": 450,
+        "lang_bcast_tiles_f16": 162,
+    }
+    assert m384["bcast"]["decode"] == {"lang_bcast_rows_f16": 162}
+    assert m384["l2norm"]["prefill"] == {"lang_l2norm_f16": 36}
+    assert m384["l2norm"]["decode"] == {"lang_l2norm_f16": 36}
     assert m384["slice"]["prefill"] == {"lang_slice_last_f16": 252}
     assert m384["transpose"]["prefill"] == {
         "lang_transpose_nbc_c128_f16": 432,
@@ -794,3 +806,24 @@ def test_unary_source_coverage_replaces_both_release_programs():
     assert not residual["passed"]
     absent = validation.source_coverage(("unary",), 384, prefill, {})
     assert not absent["passed"]
+
+
+def test_bcast_and_l2norm_coverage_require_zero_release_programs():
+    validation = _load_module()
+    counts = validation.source_kernel_exact_counts(384)
+    prefill = {**counts["bcast"]["prefill"], **counts["l2norm"]["prefill"]}
+    decode = {**counts["bcast"]["decode"], **counts["l2norm"]["decode"]}
+    selected = ("bcast", "l2norm")
+    good = validation.source_coverage(selected, 384, prefill, decode)
+    assert good["passed"]
+    assert good["bcast_route"]["passed"] and good["l2norm_route"]["passed"]
+    for release in ("binary_Nx1_NxC_tileC", "binary_1xC_NxC_v16_batch",
+                    "binary_Bx1xC_BxNxC_tileN_bopa"):
+        residual = validation.source_coverage(
+            selected, 384, {**prefill, release: 1}, decode)
+        assert not residual["passed"] and not residual["bcast_route"]["passed"]
+    residual = validation.source_coverage(
+        selected, 384, prefill, {**decode, "l2norm": 1})
+    assert not residual["passed"] and not residual["l2norm_route"]["passed"]
+    unselected = validation.source_coverage((), 384, prefill, decode)
+    assert not unselected["passed"]
