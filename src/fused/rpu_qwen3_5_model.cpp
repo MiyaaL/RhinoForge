@@ -805,6 +805,7 @@ at::Tensor Qwen3_5Model::forward_impl(
 }
 
 void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
+    const rpu_source_ops::ScopedLanguageGraphBuild language_scope(!action_mode_);
     const int64_t h = hidden_size();
     const uint32_t input_residual = addr(0, "residual1");
 

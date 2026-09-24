@@ -112,7 +112,7 @@ THRESHOLDS = {
 LANG_OPS = (
     "rmsnorm", "qkv", "qkv_zba", "compact_qkv", "gateup", "o",
     "down", "conv", "scan", "tril", "bmm", "allreduce", "fill",
-    "rope", "cache", "resident_attention", "silu", "slice", "transpose",
+    "rope", "cache", "resident_attention", "silu", "slice", "transpose", "binary",
 )
 LANG_BITS = {name: 1 << index for index, name in enumerate(LANG_OPS)}
 DEFAULT_ALL_OPS = tuple(name for name in LANG_OPS if name != "compact_qkv")
@@ -157,6 +157,10 @@ CATALOG_KERNELS = {
     "slice": ("lang_slice_last_f16",),
     "transpose": (
         "lang_transpose_nbc_c128_f16", "lang_transpose_nbc_c1_f16",
+    ),
+    "binary": (
+        "lang_binary_add_f16", "lang_binary_sub_f16",
+        "lang_binary_mul_f16", "lang_binary_max_f16",
     ),
 }
 
@@ -237,6 +241,7 @@ def source_kernel_exact_counts(bucket: int) -> dict[str, dict[str, dict[str, int
             "lang_transpose_nbc_c128_f16": GDN_LAYERS * 4 * subchunks,
             "lang_transpose_nbc_c1_f16": GDN_LAYERS * 2 * subchunks,
         }},
+        "binary": {},
     }
 
 
@@ -1554,7 +1559,7 @@ def source_coverage(
     expected_decode = {name: 0 for name in ALL_SOURCE_PLAN_KERNELS}
 
     for op in selected:
-        if op in {"cache", "resident_attention"}:
+        if op in {"cache", "resident_attention", "binary"}:
             continue
         for stage, kernels in exact[op].items():
             destination = expected_prefill if stage == "prefill" else expected_decode
@@ -1579,6 +1584,33 @@ def source_coverage(
             "kcache_insert_d256_f16": FULL_ATTENTION_LAYERS,
             "vcache_insert_d256_f16": FULL_ATTENTION_LAYERS,
         })
+
+    # Binary operators share four source programs across shape-dependent
+    # language sites. Require complete replacement of the release program in
+    # both stages, while keeping every source program absent when unselected.
+    binary_selected = "binary" in selected_set
+    if binary_selected:
+        for name in CATALOG_KERNELS["binary"]:
+            expected_prefill.pop(name)
+            expected_decode.pop(name)
+    binary_route = {
+        "prefill_source_nodes": sum(
+            int(prefill_kernels.get(name, 0)) for name in CATALOG_KERNELS["binary"]
+        ),
+        "decode_source_nodes": sum(
+            int(decode_kernels.get(name, 0)) for name in CATALOG_KERNELS["binary"]
+        ),
+        "prefill_release_nodes": int(prefill_kernels.get("binary_sameshape", 0)),
+        "decode_release_nodes": int(decode_kernels.get("binary_sameshape", 0)),
+    }
+    binary_route["passed"] = (
+        not binary_selected or (
+            binary_route["prefill_source_nodes"] > 0
+            and binary_route["decode_source_nodes"] > 0
+            and binary_route["prefill_release_nodes"] == 0
+            and binary_route["decode_release_nodes"] == 0
+        )
+    )
 
     # Generic BMM is an ABI/catalog probe only and must never enter this exact
     # Wall graph. Every unselected source program also remains exactly absent.
@@ -1615,7 +1647,7 @@ def source_coverage(
 
     all_requirements = prefill_requirements + decode_requirements
     passed = bool(
-        ordinary_route["passed"]
+        ordinary_route["passed"] and binary_route["passed"]
         and all(row["passed"] for row in all_requirements)
     )
     report = {
@@ -1628,6 +1660,7 @@ def source_coverage(
         },
         "requirements": all_requirements,
         "ordinary_sdpa_route": ordinary_route,
+        "binary_route": binary_route,
         "operators": {},
         "observed_source_kernel_counts": {
             "prefill": {
@@ -1642,6 +1675,14 @@ def source_coverage(
     }
 
     for op in selected:
+        if op == "binary":
+            report["operators"][op] = {
+                "decision": "source nodes present and release binary_sameshape absent in both stages",
+                "eligible": True,
+                "requirements": [],
+                "passed": binary_route["passed"],
+            }
+            continue
         names = set(CATALOG_KERNELS[op])
         rows = [row for row in all_requirements if row["kernel"] in names]
         if op in {"cache", "resident_attention"} and bucket != 384:

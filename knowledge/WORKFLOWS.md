@@ -34,7 +34,10 @@ physical prefix bucket: the `slice` source path replaces eight per-core
 last-axis launches with one TP8 launch, and `transpose` covers only the
 `[64,2,1/128]` and `[2,64,128]` local-SPM layouts. Keep Decode and other
 release paths explicit until their own source profiles pass independent FP32
-and Graph gates.
+and Graph gates. For generic binary SPM calls, set a scoped language Graph
+build flag; a process-wide `lang` selector alone would also affect Vision and
+Action callers of the same launcher. Prove source nodes are present and the
+release `binary_sameshape` name is absent in both Prefill and Decode.
 For the complete Wall Vision source path, select `RPU_SOURCE_OPS=vision` before
 import and verify ABI 6 before weight conversion. Use an empty selector for the
 Reference Vision arm so the component comparison changes only Vision.

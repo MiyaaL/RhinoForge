@@ -236,6 +236,9 @@ def _selected_counts(validation, selected, bucket):
             continue
         prefill.update(exact[op].get("prefill", {}))
         decode.update(exact[op].get("decode", {}))
+    if "binary" in selected:
+        prefill["lang_binary_add_f16"] = 1
+        decode["lang_binary_mul_f16"] = 1
     if bucket == 384 and "resident_attention" in selected:
         prefill.update({
             "kcache_insert_d256_f16": 6,
@@ -738,3 +741,20 @@ def test_contract_names_fp32_as_truth_and_reference_as_nonnumeric():
     assert "b_replay_descending" in source
     assert "a2_replay_ascending" in source
     assert "teardown_candidate(state)" in source
+
+
+def test_binary_source_coverage_requires_complete_two_stage_replacement():
+    validation = _load_module()
+    names = validation.CATALOG_KERNELS["binary"]
+    prefill = {names[0]: 1}
+    decode = {names[2]: 1}
+    good = validation.source_coverage(("binary",), 384, prefill, decode)
+    assert good["passed"] and good["binary_route"]["passed"]
+    missing = validation.source_coverage(
+        ("binary",), 384, {**prefill, "binary_sameshape": 1}, decode
+    )
+    assert not missing["passed"]
+    absent = validation.source_coverage(("binary",), 384, prefill, {})
+    assert not absent["passed"]
+    unselected = validation.source_coverage((), 384, prefill, {})
+    assert not unselected["passed"]

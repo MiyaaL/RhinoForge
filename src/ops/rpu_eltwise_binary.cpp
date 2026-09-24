@@ -5,7 +5,12 @@
 
 #include "rpu_ops.h"
 #include "rpu_spm_allocator.h" // for SPM_ALLOC (bx1xc isolated test)
+#ifdef RPU_HAS_SOURCE_LANG
+#include "rpu_source_ops.h"
+#include <rpu_ops/kernel_abi.hpp>
+#endif
 #include <c10/util/Half.h>
+#include <limits>
 #include <stdlib.h> // for uint16_t, setenv, unsetenv
 #include <string.h> // for memcpy
 #include <string>   // for string
@@ -1561,6 +1566,41 @@ void rpu_launch_eltwise_binary_spm_kernel(
     c10::Half alpha,                   // Scale factor for B (used in add/sub: out = A + alpha*B)
     int num_cores)                     // number of cores
 {
+#ifdef RPU_HAS_SOURCE_LANG
+  const auto& source = rpu_source_ops::configuration();
+  if (rpu_source_ops::language_graph_build_active && source.lang &&
+      source.lang_ops.selected(rpu_source_ops::LangOp::Binary)) {
+    TORCH_CHECK(num_cores == 8 && num_elements > 0 &&
+                    num_elements <= std::numeric_limits<std::uint32_t>::max() &&
+                    num_elements % 256 == 0 && alpha.x == 0x3c00,
+                "selected Wall language binary requires TP8, alpha=1, "
+                "and 256-element local-SPM tiles");
+    rpu_ops::abi::LangBinaryOp operation;
+    switch (op_type) {
+      case ValuOpType::ADD: operation = rpu_ops::abi::LangBinaryOp::Add; break;
+      case ValuOpType::SUB: operation = rpu_ops::abi::LangBinaryOp::Sub; break;
+      case ValuOpType::MUL: operation = rpu_ops::abi::LangBinaryOp::Mul; break;
+      case ValuOpType::MAX: operation = rpu_ops::abi::LangBinaryOp::Max; break;
+      default: TORCH_CHECK(false, "selected Wall language binary op unsupported");
+    }
+    const auto plan = rpu_ops::abi::lang_binary_f16({
+        rpu_ops::abi::local_spm_offset(output_spm_addr),
+        rpu_ops::abi::local_spm_offset(a_spm_addr),
+        rpu_ops::abi::local_spm_offset(b_spm_addr),
+        static_cast<std::uint32_t>(num_elements), operation});
+    auto* source_kernel = GET_KERNEL(rpu_ops::abi::name(plan.entry));
+    TORCH_CHECK(source_kernel != nullptr,
+                "selected Wall language binary program is unavailable");
+    TORCH_CHECK(rpu_ops::abi::apply(*source_kernel, plan) == 0,
+                "selected Wall language binary ABI application failed");
+    auto* source_queue = GET_QUEUE(8);
+    source_queue->set_broadcast_mode(true);
+    source_queue->enqueu_kernel(*source_kernel,
+        {plan.grid[0], plan.grid[1], plan.grid[2]},
+        {0, 1, 2, 3, 4, 5, 6, 7});
+    return;
+  }
+#endif
   size_t dwidth = sizeof(c10::Half);
   size_t n = num_elements;
   size_t normal_blk_n = 100 * 256;

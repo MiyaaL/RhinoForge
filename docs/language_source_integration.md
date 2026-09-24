@@ -56,8 +56,10 @@ TMPDIR=/mnt/nvme/miyaa/work/tmp
 ```
 
 `slice` selects the two exact GDN last-axis layouts; `transpose` selects the
-exact GDN C128 and C1 N/B layouts. Other shape profiles retain the release
-path. Neither selector extends the Decode source envelope. `all` selects
+exact GDN C128 and C1 N/B layouts. `binary` selects the local-SPM FP16
+ADD/SUB/MUL/MAX path only while building the language Graph; the validator
+requires source binary nodes in Prefill and Decode and zero remaining release
+`binary_sameshape` nodes. Other shape profiles retain the release path. Neither selector extends the Decode source envelope. `all` selects
 ordinary QKV and excludes compact QKV. Compact QKV must run in a
 separate fresh process because it has a different intermediate layout and is
 the final, higher-risk board case.
