@@ -103,6 +103,49 @@ void rpu_launch_eltwise_unary_spm_kernel(
     GeluMode gelu_mode,
     int num_cores)                     // number of cores
 {
+#ifdef RPU_HAS_SOURCE_LANG
+  const auto& source = rpu_source_ops::configuration();
+  if (rpu_source_ops::language_graph_build_active && source.lang &&
+      source.lang_ops.selected(rpu_source_ops::LangOp::Unary) &&
+      gelu_mode == GeluMode::NONE) {
+    TORCH_CHECK(num_cores == 8 && num_elements > 0 &&
+                    static_cast<std::uint64_t>(num_elements) <=
+                        rpu_ops::abi::working_bytes / sizeof(c10::Half),
+                "selected Wall language unary requires TP8 FP16 local SPM");
+    rpu_ops::abi::LangUnaryOp unary_op;
+    switch (op_type) {
+      case ValuOpType::SIGMOID:
+        unary_op = rpu_ops::abi::LangUnaryOp::Sigmoid;
+        break;
+      case ValuOpType::EXP:
+        unary_op = rpu_ops::abi::LangUnaryOp::Exp;
+        break;
+      case ValuOpType::SILU:
+        unary_op = rpu_ops::abi::LangUnaryOp::Silu;
+        break;
+      case ValuOpType::SOFTPLUS:
+        unary_op = rpu_ops::abi::LangUnaryOp::Softplus;
+        break;
+      default:
+        TORCH_CHECK(false, "unsupported selected Wall language unary op");
+    }
+    const auto plan = rpu_ops::abi::lang_unary_f16({
+        rpu_ops::abi::local_spm_offset(output_spm_addr),
+        rpu_ops::abi::local_spm_offset(input_spm_addr),
+        static_cast<std::uint32_t>(num_elements), unary_op});
+    auto* source_kernel = GET_KERNEL(rpu_ops::abi::name(plan.entry));
+    TORCH_CHECK(source_kernel != nullptr,
+                "selected Wall language unary program is unavailable");
+    TORCH_CHECK(rpu_ops::abi::apply(*source_kernel, plan) == 0,
+                "selected Wall language unary ABI application failed");
+    auto* source_queue = GET_QUEUE(8);
+    source_queue->set_broadcast_mode(true);
+    source_queue->enqueu_kernel(*source_kernel,
+        {plan.grid[0], plan.grid[1], plan.grid[2]},
+        {0, 1, 2, 3, 4, 5, 6, 7});
+    return;
+  }
+#endif
 #ifdef RPU_HAS_SOURCE_OPS
   if (gelu_mode == GeluMode::TANH || gelu_mode == GeluMode::ERF) {
     const auto plan = rpu_source_ops::gelu_plan(rpu_source_ops::configuration().gelu,

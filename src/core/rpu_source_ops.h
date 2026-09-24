@@ -29,13 +29,14 @@ enum class LangOp : std::uint64_t {
     Transpose = 1ULL << 18,
     Binary = 1ULL << 19,
     Scalar = 1ULL << 20,
+    Unary = 1ULL << 21,
 };
 
 inline constexpr std::uint64_t lang_bit(LangOp op) {
     return static_cast<std::uint64_t>(op);
 }
 
-inline constexpr std::uint64_t kLangAllMask = (1ULL << 21) - 1;
+inline constexpr std::uint64_t kLangAllMask = (1ULL << 22) - 1;
 // `all` chooses the ordinary-QKV layout. Compact QKV changes the intermediate
 // layout and must be selected explicitly in a separate process.
 inline constexpr std::uint64_t kLangDefaultAllMask =
@@ -83,8 +84,9 @@ inline LangOp parse_lang_op(std::string_view token) {
     if (token == "transpose") return LangOp::Transpose;
     if (token == "binary") return LangOp::Binary;
     if (token == "scalar") return LangOp::Scalar;
+    if (token == "unary") return LangOp::Unary;
     throw std::invalid_argument(
-        "RPU_QWEN35_LANG_SOURCE_OPS accepts only rmsnorm,qkv,qkv_zba,compact_qkv,gateup,o,down,conv,scan,tril,bmm,allreduce,fill,rope,cache,resident_attention,silu,slice,transpose,binary,scalar or all");
+        "RPU_QWEN35_LANG_SOURCE_OPS accepts only rmsnorm,qkv,qkv_zba,compact_qkv,gateup,o,down,conv,scan,tril,bmm,allreduce,fill,rope,cache,resident_attention,silu,slice,transpose,binary,scalar,unary or all");
 }
 
 inline LangConfiguration parse_lang(const char* value, bool lang_enabled) {

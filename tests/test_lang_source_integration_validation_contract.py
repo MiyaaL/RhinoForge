@@ -203,6 +203,8 @@ def test_exact_source_counts_encode_full_gdn_mlp_topology():
     assert m320["fill"]["prefill"] == {"fill_f16": 144}
     assert m320["rope"]["prefill"] == {"rope_f16": 12}
     assert m320["silu"]["prefill"] == {"silu_mul_fp16": 42}
+    assert m320["unary"]["prefill"] == {"lang_unary_f16": 222}
+    assert m320["unary"]["decode"] == {"lang_unary_f16": 174}
     assert m320["slice"]["prefill"] == {"lang_slice_last_f16": 216}
     assert m320["transpose"]["prefill"] == {
         "lang_transpose_nbc_c128_f16": 360,
@@ -215,6 +217,7 @@ def test_exact_source_counts_encode_full_gdn_mlp_topology():
         "bmm_fp16_spm_64x128x128_rowcol": 180,
     }
     m384 = validation.source_kernel_exact_counts(384)
+    assert m384["unary"]["prefill"] == {"lang_unary_f16": 240}
     assert m384["slice"]["prefill"] == {"lang_slice_last_f16": 252}
     assert m384["transpose"]["prefill"] == {
         "lang_transpose_nbc_c128_f16": 432,
@@ -776,3 +779,18 @@ def test_scalar_source_coverage_requires_exact_two_stage_replacement():
     assert not absent["passed"]
     unselected = validation.source_coverage((), 384, prefill, decode)
     assert not unselected["passed"]
+
+
+def test_unary_source_coverage_replaces_both_release_programs():
+    validation = _load_module()
+    name = validation.CATALOG_KERNELS["unary"][0]
+    prefill = {name: 240}
+    decode = {name: 174}
+    good = validation.source_coverage(("unary",), 384, prefill, decode)
+    assert good["passed"] and good["unary_route"]["passed"]
+    residual = validation.source_coverage(
+        ("unary",), 384, {**prefill, "unary_softplus": 1}, decode
+    )
+    assert not residual["passed"]
+    absent = validation.source_coverage(("unary",), 384, prefill, {})
+    assert not absent["passed"]

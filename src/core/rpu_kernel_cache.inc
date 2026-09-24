@@ -523,6 +523,8 @@ void KernelCache::initialize() {
                                  lang_selected(rpu_source_ops::LangOp::Binary)),
                              std::make_pair("lang_scalar_mul_f16",
                                  lang_selected(rpu_source_ops::LangOp::Scalar)),
+                             std::make_pair("lang_unary_f16",
+                                 lang_selected(rpu_source_ops::LangOp::Unary)),
                              std::make_pair("rope_f16", source.vision ||
                                  lang_selected(rpu_source_ops::LangOp::Rope)),
                              std::make_pair("vision_qkv", source.vision),

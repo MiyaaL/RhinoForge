@@ -113,7 +113,7 @@ LANG_OPS = (
     "rmsnorm", "qkv", "qkv_zba", "compact_qkv", "gateup", "o",
     "down", "conv", "scan", "tril", "bmm", "allreduce", "fill",
     "rope", "cache", "resident_attention", "silu", "slice", "transpose", "binary",
-    "scalar",
+    "scalar", "unary",
 )
 LANG_BITS = {name: 1 << index for index, name in enumerate(LANG_OPS)}
 DEFAULT_ALL_OPS = tuple(name for name in LANG_OPS if name != "compact_qkv")
@@ -164,6 +164,7 @@ CATALOG_KERNELS = {
         "lang_binary_mul_f16", "lang_binary_max_f16",
     ),
     "scalar": ("lang_scalar_mul_f16",),
+    "unary": ("lang_unary_f16",),
 }
 
 # The generic BMM is loaded for ABI coverage, while the exact Wall graph must
@@ -253,6 +254,14 @@ def source_kernel_exact_counts(bucket: int) -> dict[str, dict[str, dict[str, int
         "scalar": {
             "prefill": {"lang_scalar_mul_f16": 2 * GDN_LAYERS},
             "decode": {"lang_scalar_mul_f16": 2 * GDN_LAYERS},
+        },
+        # Audited release topology: 204+18 / 222+18 in M320/M384
+        # Prefill, and 156+18 in Decode. The source program covers all four
+        # opcodes with one kernel name.
+        "unary": {
+            "prefill": {"lang_unary_f16":
+                        6 * GDN_LAYERS + MLP_LAYERS + GDN_LAYERS * subchunks},
+            "decode": {"lang_unary_f16": 174},
         },
     }
 
@@ -1634,6 +1643,19 @@ def source_coverage(
             and scalar_route["decode_release_nodes"] == 0
         )
     )
+    unary_selected = "unary" in selected_set
+    unary_route = {
+        "prefill_release_nodes": int(prefill_kernels.get("unary", 0))
+        + int(prefill_kernels.get("unary_softplus", 0)),
+        "decode_release_nodes": int(decode_kernels.get("unary", 0))
+        + int(decode_kernels.get("unary_softplus", 0)),
+    }
+    unary_route["passed"] = (
+        not unary_selected or (
+            unary_route["prefill_release_nodes"] == 0
+            and unary_route["decode_release_nodes"] == 0
+        )
+    )
 
     # Generic BMM is an ABI/catalog probe only and must never enter this exact
     # Wall graph. Every unselected source program also remains exactly absent.
@@ -1671,7 +1693,7 @@ def source_coverage(
     all_requirements = prefill_requirements + decode_requirements
     passed = bool(
         ordinary_route["passed"] and binary_route["passed"]
-        and scalar_route["passed"]
+        and scalar_route["passed"] and unary_route["passed"]
         and all(row["passed"] for row in all_requirements)
     )
     report = {
@@ -1686,6 +1708,7 @@ def source_coverage(
         "ordinary_sdpa_route": ordinary_route,
         "binary_route": binary_route,
         "scalar_route": scalar_route,
+        "unary_route": unary_route,
         "operators": {},
         "observed_source_kernel_counts": {
             "prefill": {
