@@ -544,6 +544,11 @@ sanitized summary rather than the raw tensors. Once correctness and replay are
 stable, rerun in a fresh process with only the profiler needed for the measured
 question.
 
+The exact Wall Qwen3.5 language source campaign has an independent CPU FP32
+anchor, prefix/decode A/B/A checks, per-layer localization, retained-Graph
+proof, and replay-plan source coverage. See
+[Wall Qwen3.5 language source integration validation](language_source_integration.md).
+
 ## What a release-quality model check still needs
 
 For a support claim, bind all results to the same source commit, Rhino Launch

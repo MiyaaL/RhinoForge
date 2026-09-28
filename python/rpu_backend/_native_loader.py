@@ -402,6 +402,9 @@ def load_cpp_extension(
 
     cpp_ext = types.ModuleType(f"{package_name}._cpp_ext")
     if extension is not None:
+        # The public facade is synthetic, so retain the exact shared object
+        # path that populated it for runtime provenance and diagnostics.
+        cpp_ext.__file__ = str(Path(path).resolve())
         # Python lives in the checkout for editable installs, while this exact
         # native file lives in site-packages. Keep provenance tied to the load.
         cpp_ext._native_extension_path = str(Path(path).resolve())
@@ -411,6 +414,13 @@ def load_cpp_extension(
                 "_source_action_enabled",
                 "_source_action_prefix_enabled",
                 "_source_embedding_enabled",
+                "_source_causal_cache_enabled",
+                "_source_lang_enabled",
+                "_source_lang_selection",
+                "_source_lang_selection_mask",
+                "_source_lang_selected",
+                "_source_lang_planar_available",
+                "_source_lang_compact_qkv_available",
             }:
                 setattr(cpp_ext, name, getattr(extension, name))
     if source_ops_identity is not None:

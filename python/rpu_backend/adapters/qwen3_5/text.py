@@ -332,6 +332,195 @@ def _replicate_kv_heads(w, nkv, head_dim, rep):
              .contiguous())
 
 
+_PLANAR_LANG_SOURCE_OPS = ("qkv", "qkv_zba", "compact_qkv", "gateup")
+
+
+def _selected_planar_lang_source_ops(rpu_backend):
+    """Return the immutable native planar selection before weight mutation."""
+    source_tokens = os.environ.get("RPU_SOURCE_OPS", "").split(",")
+    env_selected = "lang" in source_tokens
+    extension = getattr(rpu_backend, "_cpp_ext", None)
+    enabled_query = getattr(extension, "_source_lang_enabled", None)
+    selected_query = getattr(extension, "_source_lang_selected", None)
+    if not callable(enabled_query) or not callable(selected_query):
+        if env_selected:
+            raise RuntimeError(
+                "RPU_SOURCE_OPS=lang requires a rebuilt RhinoForge linked "
+                "with a language-source-capable rpu_ops SDK"
+            )
+        return frozenset()
+    if bool(enabled_query()) != env_selected:
+        raise RuntimeError(
+            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+        )
+    selected = frozenset(
+        name for name in _PLANAR_LANG_SOURCE_OPS if bool(selected_query(name))
+    )
+    if selected.intersection({"qkv", "qkv_zba", "gateup"}):
+        planar_query = getattr(extension, "_source_lang_planar_available", None)
+        if not callable(planar_query) or not bool(planar_query()):
+            raise RuntimeError(
+                "qkv,qkv_zba,gateup source selection requires a RhinoForge "
+                "build linked with the ABI-7 planar language GEMM SDK"
+            )
+    if "compact_qkv" in selected:
+        compact_query = getattr(
+            extension, "_source_lang_compact_qkv_available", None
+        )
+        if not callable(compact_query) or not bool(compact_query()):
+            raise RuntimeError(
+                "compact_qkv source selection requires a RhinoForge build "
+                "linked with the ABI-7 compact QKV and expansion SDK"
+            )
+    if "qkv" in selected and "compact_qkv" in selected:
+        raise RuntimeError("qkv and compact_qkv source selection are mutually exclusive")
+    return selected
+
+
+def _validate_wall_planar_lang_profile(tc, is_full):
+    """Deny nearby Qwen3.5 profiles before source-weight transformation."""
+    profile = (
+        len(is_full), int(tc.hidden_size), int(tc.intermediate_size),
+        int(tc.num_attention_heads), int(tc.num_key_value_heads),
+        int(tc.head_dim), int(tc.linear_num_value_heads),
+        int(tc.linear_num_key_heads), int(tc.linear_key_head_dim),
+        int(tc.linear_value_head_dim), int(tc.linear_conv_kernel_dim),
+    )
+    expected = (24, 2048, 6144, 8, 2, 256, 16, 16, 128, 128, 4)
+    expected_full = tuple((i + 1) % 4 == 0 for i in range(24))
+    if profile != expected or tuple(bool(x) for x in is_full) != expected_full:
+        raise UnsupportedModelError(
+            "Wall planar language source GEMMs require exactly "
+            "layers24/H2048/I6144/Q8/KV2/D256, GDN H16/Dk128/Dv128/K4 "
+            "with full-attention layers 3,7,11,15,19,23; got "
+            f"profile={profile}, full_layers="
+            f"{[i for i, value in enumerate(is_full) if value]}"
+        )
+
+
+def _assemble_corewise_source_weight(parts, local_widths, *, num_cores=8):
+    """Concatenate semantic projection blocks inside each core's N shard."""
+    import torch
+
+    if len(parts) != len(local_widths) or not parts:
+        raise ValueError("parts and local_widths must be non-empty and parallel")
+    hidden = int(parts[0].shape[1]) if parts[0].dim() == 2 else -1
+    shards = []
+    for index, (part, local_width) in enumerate(zip(parts, local_widths)):
+        if (
+            not isinstance(part, torch.Tensor)
+            or part.device.type != "cpu"
+            or part.dtype != torch.float16
+            or part.dim() != 2
+            or tuple(part.shape) != (num_cores * local_width, hidden)
+        ):
+            raise ValueError(
+                f"source part {index} must be CPU FP16 "
+                f"[{num_cores * local_width},{hidden}], got "
+                f"{getattr(part, 'shape', None)} on "
+                f"{getattr(getattr(part, 'device', None), 'type', None)}"
+            )
+        shards.append(part.detach().contiguous().view(num_cores, local_width, hidden))
+    return torch.cat(shards, dim=1).reshape(-1, hidden).contiguous()
+
+
+def _assemble_wall_full_qkv_weight(layer, *, nq=8, nkv=2, head_dim=256):
+    query, gate = split_q_gate(layer.self_attn.q_proj.weight.data, nq, head_dim)
+    kv_rep = 8 // nkv
+    key = _replicate_kv_heads(
+        layer.self_attn.k_proj.weight.data, nkv, head_dim, kv_rep)
+    value = _replicate_kv_heads(
+        layer.self_attn.v_proj.weight.data, nkv, head_dim, kv_rep)
+    return _assemble_corewise_source_weight(
+        (query, gate, key, value), (256, 256, 256, 256))
+
+
+def _assemble_wall_compact_qkv_weight(layer, *, nq=8, nkv=2, head_dim=256):
+    """Pack Q/Qgate and one 64-column K/V shard for each physical core."""
+    if nq != 8 or nkv != 2 or head_dim != 256:
+        raise ValueError("Wall compact QKV requires Q8/KV2/D256")
+    query, gate = split_q_gate(layer.self_attn.q_proj.weight.data, nq, head_dim)
+    # Checkpoint K/V rows are [head0(4x64), head1(4x64)]. Reshaping the
+    # untouched [2*256,H] tensor as [8,64,H] therefore maps core c to
+    # head=c//4 and slice=c%4, exactly as qkv_expand_kv_f16 expects.
+    key = layer.self_attn.k_proj.weight.data
+    value = layer.self_attn.v_proj.weight.data
+    return _assemble_corewise_source_weight(
+        (query, gate, key, value), (256, 256, 64, 64))
+
+
+def _assemble_wall_gdn_qkv_zba_weight(layer):
+    import torch
+
+    la = layer.linear_attn
+    qkv = la.in_proj_qkv.weight.data
+    z = la.in_proj_z.weight.data
+    b = la.in_proj_b.weight.data
+    a = la.in_proj_a.weight.data
+    hidden = int(qkv.shape[1]) if qkv.dim() == 2 else -1
+    if tuple(qkv.shape) != (6144, hidden) or tuple(z.shape) != (2048, hidden):
+        raise ValueError(
+            "Wall source QKV-ZBA requires qkv=[6144,H], z=[2048,H]"
+        )
+    if tuple(b.shape) != (16, hidden) or tuple(a.shape) != (16, hidden):
+        raise ValueError("Wall source QKV-ZBA requires b/a=[16,H]")
+    b_padded = torch.zeros((8, 16, hidden), dtype=torch.float16, device="cpu")
+    a_padded = torch.zeros_like(b_padded)
+    b_padded[:, :2, :] = b.detach().contiguous().view(8, 2, hidden)
+    a_padded[:, :2, :] = a.detach().contiguous().view(8, 2, hidden)
+    return _assemble_corewise_source_weight(
+        (
+            qkv[:2048], qkv[2048:4096], qkv[4096:6144], z,
+            b_padded.view(8 * 16, hidden),
+            a_padded.view(8 * 16, hidden),
+        ),
+        (256, 256, 256, 256, 16, 16),
+    )
+
+
+def _assemble_wall_gateup_weight(layer):
+    return _assemble_corewise_source_weight(
+        (layer.mlp.gate_proj.weight.data, layer.mlp.up_proj.weight.data),
+        (768, 768),
+    )
+
+
+def _prepare_wall_planar_lang_source_weights(
+    inner, is_full, selected, transform_linear_weight
+):
+    """Build ABI-7 source tensors from untouched CPU FP16 HF weights."""
+    import torch
+
+    source_qkv, source_qkv_zba, source_gateup = [], [], []
+    for index, layer in enumerate(inner.layers):
+        empty = torch.empty(0, dtype=torch.float16, device="cpu")
+        if ("qkv" in selected or "compact_qkv" in selected) and is_full[index]:
+            packed = (
+                _assemble_wall_compact_qkv_weight(layer)
+                if "compact_qkv" in selected
+                else _assemble_wall_full_qkv_weight(layer)
+            )
+            source_qkv.append(
+                transform_linear_weight(packed, 1, num_cores=8))
+        else:
+            source_qkv.append(empty)
+
+        if "qkv_zba" in selected and not is_full[index]:
+            packed = _assemble_wall_gdn_qkv_zba_weight(layer)
+            source_qkv_zba.append(
+                transform_linear_weight(packed, 1, num_cores=8))
+        else:
+            source_qkv_zba.append(empty)
+
+        if "gateup" in selected:
+            packed = _assemble_wall_gateup_weight(layer)
+            source_gateup.append(
+                transform_linear_weight(packed, 1, num_cores=8))
+        else:
+            source_gateup.append(empty)
+    return source_qkv, source_qkv_zba, source_gateup
+
+
 def _build_partial_mrope_cos_sin(head_dim, rotary_dim, rope_theta, max_seq,
                                  dtype=None, device="rpu"):
     """Build the [max_seq, rotary_dim/2] cos/sin tables for the `partial_mrope`
@@ -575,6 +764,7 @@ def _install_qwen3_5_text_for_rpu_impl(
     complete ``_rpu_qwen3_5`` namespace.
     """
     import torch
+    import rpu_backend as _rb
     from rpu_backend.runtime.weights import (
         convert_linear_weights_inplace, transform_linear_weight,
     )
@@ -615,6 +805,28 @@ def _install_qwen3_5_text_for_rpu_impl(
             "Qwen3.5 CPU-staged installation requires CPU FP16 source weights"
         )
     is_full = layer_types_to_is_full(config)
+    selected_planar_source = _selected_planar_lang_source_ops(_rb)
+    if is_adaptive:
+        # Action handles deliberately keep qkv/qkv_zba/gateup on the reference
+        # path even when the base-prefill handle in this process selects them.
+        selected_planar_source = frozenset()
+    if selected_planar_source:
+        if not cpu_stage_weights:
+            raise UnsupportedModelError(
+                "Wall planar language source GEMMs require "
+                "_cpu_stage_weights=True so packed weights are created from "
+                "the untouched CPU FP16 checkpoint before any swizzle"
+            )
+        if any(parameter.device.type != "cpu" for parameter in inner.parameters()):
+            raise UnsupportedModelError(
+                "Wall planar language source GEMMs require original CPU FP16 weights"
+            )
+        _validate_wall_planar_lang_profile(tc, is_full)
+        if not hasattr(torch.ops.rpu, "qwen3_5_set_source_lang_weights"):
+            raise RuntimeError(
+                "The loaded RhinoForge extension lacks "
+                "qwen3_5_set_source_lang_weights; rebuild it before installation"
+            )
     if not all(is_full):
         gdn_head_dims = (
             int(tc.linear_key_head_dim),
@@ -644,6 +856,19 @@ def _install_qwen3_5_text_for_rpu_impl(
     # ``NUM_CORES``. GDN keeps its own dimensions and runtime GQA expansion.
     kv_rep = NUM_CORES // nkv if (nkv < NUM_CORES and NUM_CORES % nkv == 0) else 1
     nkv_eff = nkv * kv_rep
+
+    # Build every selected source tensor while q/k/v, GDN projections, and
+    # gate/up are still the untouched CPU FP16 checkpoint layout. The generic
+    # conversion below is irreversible and owns separate reference tensors.
+    if selected_planar_source:
+        source_qkv, source_qkv_zba, source_gateup = (
+            _prepare_wall_planar_lang_source_weights(
+                inner, is_full, selected_planar_source,
+                transform_linear_weight,
+            )
+        )
+    else:
+        source_qkv = source_qkv_zba = source_gateup = []
 
     # Swizzle every Linear except q/k/v_proj (split / replicated manually below) and
     # lm_head. lm_head is tied to embed_tokens.weight (tie_word_embeddings=True);
@@ -821,6 +1046,7 @@ def _install_qwen3_5_text_for_rpu_impl(
             q, k, v, o, qn, kn, ag, inrm, postrm, g, u, d,
             g_z, g_out, g_alog, g_dt, g_nrm,
             g_q, g_k, g_v, g_cq, g_ck, g_cv, g_b_bg, g_a_bg,
+            source_qkv, source_qkv_zba, source_gateup,
         ):
             for index, weight in enumerate(weights):
                 if weight.numel() and weight.device.type != "rpu":
@@ -860,6 +1086,9 @@ def _install_qwen3_5_text_for_rpu_impl(
             g_z, g_out, g_alog, g_dt, g_nrm,
             gdn_nvh, gdn_dk, gdn_dv, gdn_conv_dim, gdn_conv_kernel,
             g_q, g_k, g_v, g_cq, g_ck, g_cv, g_b_bg, g_a_bg)
+        if selected_planar_source:
+            torch.ops.rpu.qwen3_5_set_source_lang_weights(
+                handle, source_qkv, source_qkv_zba, source_gateup)
         torch.ops.rpu.qwen3_5_set_chunk_size_cap(handle, chunk_size_cap)
         torch.ops.rpu.qwen3_5_set_prefill_chunk_size(
             handle, exact_chunk_size
@@ -1075,7 +1304,9 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
             if debug_export:
                 debug_cache = getattr(st, "prefill_debug_graph_cache", None)
                 if debug_cache is None:
-                    debug_cache = _rb.graph.GraphCache(max_entries=1)
+                    debug_cache = _rb.graph.GraphCache(
+                        max_entries=1, require_single_segment=True
+                    )
                     st.prefill_debug_graph_cache = debug_cache
                     st.prefill_debug_graph_sig = None
                 active_cache = debug_cache
@@ -1166,4 +1397,9 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
     cache.update_position(real_len)
     if real_len != seq_len:
         out = out[:, :real_len]
-    return out
+    # The native Graph path writes into a shape-keyed stable buffer.  The
+    # capture scope has ended above, so snapshot the logical result now: doing
+    # this inside ``with ctx`` would copy stale data before Graph ``end()`` has
+    # submitted the recorded work, while returning the stable buffer would let
+    # a later same-shape forward overwrite an output retained by the caller.
+    return out.clone()

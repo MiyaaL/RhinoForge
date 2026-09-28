@@ -19,8 +19,9 @@ numerical conclusions and kernel identities are not automatically transferable
 to ABI 6. Re-run every numerical, hard-semantic and retained-Graph gate against
 the exact ABI 6 library before making a current support or performance claim.
 
-The Wall shell runner now defaults to `RPU_SOURCE_OPS=1`, selecting Vision and
-Action together (Action requires ABI 10); `0` uses reference kernels. Direct
+The Wall shell runner now defaults to `RPU_SOURCE_OPS=1`, selecting Vision,
+Language Prefill and Action together (Language and Action require ABI 10);
+`0` uses reference kernels. Direct
 component diagnostics retain the named selectors above. The combined switch
 removes the former selector exclusion; it does not transfer the historical
 component evidence to a full-policy numerical or lifecycle claim.
@@ -107,9 +108,9 @@ cmake -S . -B /tmp/rhinoforge-build -G Ninja \
 cmake --build /tmp/rhinoforge-build -j16
 ```
 
-The built `librpu_ops.so` must advertise `librpu_ops.so.6`. The installed CMake
-package exports `rpu_ops_ABI_VERSION=6`, which RhinoForge uses to generate its
-package identity sidecar.
+The built `librpu_ops.so` must advertise the SONAME selected by the installed
+CMake package's `rpu_ops_ABI_VERSION`. RhinoForge feature-probes the required
+Vision entries and uses that ABI value to generate its package identity sidecar.
 
 ## Reproduce component validation
 
@@ -121,17 +122,18 @@ RPU_SOURCE_OPS= python tests/vision_source_integration_validation.py gold \
 ```
 
 Run source validation and layer capture in separate fresh processes with the
-ABI 6 SDK and exact selector:
+same feature-compatible SDK used to build RhinoForge and the exact selector.
+Replace `<abi>` with the installed package's `rpu_ops_ABI_VERSION`:
 
 ```bash
 RPU_SOURCE_OPS=vision \
-RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.6 \
+RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.<abi> \
 python tests/vision_source_integration_validation.py validate \
   --gold /private/path/vision-gold --threads 8 \
   --output /private/path/vision-validate
 
 RPU_SOURCE_OPS=vision \
-RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.6 \
+RPU_OPS_LIBRARY=/tmp/rpu-ops-install/lib/librpu_ops.so.<abi> \
 python tests/vision_source_integration_validation.py layers \
   --gold /private/path/vision-gold --threads 8 \
   --output /private/path/vision-layers

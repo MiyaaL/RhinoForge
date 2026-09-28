@@ -1374,6 +1374,9 @@ public:
     }
     GraphKernelRegisterWriter stage_kernel_ddr_registers(
         KernelId id, std::vector<GraphDdrRegisterOperandSpec> operands);
+    GraphKernelRegisterWriter stage_kernel_ddr_registers(
+        const std::string& name,
+        std::vector<GraphDdrRegisterOperandSpec> operands);
     void stage_kernel_no_ddr(KernelId id, GraphKernelNoDdrProof proof);
     void stage_kernel_no_ddr(const std::string& name,
                              GraphKernelNoDdrProof proof);

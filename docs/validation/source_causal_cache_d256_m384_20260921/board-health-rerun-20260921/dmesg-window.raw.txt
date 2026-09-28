@@ -1,0 +1,3 @@
+2026-09-21T17:56:23,306191+08:00 rpu_open, current process info:
+2026-09-21T17:56:23,306199+08:00  - tgid in this namespace: 1405489
+2026-09-21T17:56:23,306202+08:00  - Global tgid (current->tgid): 1405489

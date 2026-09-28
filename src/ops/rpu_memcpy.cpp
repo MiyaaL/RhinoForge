@@ -1055,6 +1055,31 @@ void rpu_launch_spm_copy_ddr_dma(
         num_elements);
 }
 
+void rpu_launch_spm_copy_ddr_dma_fenced(uint32_t spm_addr_unified,
+                                        c10::Half* ddr_ptr,
+                                        int64_t num_elements,
+                                        int num_streams) {
+    TORCH_CHECK(graph_dma::active(),
+                "spm_copy_ddr_dma_fenced requires an active Graph capture");
+    TORCH_CHECK(num_streams >= 1 && num_streams <= 8,
+                "spm_copy_ddr_dma_fenced: num_streams must be 1..8, got ",
+                num_streams);
+
+    // Join all preceding peer-stream work onto stream 0 before the diagnostic
+    // channel-0 DDR write.  Queue_t::add_barrier(self, target) means that
+    // `self` waits for `target`, so this direction is intentionally the reverse
+    // of a DDR-broadcast burst's entry fence.
+    for (int channel = 1; channel < num_streams; ++channel)
+        graph_dma::emit_barrier(0, static_cast<uint8_t>(channel * 2));
+
+    rpu_launch_spm_copy_ddr_dma(spm_addr_unified, ddr_ptr, num_elements);
+
+    // Release every peer only after stream 0 has completed the DMA.  This keeps
+    // the tap from overlapping the next multi-core kernel in the same Graph.
+    for (int channel = 1; channel < num_streams; ++channel)
+        graph_dma::emit_barrier(static_cast<uint8_t>(channel * 2), 0);
+}
+
 void rpu_launch_spm_copy_ddr_dma_mutable(uint32_t        spm_addr_unified,
                                           const uint64_t* live_dst_base,
                                           int64_t         dst_offset_bytes,

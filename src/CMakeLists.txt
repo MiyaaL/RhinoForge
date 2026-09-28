@@ -165,6 +165,10 @@ if(TARGET rpu_ops::rpu_ops)
     unset(RPU_OPS_HAS_ACTION_PREFIX_ABI6 CACHE)
     unset(RPU_OPS_HAS_ACTION_ABI10 CACHE)
     unset(RPU_OPS_HAS_EMBEDDING_ABI6 CACHE)
+    unset(RPU_OPS_HAS_CAUSAL_CACHE_FEATURES CACHE)
+    unset(RPU_OPS_HAS_LANG_FEATURES CACHE)
+    unset(RPU_OPS_HAS_LANG_PLANAR_GEMM CACHE)
+    unset(RPU_OPS_HAS_LANG_COMPACT_QKV CACHE)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/attention_abi.hpp>
 #include <rpu_ops/vision_projection.hpp>
@@ -198,6 +202,61 @@ int main() {
   auto plan = rpu_ops::abi::gather_embedding_f16(args);
   return plan.entry == rpu_ops::abi::Entry::GatherEmbeddingF16 ? 0 : 1;
 }" RPU_OPS_HAS_EMBEDDING_ABI6)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+#include <rpu_ops/causal_attention_abi.hpp>
+int main() {
+  const auto plan = rpu_ops::abi::causal_cache_insert(
+      {0, 384, 0, 0x100000, false});
+  return plan.register_count == 6 && plan.cores == 8 ? 0 : 1;
+}" RPU_OPS_HAS_CAUSAL_CACHE_FEATURES)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+#include <rpu_ops/causal_attention_abi.hpp>
+#include <rpu_ops/conv_abi.hpp>
+int main() {
+  using rpu_ops::abi::Entry;
+  const Entry entries[] = {
+      Entry::RMSNormF16, Entry::LangQkv, Entry::LangQkvZba,
+      Entry::TpQkvCompactF16, Entry::QkvExpandKvF16, Entry::LangGateUp,
+      Entry::LangO, Entry::LangDown, Entry::CausalDepthwiseConvPrefill,
+      Entry::CausalDepthwiseConvStep, Entry::CumsumFp16,
+      Entry::UnitTrilInvFp16, Entry::BmmFp16Spm,
+      Entry::BmmFp16SpmColCol128, Entry::BmmFp16SpmRowRow64,
+      Entry::BmmFp16SpmRowCol64K64, Entry::BmmFp16SpmRowCol64K128,
+      Entry::AllReduceResidual, Entry::Fill, Entry::Rope,
+      Entry::KcacheInsertD256, Entry::VcacheInsertD256,
+      Entry::CausalSdpaD256, Entry::CausalSdpaPrefixSpmD256,
+      Entry::VcacheInsertStagedD256, Entry::SiluMulFp16};
+  auto conv = &rpu_ops::abi::causal_depthwise_conv1d_prefill;
+  auto cache = &rpu_ops::abi::causal_cache_insert;
+  auto rope = &rpu_ops::abi::partial_rope_tp8;
+  auto staged = &rpu_ops::abi::causal_value_cache_insert_staged;
+  auto resident = &rpu_ops::abi::causal_sdpa_prefix_spm;
+  return rpu_ops::abi::name(entries[0]) && conv && cache && rope && staged &&
+         resident ? 0 : 1;
+}" RPU_OPS_HAS_LANG_FEATURES)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+#include <array>
+int main() {
+  rpu_ops::abi::LangGemmArgs args{};
+  args.entry = rpu_ops::abi::Entry::LangQkv;
+  args.dst = {0x200000, 0x230000, 0x260000, 0x290000, 0, 0};
+  args.src = 0;
+  args.rows = 64;
+  args.weight_ddr_bytes = 0x100000;
+  const auto plan = rpu_ops::abi::lang_gemm(args);
+  return plan.register_count == 13 && plan.cores == 8 ? 0 : 1;
+}" RPU_OPS_HAS_LANG_PLANAR_GEMM)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+int main() {
+  const auto compact = rpu_ops::abi::lang_gemm({
+      rpu_ops::abi::Entry::TpQkvCompactF16,
+      {0x200000, 0, 0, 0, 0, 0}, 0, 64, 0x100000});
+  const auto expanded = rpu_ops::abi::qkv_expand_kv(
+      {0x300000, 0x200000, 64});
+  return compact.cores == 8 && compact.grid[0] == 20 &&
+                 expanded.cores == 8 && expanded.grid[0] == 4
+             ? 0 : 1;
+}" RPU_OPS_HAS_LANG_COMPACT_QKV)
     cmake_pop_check_state()
     if(RPU_OPS_HAS_VISION_ABI6)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_VISION=1)
@@ -211,6 +270,21 @@ int main() {
     if(RPU_OPS_HAS_EMBEDDING_ABI6)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_EMBEDDING=1)
     endif()
+    if(RPU_OPS_HAS_CAUSAL_CACHE_FEATURES)
+        target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_CAUSAL_CACHE=1)
+    endif()
+    if(RPU_OPS_HAS_LANG_FEATURES)
+        target_compile_definitions(rpu_backend PRIVATE
+            RPU_HAS_SOURCE_LANG=1 RPU_OPS_HAS_RMSNORM=1)
+    endif()
+    if(RPU_OPS_HAS_LANG_PLANAR_GEMM)
+        target_compile_definitions(rpu_backend PRIVATE
+            RPU_HAS_SOURCE_LANG_PLANAR=1)
+    endif()
+    if(RPU_OPS_HAS_LANG_COMPACT_QKV)
+        target_compile_definitions(rpu_backend PRIVATE
+            RPU_HAS_SOURCE_LANG_COMPACT_QKV=1)
+    endif()
 endif()
 option(RPU_BUILD_SOURCE_OPS_GRAPH_TEST "Include the board-only source-library Graph test hook" OFF)
 if(RPU_BUILD_SOURCE_OPS_GRAPH_TEST)
@@ -219,6 +293,8 @@ if(RPU_BUILD_SOURCE_OPS_GRAPH_TEST)
     endif()
     target_sources(rpu_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/source_ops_graph_smoke.cpp")
     target_sources(rpu_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/source_rmsnorm_graph_smoke.cpp")
+    target_sources(rpu_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/source_causal_cache_graph_smoke.cpp")
+    target_sources(rpu_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/source_allreduce_graph_smoke.cpp")
     target_sources(rpu_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/source_action_prefix_graph_smoke.cpp")
 endif()
 target_include_directories(rpu_backend PRIVATE

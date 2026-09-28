@@ -1250,6 +1250,11 @@ void rpu_qwen3_5_set_weights(
     at::TensorList gdn_q_list, at::TensorList gdn_k_list, at::TensorList gdn_v_list,
     at::TensorList gdn_cq_list, at::TensorList gdn_ck_list, at::TensorList gdn_cv_list,
     at::TensorList gdn_b_bg_list, at::TensorList gdn_a_bg_list);
+void rpu_qwen3_5_set_source_lang_weights(
+    int64_t handle,
+    at::TensorList source_qkv_list,
+    at::TensorList source_qkv_zba_list,
+    at::TensorList source_gateup_list);
 void rpu_qwen3_5_set_prefill_rope(int64_t handle, const at::Tensor& cos, const at::Tensor& sin);
 void rpu_qwen3_5_set_wall_action_prefix_bucket(
     int64_t handle, int64_t prefix_len, int64_t bucket_len);
@@ -2766,6 +2771,16 @@ void rpu_launch_spm_copy_ddr_dma(
     const at::Tensor& ddr_tensor,
     int64_t           dst_offset_elements,
     int64_t           num_elements);
+
+// Diagnostic core-0 SPM → DDR capture bracketed by a full multi-stream fence.
+// Use this only for taps inserted between multi-core Graph kernels.  Stream 0
+// first joins every peer stream, performs the channel-0 DMA, then releases the
+// peers so later multi-core work cannot overlap the DDR write.
+void rpu_launch_spm_copy_ddr_dma_fenced(
+    uint32_t   spm_addr_unified,
+    c10::Half* ddr_ptr,
+    int64_t    num_elements,
+    int        num_streams = 8);
 
 // FMB-only schema-v12 canonical Graph wrappers.  Physical peers and byte
 // ranges are derived by FusedModelBase from a current-callback opaque member

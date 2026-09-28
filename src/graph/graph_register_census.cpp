@@ -1131,6 +1131,98 @@ GraphKernelRegisterWriter RpuKernelGraph::stage_kernel_ddr_registers(
     return GraphKernelRegisterWriter(this, ticket, std::move(pairs));
 }
 
+GraphKernelRegisterWriter RpuKernelGraph::stage_kernel_ddr_registers(
+        const std::string& name,
+        std::vector<GraphDdrRegisterOperandSpec> operands) {
+    if (!kernel_register_census_active_) {
+        TORCH_CHECK(!has_kernel_register_census_nodes_,
+                    "typed dynamic DDR-register launcher ran without the "
+                    "required census guard");
+        std::vector<GraphKernelRegisterWriter::RegisterPair> pairs;
+        pairs.reserve(operands.size());
+        for (const auto& operand : operands) {
+            const auto occurrence = snapshot_operand(operand);
+            pairs.push_back(GraphKernelRegisterWriter::RegisterPair{
+                occurrence.abi.reg_lo,
+                occurrence.abi.reg_hi,
+                static_cast<uint32_t>(occurrence.dev_addr >> 8)});
+        }
+        return GraphKernelRegisterWriter(nullptr, 0, std::move(pairs));
+    }
+
+    TORCH_CHECK(!kernel_register_census_poisoned_ &&
+                    !kernel_register_census_complete_ &&
+                    !pending_kernel_register_census_.has_value(),
+                "typed dynamic DDR-register stage overlaps a "
+                "pending/completed census kernel");
+    const auto& rule = kernel_register_rule_for(name);
+    TORCH_CHECK(rule.kind == GraphKernelRegisterRuleKind::TypedDdr &&
+                    rule.operands.size() == operands.size(),
+                "typed dynamic DDR-register stage does not match policy "
+                "rule kind/arity");
+    for (size_t i = 0; i < operands.size(); ++i) {
+        TORCH_CHECK(rule.operands[i] == operands[i].abi,
+                    "typed dynamic DDR-register operand ABI/order "
+                    "mismatches policy");
+    }
+    const size_t rule_index = static_cast<size_t>(
+        &rule - kernel_register_census_policy_.rules.data());
+    const GraphKernelRegisterCensus* built_census = nullptr;
+    if (state_ == State::REPLAYING) {
+        TORCH_CHECK(cursor_ < nodes_.size() &&
+                        nodes_[cursor_].kind == GraphNodeKind::Kernel,
+                    "typed dynamic DDR-register stage expected the next "
+                    "replay node to be Kernel at cursor ", cursor_);
+        const auto& node = nodes_[cursor_].as_kernel();
+        TORCH_CHECK(!node.kernel_id.has_value() && node.kernel_name == name &&
+                        node.register_census.has_value(),
+                    "typed dynamic DDR-register stage replay "
+                    "kernel/census mismatch");
+        built_census = &*node.register_census;
+        TORCH_CHECK(
+            built_census->kind == GraphKernelRegisterCensus::Kind::TypedDdr &&
+                built_census->policy_rule_index == rule_index &&
+                built_census->operands.size() == operands.size(),
+            "typed dynamic DDR-register stage replay census shape mismatch");
+        for (size_t i = 0; i < operands.size(); ++i) {
+            TORCH_CHECK(built_census->operands[i].abi == operands[i].abi,
+                        "typed dynamic DDR-register replay ABI/order drift");
+        }
+    }
+
+    std::vector<GraphDdrRegisterOccurrence> occurrences;
+    std::vector<GraphKernelRegisterWriter::RegisterPair> pairs;
+    occurrences.reserve(operands.size());
+    pairs.reserve(operands.size());
+    for (const auto& operand : operands) {
+        auto occurrence = snapshot_operand(operand);
+        pairs.push_back(GraphKernelRegisterWriter::RegisterPair{
+            occurrence.abi.reg_lo,
+            occurrence.abi.reg_hi,
+            static_cast<uint32_t>(occurrence.dev_addr >> 8)});
+        occurrences.push_back(std::move(occurrence));
+    }
+    if (built_census != nullptr) {
+        for (size_t i = 0; i < built_census->operands.size(); ++i) {
+            check_same_occurrence(built_census->operands[i], occurrences[i],
+                                  "typed dynamic DDR-register REPLAY");
+        }
+    }
+    PendingKernelRegisterCensus pending;
+    pending.kernel_name = name;
+    pending.census.kind = GraphKernelRegisterCensus::Kind::TypedDdr;
+    pending.census.policy_rule_index = rule_index;
+    pending.census.operands = std::move(occurrences);
+    pending.writer_ticket = ++next_kernel_register_writer_ticket_;
+    pending.writer_required = true;
+    pending.expected_pairs = pairs;
+    if (built_census != nullptr) pending.replay_node_idx = cursor_;
+
+    const uint64_t ticket = pending.writer_ticket;
+    pending_kernel_register_census_.emplace(std::move(pending));
+    return GraphKernelRegisterWriter(this, ticket, std::move(pairs));
+}
+
 void RpuKernelGraph::stage_kernel_no_ddr(
         KernelId id, GraphKernelNoDdrProof proof) {
     if (!kernel_register_census_active_) {

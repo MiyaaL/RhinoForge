@@ -30,12 +30,34 @@ Validate parameter/address units and fallback geometry before board runs;
 record standalone Launch-batch results separately from Graph BUILD/REPLAY and
 model quality. [Source-library boundary](concepts/launch-runtime.md).
 For the Wall open-loop shell runner, use only `RPU_SOURCE_OPS=0/1` (default
-`1`): enable source kernels for Vision and Action together, including Action
-Prefix, or use reference kernels throughout. Prefill/embedding stay reference.
+`1`): enable source kernels for Vision, Language Prefill and Action together,
+including Action Prefix, or use reference kernels throughout. Embedding stays
+reference.
 Keep this selection independent of `WALL_QWEN35_OPT` and test both switches,
 caller precedence across environment activation, sudo forwarding, native
 process freezing, and receipt consistency. Generic imports default to reference;
 legacy named selectors remain available only through direct diagnostic tools.
+For Wall GDN language layout migration, audit retained Graph kernel counts by
+physical prefix bucket: the `slice` source path replaces eight per-core
+last-axis launches with one TP8 launch, and `transpose` covers only the
+`[64,2,1/128]` and `[2,64,128]` local-SPM layouts. Keep Decode and other
+release paths explicit until their own source profiles pass independent FP32
+and Graph gates. For generic binary SPM calls, set a scoped language Graph
+build flag; a process-wide `lang` selector alone would also affect Vision and
+Action callers of the same launcher. Prove source nodes are present and the
+release `binary_sameshape` name is absent in both Prefill and Decode.
+For GDN scalar multiplications, bind the exact FP16 -1 and 1/sqrt(128)
+constants through the source ABI and require the release `binary_scalar`
+name to disappear in both stages.
+For Decode RMSNorm, admit only the measured rows 1/2 and C128/C256/C2048
+source profiles; require all 79 `llama_rms_norm` Decode nodes to disappear
+and check independent FP32 accuracy and repeated Graph replay before promotion.
+For GDN broadcast binaries, derive exact per-bucket counts from the chunked
+delta-rule topology: rows of 2 or up to 256 columns run one row per thread,
+while [HN,4096] masks and the [2,16384] state decay run 4096-element tiles.
+Require every release `binary_Nx1_NxC`, `binary_1xC_NxC` and
+`binary_Bx1xC_BxNxC` variant, and the release `l2norm`, to disappear in both
+stages when `bcast` and `l2norm` are selected.
 For the complete Wall Vision component diagnostic, select `RPU_SOURCE_OPS=vision`
 before import and verify ABI 6 before weight conversion. Use an empty selector for the
 Reference Vision arm so the component comparison changes only Vision.

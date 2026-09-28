@@ -5,7 +5,12 @@
 
 #include "rpu_ops.h"
 #include "rpu_spm_allocator.h" // for SPM_ALLOC (bx1xc isolated test)
+#ifdef RPU_HAS_SOURCE_LANG
+#include "rpu_source_ops.h"
+#include <rpu_ops/kernel_abi.hpp>
+#endif
 #include <c10/util/Half.h>
+#include <limits>
 #include <stdlib.h> // for uint16_t, setenv, unsetenv
 #include <string.h> // for memcpy
 #include <string>   // for string
@@ -1561,6 +1566,41 @@ void rpu_launch_eltwise_binary_spm_kernel(
     c10::Half alpha,                   // Scale factor for B (used in add/sub: out = A + alpha*B)
     int num_cores)                     // number of cores
 {
+#ifdef RPU_HAS_SOURCE_LANG
+  const auto& source = rpu_source_ops::configuration();
+  if (rpu_source_ops::language_graph_build_active && source.lang &&
+      source.lang_ops.selected(rpu_source_ops::LangOp::Binary)) {
+    TORCH_CHECK(num_cores == 8 && num_elements > 0 &&
+                    num_elements <= std::numeric_limits<std::uint32_t>::max() &&
+                    alpha.x == 0x3c00,
+                "selected Wall language binary requires TP8, alpha=1, "
+                "and a positive local-SPM element count");
+    rpu_ops::abi::LangBinaryOp operation;
+    switch (op_type) {
+      case ValuOpType::ADD: operation = rpu_ops::abi::LangBinaryOp::Add; break;
+      case ValuOpType::SUB: operation = rpu_ops::abi::LangBinaryOp::Sub; break;
+      case ValuOpType::MUL: operation = rpu_ops::abi::LangBinaryOp::Mul; break;
+      case ValuOpType::MAX: operation = rpu_ops::abi::LangBinaryOp::Max; break;
+      default: TORCH_CHECK(false, "selected Wall language binary op unsupported");
+    }
+    const auto plan = rpu_ops::abi::lang_binary_f16({
+        rpu_ops::abi::local_spm_offset(output_spm_addr),
+        rpu_ops::abi::local_spm_offset(a_spm_addr),
+        rpu_ops::abi::local_spm_offset(b_spm_addr),
+        static_cast<std::uint32_t>(num_elements), operation});
+    auto* source_kernel = GET_KERNEL(rpu_ops::abi::name(plan.entry));
+    TORCH_CHECK(source_kernel != nullptr,
+                "selected Wall language binary program is unavailable");
+    TORCH_CHECK(rpu_ops::abi::apply(*source_kernel, plan) == 0,
+                "selected Wall language binary ABI application failed");
+    auto* source_queue = GET_QUEUE(8);
+    source_queue->set_broadcast_mode(true);
+    source_queue->enqueu_kernel(*source_kernel,
+        {plan.grid[0], plan.grid[1], plan.grid[2]},
+        {0, 1, 2, 3, 4, 5, 6, 7});
+    return;
+  }
+#endif
   size_t dwidth = sizeof(c10::Half);
   size_t n = num_elements;
   size_t normal_blk_n = 100 * 256;
@@ -1629,6 +1669,31 @@ void rpu_launch_eltwise_binary_scalar_spm_kernel(
     int64_t num_elements,              // Total elements per core
     ValuOpType op_type, int num_cores)
 {
+#ifdef RPU_HAS_SOURCE_LANG
+  const auto& source = rpu_source_ops::configuration();
+  if (rpu_source_ops::language_graph_build_active && source.lang &&
+      source.lang_ops.selected(rpu_source_ops::LangOp::Scalar)) {
+    TORCH_CHECK(num_cores == 8 && num_elements > 0 &&
+                    num_elements <= std::numeric_limits<std::uint32_t>::max() &&
+                    op_type == ValuOpType::MUL,
+                "selected Wall language scalar requires TP8 FP16 multiplication");
+    const auto plan = rpu_ops::abi::lang_scalar_mul_f16({
+        rpu_ops::abi::local_spm_offset(output_spm_addr),
+        rpu_ops::abi::local_spm_offset(a_spm_addr),
+        static_cast<std::uint32_t>(num_elements), scalar_val.x});
+    auto* source_kernel = GET_KERNEL(rpu_ops::abi::name(plan.entry));
+    TORCH_CHECK(source_kernel != nullptr,
+                "selected Wall language scalar program is unavailable");
+    TORCH_CHECK(rpu_ops::abi::apply(*source_kernel, plan) == 0,
+                "selected Wall language scalar ABI application failed");
+    auto* source_queue = GET_QUEUE(8);
+    source_queue->set_broadcast_mode(true);
+    source_queue->enqueu_kernel(*source_kernel,
+        {plan.grid[0], plan.grid[1], plan.grid[2]},
+        {0, 1, 2, 3, 4, 5, 6, 7});
+    return;
+  }
+#endif
   TORCH_CHECK(num_cores >= 1 && num_cores <= NUM_CORES_BINARY,
               "scalar spm: num_cores must be in [1,8]");
   std::vector<uint8_t> core_list;
@@ -1681,6 +1746,53 @@ void rpu_launch_eltwise_binary_scalar_spm_kernel(
                     core_list);
 }
 
+#ifdef RPU_HAS_SOURCE_LANG
+// Selected Wall language Graph broadcast binaries. Returns false when the
+// candidate is not selected for this Graph build; a selected call outside the
+// source ABI fails closed instead of silently keeping the release program.
+static bool launch_selected_lang_bcast(
+    uint32_t a_spm_addr, uint32_t x_spm_addr, uint32_t output_spm_addr,
+    int64_t rows, int64_t cols, int64_t group_rows,
+    rpu_ops::abi::LangBcastMode mode, c10::Half alpha, ValuOpType op_type,
+    bool x_first, int num_cores) {
+  const auto& source = rpu_source_ops::configuration();
+  if (!(rpu_source_ops::language_graph_build_active && source.lang &&
+        source.lang_ops.selected(rpu_source_ops::LangOp::Bcast))) {
+    return false;
+  }
+  TORCH_CHECK(num_cores == 8 && alpha.x == 0x3c00 && rows > 0 &&
+                  rows <= std::numeric_limits<std::uint16_t>::max() &&
+                  cols > 0 &&
+                  cols <= std::numeric_limits<std::uint16_t>::max(),
+              "selected Wall language broadcast requires TP8, alpha=1 and "
+              "a bounded local-SPM shape, got rows=", rows, " cols=", cols);
+  rpu_ops::abi::LangBcastOp operation;
+  switch (op_type) {
+    case ValuOpType::ADD: operation = rpu_ops::abi::LangBcastOp::Add; break;
+    case ValuOpType::SUB: operation = rpu_ops::abi::LangBcastOp::Sub; break;
+    case ValuOpType::MUL: operation = rpu_ops::abi::LangBcastOp::Mul; break;
+    default: TORCH_CHECK(false, "selected Wall language broadcast op unsupported");
+  }
+  const auto plan = rpu_ops::abi::lang_bcast_f16({
+      rpu_ops::abi::local_spm_offset(output_spm_addr),
+      rpu_ops::abi::local_spm_offset(x_spm_addr),
+      rpu_ops::abi::local_spm_offset(a_spm_addr),
+      static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(cols),
+      static_cast<std::uint32_t>(group_rows), mode, operation, x_first});
+  auto* source_kernel = GET_KERNEL(rpu_ops::abi::name(plan.entry));
+  TORCH_CHECK(source_kernel != nullptr,
+              "selected Wall language broadcast program is unavailable");
+  TORCH_CHECK(rpu_ops::abi::apply(*source_kernel, plan) == 0,
+              "selected Wall language broadcast ABI application failed");
+  auto* source_queue = GET_QUEUE(8);
+  source_queue->set_broadcast_mode(true);
+  source_queue->enqueu_kernel(*source_kernel,
+      {plan.grid[0], plan.grid[1], plan.grid[2]},
+      {0, 1, 2, 3, 4, 5, 6, 7});
+  return true;
+}
+#endif
+
 // ==================== Nx1_NxC SPM Kernel ====================
 // input_a is (N, 1), input_b is (N, C), output is (N, C)
 // When is_bopa=false: computes A op B (small op large)
@@ -1700,6 +1812,13 @@ void rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(
   TORCH_CHECK(num_cores >= 1 && num_cores <= NUM_CORES_BINARY,
               "Nx1_NxC spm: num_cores must be in [1,", NUM_CORES_BINARY,
               "], got ", num_cores);
+#ifdef RPU_HAS_SOURCE_LANG
+  if (launch_selected_lang_bcast(a_spm_addr, b_spm_addr, output_spm_addr,
+                                 n, c, 0, rpu_ops::abi::LangBcastMode::Row,
+                                 alpha_f, op_type, is_bopa, num_cores)) {
+    return;
+  }
+#endif
   std::vector<uint8_t> core_list;
   for (int i = 0; i < num_cores; ++i) core_list.push_back((uint8_t)i);
   // ---- V2 tile-based path (C not v16-aligned, or C>1024, or N>8192) ----
@@ -1890,6 +2009,13 @@ void rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(
 {
   TORCH_CHECK(num_cores >= 1 && num_cores <= NUM_CORES_BINARY,
               "1xC_NxC spm: num_cores must be in [1,8]");
+#ifdef RPU_HAS_SOURCE_LANG
+  if (launch_selected_lang_bcast(a_spm_addr, b_spm_addr, output_spm_addr,
+                                 n, c, 0, rpu_ops::abi::LangBcastMode::Col,
+                                 alpha_f, op_type, is_bopa, num_cores)) {
+    return;
+  }
+#endif
   std::vector<uint8_t> core_list;
   for (int i = 0; i < num_cores; ++i) core_list.push_back(i);
   // ---- V2 tile-based path (C not v16-aligned, or C>1024, or N>8192) ----
@@ -2084,6 +2210,14 @@ void rpu_launch_eltwise_binary_Bx1xC_BxNxC_spm_kernel(
     int64_t bsz, int64_t n, int64_t c,
     c10::Half alpha_f, ValuOpType op_type, bool is_bopa)
 {
+#ifdef RPU_HAS_SOURCE_LANG
+  if (launch_selected_lang_bcast(a_spm_addr, b_spm_addr, output_spm_addr,
+                                 bsz * n, c, n,
+                                 rpu_ops::abi::LangBcastMode::GroupCol,
+                                 alpha_f, op_type, is_bopa, 8)) {
+    return;
+  }
+#endif
   // tile_method: tileN valid when c<=1024, tileC valid when n<=1024.
   const bool use_tileN = (c <= 1024);
   TORCH_CHECK(use_tileN || n <= 1024,

@@ -1,0 +1,11 @@
+RpuInit 177: Rpu api version: 2026-03-27 06:33:52, EA_R1SDK_2026_03C-cf33df86
+[KernelCache] Initializing kernel cache...
+[KernelCache] autotile: loaded 42/42 tiled linear variants from /tmp/rpu-cache-graph-20260921/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref
+[KernelCache] Loaded 200 kernels in 1338.64ms
+[KernelCache] Populated fast cache with 159 kernel pointers
+2026-09-21 17:21:37.468487 [INFO ] batch buffer limits: kd=8MB instr=64MB allocation=lazy-tiered idle_pool=2 reserve_slots=4 max_entries=65536
+[GRAPH-INSTR] BUILD source_causal_cache_d256_m384 build#1: segments=1 nodes=2 kernels=2 fresh_queue=1/1
+[GRAPH-INSTR] REPLAY source_causal_cache_d256_m384 FIRST hit: segments=1 kernels=2
+PASS: source D256/M384 K/V cache, one BUILD + 20 REPLAY, fixed addresses, A/B/A full-cache bits, SPM/DDR guards
+heap name: hx_mem_high_reserve, close fd: 13
+2026-09-21 17:21:39.752058 [WARN ] Deinit

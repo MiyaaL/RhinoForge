@@ -66,6 +66,15 @@ public:
         at::TensorList gdn_ck_list, at::TensorList gdn_cv_list,
         at::TensorList gdn_b_bg_list, at::TensorList gdn_a_bg_list);
 
+    // Optional ABI-7 source weights. Lists remain parallel to
+    // layer_is_full: full layers own source_qkv, GDN layers own
+    // source_qkv_zba, and every layer owns source_gateup when selected.
+    // Keeping this separate preserves the stable set_weights schema.
+    void set_source_lang_weights(
+        at::TensorList source_qkv_list,
+        at::TensorList source_qkv_zba_list,
+        at::TensorList source_gateup_list);
+
     // Per-forward entry. gdn_states / conv_states are parallel-indexed (full
     // slots empty). Stashed for the GDN seam, then run_all_layers.
     at::Tensor forward(
@@ -168,6 +177,9 @@ private:
     // Shared post-mixer tail (post_norm + MLP + final_norm + output). Contract:
     // residual stream in "input_norm" (== "residual2" alias). See the .cpp definition.
     void emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk);
+    void emit_lang_mlp_pipeline(
+        const at::Tensor& gate_w, const at::Tensor& up_w,
+        const at::Tensor& down_w, int layer_idx, int64_t seq_len);
     void load_adaptive_mod_row(int64_t row);
     void apply_adaptive_norm(
         uint32_t input, uint32_t output, const ChunkInfo& chunk);
@@ -199,6 +211,9 @@ public:
 
 private:
 
+    void require_source_lang_prefill_profile(
+        const char* operation, int64_t rows, bool require_gdn) const;
+
     SdpaConfig make_sdpa_config(int mask = 1) const {
         // The adapter expands effective full-attention KV heads to NUM_CORES;
         // attn_tp() therefore gives one complete effective KV head per core.
@@ -224,6 +239,9 @@ private:
         // prefill (chunk) per-path: separate q/k/v proj + conv, N_bg-padded b/a.
         at::Tensor gdn_q_w, gdn_k_w, gdn_v_w, gdn_conv_q_w, gdn_conv_k_w, gdn_conv_v_w;
         at::Tensor gdn_b_bg_w, gdn_a_bg_w;
+        // Model-persistent ABI-7 planar source weights. Stable DDR addresses
+        // are required by BUILD -> REPLAY.
+        at::Tensor source_qkv_w, source_qkv_zba_w, source_gateup_w;
     };
     std::vector<LayerWeights>  layer_weights_;
     std::vector<uint8_t>       layer_is_full_;
@@ -236,6 +254,13 @@ private:
     // Its address is baked into a dedicated debug prefill graph and therefore
     // stays stable across that graph's REPLAY. Undefined on the default path.
     at::Tensor                 per_layer_debug_buf_;
+    // Debug-only RMSNorm boundary snapshots; fixed DDR storage for replay.
+    at::Tensor                 per_layer_norm_input_debug_buf_;
+    at::Tensor                 per_layer_norm_output_debug_buf_;
+    at::Tensor                 per_layer_post_norm_input_debug_buf_;
+    at::Tensor                 per_layer_post_norm_output_debug_buf_;
+    at::Tensor                 per_layer_gdn_norm_input_debug_buf_;
+    at::Tensor                 per_layer_gdn_norm_output_debug_buf_;
     // Separate pre-final-norm output of the last decoder layer. The regular
     // last per-layer slot intentionally contains post-final-norm output; this
     // debug-only buffer splits those two numerical stages for localization.
@@ -251,6 +276,7 @@ private:
     std::vector<uint8_t>       wall_action_full_mask_;
     bool                       fast_replay_enabled_ = false;
     bool                       fast_replay_active_ = false;
+    bool                       source_lang_weights_set_ = false;
     at::Tensor                 adaptive_mod_ref_;
     uint64_t                   adaptive_mod_live_base_ = 0;
     std::vector<int64_t>       action_prefix_lens_;

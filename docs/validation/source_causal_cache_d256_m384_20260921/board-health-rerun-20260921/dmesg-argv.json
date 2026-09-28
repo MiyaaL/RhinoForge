@@ -1,0 +1,10 @@
+[
+  "/tmp/rpu_dmesg_sudo",
+  "--color=never",
+  "--time-format",
+  "iso",
+  "--since",
+  "2026-09-21 17:56:21",
+  "--until",
+  "2026-09-21 17:56:32"
+]

@@ -17,7 +17,13 @@ HEADERS = (
 )
 RUNTIME_KEYS = (
     "RPU_OPS_ROOT", "RPU_KERNEL_LIB_PATH", "RHINO_LAUNCH_LIB_DIR", "RPU_OPS_LIBRARY",
-    "RPU_SOURCE_OPS", "PYTHONPATH", "TORCH_PROFILE_DIR", "HW_PERF_DIR", "FLOW_NOISE",
+    "RPU_SOURCE_OPS", "RPU_QWEN35_LANG_SOURCE_OPS", "PYTHONPATH", "TMPDIR",
+    "MPLCONFIGDIR", "TORCH_PROFILE_DIR", "HW_PERF_DIR", "FLOW_NOISE",
+)
+OBSERVED_KEYS = (
+    "RPU_OPS_ROOT", "RPU_KERNEL_LIB_PATH", "RHINO_LAUNCH_LIB_DIR",
+    "RPU_OPS_LIBRARY", "RPU_SOURCE_OPS", "RPU_QWEN35_LANG_SOURCE_OPS",
+    "PYTHONPATH", "TMPDIR", "MPLCONFIGDIR", "LD_LIBRARY_PATH",
 )
 
 
@@ -46,16 +52,18 @@ def wrapper_env(tmp_path):
     env_sh.write_text(f"export CONDA_PREFIX={shlex.quote(str(tmp_path))}\n")
     fake_python = tmp_path / "python"
     fake_python.write_text(
-        '#!/bin/bash\nif [[ "$1" == -c ]]; then printf "/tmp/torch/lib\\n"; else\n'
+        '#!/bin/bash\nif [[ "$1" == -c ]]; then printf "/mnt/miyaa/tmp/torch/lib\\n"; else\n'
         + "\n".join(f'printf "TEST_{k}=%s\\n" "${{{k}-<unset>}}"'
-                    for k in (*RUNTIME_KEYS[:6], "LD_LIBRARY_PATH"))
+                    for k in OBSERVED_KEYS)
         + "\nfi\n"
     )
     fake_python.chmod(0o755)
     env = {k: v for k, v in os.environ.items() if k not in RUNTIME_KEYS}
     env.update(ENV_SH=str(env_sh), PYTHON_BIN=str(fake_python),
                DATASET_DIR=str(tmp_path), CHECKPOINT_PATH=str(tmp_path),
-               WALL_QWEN35_OPT="1", LD_LIBRARY_PATH="/old/launch/lib")
+               WALL_QWEN35_OPT="1", LD_LIBRARY_PATH="/old/launch/lib",
+               TMPDIR="/mnt/miyaa/tmp",
+               MPLCONFIGDIR="/mnt/miyaa/tmp/rhinoforge-matplotlib-test")
     return wrapper, runtime, env_sh, env
 
 

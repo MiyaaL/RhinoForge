@@ -83,6 +83,18 @@ ACTION_HORIZON = 32
 SEED_DEFAULT = 3407
 CONSUMED_INPUT_SCHEMA = "rhinoforge-wall-qwen35-consumed-input-v1"
 _PRIVATE_OUTPUT_FILES: set[Path] = set()
+LANG_SOURCE_OPERATORS = (
+    "rmsnorm", "qkv", "qkv_zba", "compact_qkv", "gateup", "o", "down",
+    "conv", "scan", "tril", "bmm", "allreduce", "fill", "rope", "cache",
+    "resident_attention", "silu", "slice", "transpose", "binary", "scalar",
+    "unary", "bcast", "l2norm",
+)
+LANG_SOURCE_BITS = {
+    name: 1 << index for index, name in enumerate(LANG_SOURCE_OPERATORS)
+}
+LANG_SOURCE_DEFAULT_ALL = tuple(
+    name for name in LANG_SOURCE_OPERATORS if name != "compact_qkv"
+)
 
 
 def _absolute_path_without_resolving(path: Path) -> Path:
@@ -591,88 +603,143 @@ def _source_operator_selection() -> dict[str, Any]:
             "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
         )
     if effective == "1":
-        tokens = ["vision", "action"]
+        tokens = ["vision", "action", "lang"]
     else:
         tokens = [] if effective in {"", "0"} else effective.split(",")
     allowed = {
         "gelu", "layernorm", "rmsnorm", "vision", "action", "action_prefix",
-        "embedding"
+        "embedding", "causal_cache", "lang",
     }
     if any(not token or token not in allowed for token in tokens):
         raise RuntimeError(
             "native initialization accepted an invalid RPU_SOURCE_OPS value"
         )
     normalized = sorted(set(tokens))
-    native_query = getattr(
-        getattr(rpu_backend, "_cpp_ext", None), "_source_vision_enabled", None
-    )
-    if not callable(native_query):
+    lang_enabled = "lang" in normalized
+    raw_lang = os.environ.get("RPU_QWEN35_LANG_SOURCE_OPS", "")
+    if not lang_enabled:
+        if raw_lang:
+            raise RuntimeError(
+                "RPU_QWEN35_LANG_SOURCE_OPS requires RPU_SOURCE_OPS=1 or lang"
+            )
+        language_operators: tuple[str, ...] = ()
+    elif not raw_lang or raw_lang == "all":
+        # RPU_SOURCE_OPS=1 selects the complete admitted language set; the
+        # per-operator list only narrows it for component diagnostics.
+        language_operators = LANG_SOURCE_DEFAULT_ALL
+    else:
+        requested = raw_lang.split(",")
+        if any(not token or token not in LANG_SOURCE_BITS for token in requested):
+            raise RuntimeError(
+                "RPU_QWEN35_LANG_SOURCE_OPS contains an empty or unknown selector"
+            )
+        if len(requested) != len(set(requested)):
+            raise RuntimeError(
+                "RPU_QWEN35_LANG_SOURCE_OPS contains a duplicate selector"
+            )
+        if "qkv" in requested and "compact_qkv" in requested:
+            raise RuntimeError(
+                "RPU_QWEN35_LANG_SOURCE_OPS cannot select qkv and compact_qkv together"
+            )
+        if "resident_attention" in requested and "cache" not in requested:
+            raise RuntimeError(
+                "RPU_QWEN35_LANG_SOURCE_OPS resident_attention requires cache"
+            )
+        language_operators = tuple(
+            name for name in LANG_SOURCE_OPERATORS if name in requested
+        )
+
+    def native_flag(query_name: str, token_present: bool, label: str) -> bool:
+        query = getattr(native, query_name, None)
+        if not callable(query):
+            if token_present:
+                raise RuntimeError(
+                    f"RPU_SOURCE_OPS {label} requires a rebuilt RhinoForge package "
+                    f"that can report the effective {label} selection"
+                )
+            # Older builds predate this optional source arm and can only run
+            # its reference path, so a missing query is a negative selection.
+            return False
+        enabled = bool(query())
+        if enabled != token_present:
+            raise RuntimeError(
+                "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+            )
+        return enabled
+
+    if not callable(getattr(native, "_source_vision_enabled", None)):
         raise RuntimeError(
             "the installed RhinoForge build cannot report the effective Vision "
             "source-operator selection; rebuild and reinstall"
         )
-    vision_enabled = bool(native_query())
-    if vision_enabled != ("vision" in normalized):
-        raise RuntimeError(
-            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
-        )
-    action_query = getattr(
-        getattr(rpu_backend, "_cpp_ext", None),
+    vision_enabled = native_flag(
+        "_source_vision_enabled", "vision" in normalized, "Vision")
+    action_prefix_enabled = native_flag(
         "_source_action_prefix_enabled",
-        None,
+        "action_prefix" in normalized or "action" in normalized,
+        "Action Prefix")
+    action_enabled = native_flag(
+        "_source_action_enabled", "action" in normalized, "Action")
+    embedding_enabled = native_flag(
+        "_source_embedding_enabled", "embedding" in normalized, "Embedding")
+    causal_cache_enabled = native_flag(
+        "_source_causal_cache_enabled", "causal_cache" in normalized,
+        "Causal Cache")
+
+    expected_language_mask = sum(
+        LANG_SOURCE_BITS[name] for name in language_operators
     )
-    if not callable(action_query):
-        if "action_prefix" in normalized or "action" in normalized:
-            raise RuntimeError(
-                "RPU_SOURCE_OPS=action/action_prefix requires a rebuilt RhinoForge "
-                "package that can report the effective Action Prefix selection"
-            )
-        # Older Vision-source builds predate the optional Action Prefix source
-        # arm.  They can only execute the reference prefix path, so absence of
-        # the query is itself an unambiguous negative selection.
-        action_prefix_enabled = False
-    else:
-        action_prefix_enabled = bool(action_query())
-    if action_prefix_enabled != (
-        "action_prefix" in normalized or "action" in normalized
-    ):
-        raise RuntimeError(
-            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+    language_queries = {
+        name: getattr(native, name, None)
+        for name in (
+            "_source_lang_enabled",
+            "_source_lang_selection",
+            "_source_lang_selection_mask",
+            "_source_lang_selected",
         )
-    action_impl_query = getattr(
-        getattr(rpu_backend, "_cpp_ext", None), "_source_action_enabled", None
-    )
-    if not callable(action_impl_query):
-        if "action" in normalized:
-            raise RuntimeError(
-                "RPU_SOURCE_OPS=action requires a rebuilt RhinoForge package "
-                "that can report the effective Action selection"
-            )
-        action_enabled = False
-    else:
-        action_enabled = bool(action_impl_query())
-    if action_enabled != ("action" in normalized):
+    }
+    missing_language_queries = [
+        name for name, query in language_queries.items() if not callable(query)
+    ]
+    if missing_language_queries and lang_enabled:
         raise RuntimeError(
-            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
+            "RPU_SOURCE_OPS language source requires a rebuilt RhinoForge "
+            "package with the complete Language selector query ABI: "
+            + ", ".join(missing_language_queries)
         )
-    embedding_query = getattr(
-        getattr(rpu_backend, "_cpp_ext", None),
-        "_source_embedding_enabled",
-        None,
-    )
-    if not callable(embedding_query):
-        if "embedding" in normalized:
+    if not missing_language_queries:
+        native_lang_enabled = language_queries["_source_lang_enabled"]()
+        native_selection = language_queries["_source_lang_selection"]()
+        native_selection_mask = language_queries["_source_lang_selection_mask"]()
+        if type(native_lang_enabled) is not bool:
+            raise RuntimeError("native Language enabled query returned an invalid type")
+        if (
+            type(native_selection) is not int
+            or type(native_selection_mask) is not int
+        ):
+            raise RuntimeError("native Language mask query returned an invalid type")
+        native_states = {
+            name: language_queries["_source_lang_selected"](name)
+            for name in (*LANG_SOURCE_OPERATORS, "all")
+        }
+        if any(type(state) is not bool for state in native_states.values()):
+            raise RuntimeError("native Language selected query returned an invalid type")
+        expected_states = {
+            name: name in language_operators for name in LANG_SOURCE_OPERATORS
+        }
+        expected_states["all"] = all(
+            name in language_operators for name in LANG_SOURCE_DEFAULT_ALL
+        )
+        if (
+            native_lang_enabled is not lang_enabled
+            or native_selection != expected_language_mask
+            or native_selection_mask != expected_language_mask
+            or native_states != expected_states
+        ):
             raise RuntimeError(
-                "RPU_SOURCE_OPS=embedding requires a rebuilt RhinoForge package "
-                "that can report the effective Embedding selection"
+                "native Language selector/mask changed after initialization or "
+                "does not match RPU_QWEN35_LANG_SOURCE_OPS; start a fresh process"
             )
-        embedding_enabled = False
-    else:
-        embedding_enabled = bool(embedding_query())
-    if embedding_enabled != ("embedding" in normalized):
-        raise RuntimeError(
-            "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
-        )
     return {
         "effective_selector": effective,
         "selection_origin": origin,
@@ -683,6 +750,12 @@ def _source_operator_selection() -> dict[str, Any]:
         ),
         "action_implementation": "source" if action_enabled else "reference",
         "embedding_implementation": "source" if embedding_enabled else "reference",
+        "causal_cache_implementation": (
+            "source" if causal_cache_enabled else "reference"
+        ),
+        "language_implementation": "source" if lang_enabled else "reference",
+        "language_operators": list(language_operators),
+        "language_selection_mask": expected_language_mask,
         "artifact_role": (
             "local-source-diagnostic" if normalized else "release-reference"
         ),
@@ -1895,7 +1968,10 @@ def _write_plot(
 ) -> str | None:
     try:
         os.environ.setdefault("MPLBACKEND", "Agg")
-        os.environ.setdefault("MPLCONFIGDIR", "/tmp/rhinoforge-matplotlib")
+        temp_root = Path(os.environ.get("TMPDIR", "/mnt/miyaa/tmp"))
+        os.environ.setdefault(
+            "MPLCONFIGDIR", str(temp_root / "rhinoforge-matplotlib")
+        )
         from matplotlib import pyplot as plt
     except Exception as exc:
         print(f"[wall-qwen35-openloop] plot skipped: {exc}", flush=True)
@@ -2154,6 +2230,10 @@ def main() -> int:
         },
         "cold_runtime_profile": {
             "WALL_QWEN35_OPT": os.environ.get("WALL_QWEN35_OPT"),
+            "RPU_SOURCE_OPS": os.environ.get("RPU_SOURCE_OPS"),
+            "RPU_QWEN35_LANG_SOURCE_OPS": os.environ.get(
+                "RPU_QWEN35_LANG_SOURCE_OPS"
+            ),
             "RPU_WALL_OSS_FAST_REPLAY": wall_oss_fast_replay,
             "LKN_RPU_FREQ_MHZ": os.environ.get("LKN_RPU_FREQ_MHZ"),
             "RPU_GRAPH_MAX_SEGMENT_ENTRIES": os.environ.get(

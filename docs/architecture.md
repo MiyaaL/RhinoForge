@@ -35,10 +35,9 @@ kernel names only.
 An optional `rpu_ops` SDK supplies source implementations through a host shared
 library, alongside the complete reference asset. Builds locate it with
 `rpu_ops_DIR`; an installed SDK is discovered through `rpu_ops.get_prefix()`.
-`RPU_SOURCE_OPS=1` selects the bounded Wall Vision and Action source paths,
-including Action Prefix copy; `0` uses reference kernels. The Wall open-loop
-shell runner defaults to `1` and accepts only `0/1`. Prefill and embedding stay
-reference. `WALL_QWEN35_OPT` controls execution planning independently. Generic
+`RPU_SOURCE_OPS=1` selects the bounded Wall Vision, Language Prefill and Action
+source paths, including Action Prefix copy; `0` uses reference kernels. The Wall open-loop
+shell runner defaults to `1` and accepts only `0/1`. Embedding stays reference. `WALL_QWEN35_OPT` controls execution planning independently. Generic
 imports with no source setting keep source off; named selectors and the empty
 reference selector remain available to direct component diagnostics. Shape,
 aliasing, address and core-count guards run before selection. The separate
@@ -96,6 +95,20 @@ lifetime. Unsupported geometry fails at the source ABI instead of mixing a
 reference compute kernel into the selected Action graph. The explicit
 `action_prefix` selector remains available when only prefix copy is desired.
 
+
+`RPU_SOURCE_OPS=1` (or the diagnostic `lang` selector) also establishes the
+process-cold Wall Qwen3.5 language set. `RPU_QWEN35_LANG_SOURCE_OPS` is an
+optional, strictly parsed diagnostic narrowing; unset selects the complete
+admitted set, i.e. every operator except the separate compact-QKV layout.
+Empty, unknown and duplicate tokens fail closed, as do simultaneous ordinary and
+compact QKV layouts or resident attention without its cache producer. The
+native module exposes the frozen selection as a bit mask and per-name query.
+Every physical Prefill bucket M64..M384 runs only source programs: GEMMs,
+norms, GDN layout/elementwise/broadcast/scan/triangular/BMM work, convolution,
+all-reduce, partial RoPE, K/V insertion and the staged-V/resident-attention
+chain. The language source mask is part of the allocation identity. Action
+mode and Decode shapes without an exact source profile stay on their existing
+paths.
 ## Runtime layers
 
 ### Python API and adapters

@@ -33,11 +33,11 @@ kernel 名称。
 
 构建时可通过 `rpu_ops_DIR` 可选链接外部 `librpu_ops.so`。完整 Wall Action 要求 ABI 10；
 打包的 extension 会记录并在加载时校验 SDK 的 ABI、SONAME、文件哈希以及实际映射的
-动态库身份。`RPU_SOURCE_OPS=1` 同时选择 Wall Vision 和 Action 源码实现，
+动态库身份。`RPU_SOURCE_OPS=1` 同时选择 Wall Vision、Language Prefill 和 Action 源码实现，
 包括 Action Prefix copy；`0` 使用 reference。Wall open-loop shell runner 默认 `1`，
-只接受 `0/1`，Prefill 和 embedding 保持 reference。直接模块诊断仍兼容空值及
-`gelu`、`layernorm`、`rmsnorm`、`vision`、`action`、`action_prefix`、`embedding`
-selector。完整 reference 资产及 manifest 始终必需。源码 Program 使用独立缓存名称，
+只接受 `0/1`，embedding 保持 reference。直接模块诊断仍兼容空值及
+`gelu`、`layernorm`、`rmsnorm`、`vision`、`action`、`action_prefix`、`embedding`、
+`causal_cache`、`lang` selector。完整 reference 资产及 manifest 始终必需。源码 Program 使用独立缓存名称，
 并沿用框架原有 Graph 记录、持有、克隆和重放路径；库不拥有队列、张量或模型状态。
 选择在进程内固定，切换实现后应使用新进程。`WALL_QWEN35_OPT` 独立控制执行规划，
 不再选择 source 算子。通用导入时未设置 `RPU_SOURCE_OPS` 则不启用 source 算子。
@@ -67,8 +67,8 @@ table 和独立 merger LayerNorm output。复现方法及 release 边界见
 内容和地址迁移都与消费者保持有序。Action denoise/decoder 仍由现有
 `qwen3_5_wall_action_loop`、`qwen3_5_action_forward` 路径管理 Graph、RoPE、cache 和
 FP16 Euler 流程。该 source 路径不修改 combined `.ref/.kernels`，也不具备发布资格。
-`RPU_SOURCE_OPS=1` 在同一进程启用 Vision 和完整 Action（要求 ABI 10），包括
-Action Prefix。联合开关不代表完整策略的数值、生命周期或任务质量已获准入。
+`RPU_SOURCE_OPS=1` 在同一进程启用 Vision、Language Prefill 和完整 Action（要求 ABI 10），
+包括 Action Prefix。联合开关不代表完整策略的数值、生命周期或任务质量已获准入。
 
 Wall 私有 prefill assembly 在 Graph capture 外调用
 `rpu::gather_embedding_padded(vocab, ids, valid_rows, output_rows)`。它只接受准确的
@@ -77,6 +77,16 @@ release `llama_gather_embedding` 搬运有效行并在 SPM 写 bitwise 正零尾
 `RPU_SOURCE_OPS=embedding` 则加载独立 ABI 6 `gather_embedding_f16`，在同一源码程序中
 完成 gather 和 padding。两条路径均在同步 kernel/DMA 前后重置 temporary SPM。
 源码程序和本地验证记录仅用于诊断，不能替代资产负责人准入并签名的合并 operator asset。
+
+`RPU_SOURCE_OPS=1`（或诊断用 `lang` selector）同时建立进程启动时固定的 Wall Qwen3.5
+language 集合。`RPU_QWEN35_LANG_SOURCE_OPS` 仅作可选的、严格解析的诊断收窄；未设置时
+选择完整的已准入集合，即除独立 compact-QKV 布局外的全部算子。空、未知、重复 token、
+同时启用 ordinary QKV 与 compact QKV，以及未启用 cache 却选择 resident attention，都会
+fail closed。native module 提供冻结 bitmask 和按名称查询。每个 physical Prefill bucket
+M64..M384 只执行源码程序：GEMM、norm、GDN 布局/逐元素/广播/scan/三角/BMM、卷积、
+all-reduce、partial RoPE、K/V insert 以及 staged-V/resident-attention 链路。language
+source mask 纳入 allocation identity；Action 模式和没有精确源码 profile 的 Decode 形状保持
+原有路径。
 
 ### Python API 与 adapter
 

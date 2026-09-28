@@ -46,6 +46,13 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     extension._source_action_enabled = lambda: True
     extension._source_action_prefix_enabled = lambda: True
     extension._source_embedding_enabled = lambda: True
+    extension._source_causal_cache_enabled = lambda: True
+    extension._source_lang_enabled = lambda: True
+    extension._source_lang_selection = lambda: 5
+    extension._source_lang_selection_mask = lambda: 5
+    extension._source_lang_selected = lambda name: name in {"rmsnorm", "qkv_zba"}
+    extension._source_lang_planar_available = lambda: True
+    extension._source_lang_compact_qkv_available = lambda: True
     extension._unrelated_private = object()
     monkeypatch.delenv("RPU_SOURCE_OPS", raising=False)
     monkeypatch.delenv("WALL_QWEN35_OPT", raising=False)
@@ -58,23 +65,32 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     native, loaded = loader.load_cpp_extension(package.__name__)
 
     assert loaded and native._source_vision_enabled()
+    assert native.__file__ == str(Path("/unused/mock.so").resolve())
     assert native._native_extension_path == str(Path("/unused/mock.so").resolve())
     assert native._source_action_enabled()
     assert native._source_action_prefix_enabled()
     assert native._source_embedding_enabled()
+    assert native._source_causal_cache_enabled()
+    assert native._source_lang_enabled()
+    assert native._source_lang_selection() == 5
+    assert native._source_lang_selection_mask() == 5
+    assert native._source_lang_selected("qkv_zba")
+    assert native._source_lang_planar_available()
+    assert native._source_lang_compact_qkv_available()
     assert native._source_ops_effective_selector == ""
     assert native._source_ops_selection_origin == "unset"
     assert not hasattr(native, "_unrelated_private")
     assert not hasattr(package, "_source_vision_enabled")
 
 
-def test_native_loader_accepts_valid_source_ops_identity(tmp_path):
+@pytest.mark.parametrize("abi_version", [6, 7])
+def test_native_loader_accepts_valid_source_ops_identity(tmp_path, abi_version):
     from rpu_backend import _native_loader as loader
 
-    library = tmp_path / "librpu_ops.so.6"
+    library = tmp_path / f"librpu_ops.so.{abi_version}"
     library.write_bytes(b"exact source operator build")
     package = tmp_path / "package"
-    identity = _write_identity(package, library)
+    identity = _write_identity(package, library, abi_version=abi_version)
 
     assert loader._read_source_ops_identity(package) == identity
 
@@ -116,6 +132,7 @@ def test_native_loader_rejects_invalid_source_ops_identity(
         (" \t,  ,", True),
         ("vision", True),
         ("embedding", True),
+        ("causal_cache", True),
         (" vision , rmsnorm ", True),
         (",rmsnorm,", True),
     ],
@@ -288,8 +305,9 @@ def test_native_loader_rejects_hash_mismatch_before_cdll(tmp_path, monkeypatch):
     assert calls == []
 
 
+@pytest.mark.parametrize("abi_version", [6, 7])
 def test_native_loader_preloads_matching_candidate_and_checks_mapped_inode(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, abi_version
 ):
     from rpu_backend import _native_loader as loader
 
@@ -297,12 +315,12 @@ def test_native_loader_preloads_matching_candidate_and_checks_mapped_inode(
     right_dir = tmp_path / "right"
     wrong_dir.mkdir()
     right_dir.mkdir()
-    wrong = wrong_dir / "librpu_ops.so.6"
-    right = right_dir / "librpu_ops.so.6"
+    wrong = wrong_dir / f"librpu_ops.so.{abi_version}"
+    right = right_dir / f"librpu_ops.so.{abi_version}"
     wrong.write_bytes(b"same ABI, wrong build")
     right.write_bytes(b"pinned source operator build")
     package = tmp_path / "package"
-    identity = _write_identity(package, right)
+    identity = _write_identity(package, right, abi_version=abi_version)
     maps = tmp_path / "maps"
     maps.write_text("")
     monkeypatch.delenv("RPU_OPS_LIBRARY", raising=False)
@@ -335,18 +353,22 @@ def test_native_loader_preloads_matching_candidate_and_checks_mapped_inode(
 
 
 @pytest.mark.parametrize(
-    ("actual_soname", "expect_success"),
-    [("librpu_ops.so.6", True), ("librpu_ops.so.99", False)],
+    ("abi_version", "actual_soname", "expect_success"),
+    [
+        (6, "librpu_ops.so.6", True),
+        (7, "librpu_ops.so.7", True),
+        (6, "librpu_ops.so.99", False),
+    ],
 )
 def test_native_loader_checks_actual_soname(
-    tmp_path, actual_soname, expect_success
+    tmp_path, abi_version, actual_soname, expect_success
 ):
     compiler = shutil.which("cc")
     if compiler is None:
         pytest.skip("C compiler unavailable")
     source = tmp_path / "dummy_soname.c"
     source.write_text("int rpu_ops_test_symbol(void) { return 0; }\n")
-    library = tmp_path / "librpu_ops.so.6"
+    library = tmp_path / f"librpu_ops.so.{abi_version}"
     subprocess.run(
         [
             compiler,
@@ -362,7 +384,7 @@ def test_native_loader_checks_actual_soname(
         text=True,
     )
     package = tmp_path / "package"
-    _write_identity(package, library)
+    _write_identity(package, library, abi_version=abi_version)
     probe = f'''\
 import importlib.util
 import os
@@ -522,6 +544,8 @@ def test_native_source_preflight_bindings_match_frozen_configuration():
         ("_source_action_enabled", "action"),
         ("_source_action_prefix_enabled", "action_prefix"),
         ("_source_embedding_enabled", "embedding"),
+        ("_source_causal_cache_enabled", "causal_cache"),
+        ("_source_lang_enabled", "lang"),
     ):
         expected = (
             f'm.def("{symbol}", []() {{\n'
@@ -529,6 +553,10 @@ def test_native_source_preflight_bindings_match_frozen_configuration():
             "  });"
         )
         assert expected in bindings
+
+    assert 'm.def("_source_lang_selection", []() {' in bindings
+    assert 'm.def("_source_lang_selection_mask", []() {' in bindings
+    assert 'm.def("_source_lang_selected", [](const std::string& selector) {' in bindings
 
 
 def compile_and_run(tmp_path, source, sdk=False, defines=()):
@@ -544,7 +572,9 @@ def compile_and_run(tmp_path, source, sdk=False, defines=()):
     cpp = tmp_path / "test.cpp"; cpp.write_text(source)
     exe = tmp_path / "test"
     subprocess.run([*args, str(cpp), "-o", str(exe)], check=True, capture_output=True, text=True)
-    env = dict(os.environ); env.pop("RPU_SOURCE_OPS", None)
+    env = dict(os.environ)
+    env.pop("RPU_SOURCE_OPS", None)
+    env.pop("RPU_QWEN35_LANG_SOURCE_OPS", None)
     subprocess.run([str(exe)], check=True, env=env, capture_output=True, text=True)
 
 
@@ -572,6 +602,14 @@ int main() {
   assert(parse("embedding").embedding && !parse("embedding").vision);
   assert(parse("vision,embedding").vision && parse("vision,embedding").embedding);
   assert(parse("vision,action").vision && parse("vision,action").action_prefix);
+  assert(parse("causal_cache").causal_cache && !parse("causal_cache").vision);
+  assert(parse("vision,causal_cache").vision && parse("vision,causal_cache").causal_cache);
+  assert(parse("embedding,causal_cache").embedding &&
+         parse("embedding,causal_cache").causal_cache);
+  assert(parse("lang").lang && !parse("lang").vision);
+  assert(!parse("0").lang && !parse("0").vision && !parse("0").action);
+  assert(parse("1").lang && parse("1").vision && parse("1").action &&
+         parse("1").action_prefix && !parse("1").embedding);
   for (auto value : {"all", "rope", "GELU", "gelu,", ",gelu", "gelu,unknown",
                      "2", "1,vision", "0,action"}) {
     bool rejected = false;
@@ -584,6 +622,144 @@ int main() {
   assert(configuration().vision && configuration().action && !configuration().embedding);
 }
 ''')
+
+
+def test_lang_source_configuration_is_strict_and_fail_closed(tmp_path):
+    compile_and_run(tmp_path, r'''
+#include "rpu_source_ops.h"
+#include <cassert>
+#include <stdexcept>
+#include <utility>
+int main() {
+  using namespace rpu_source_ops;
+  const auto selected = parse_configuration(
+      "lang", "rmsnorm,qkv_zba,gateup,o,down,conv,scan,tril,bmm,allreduce,fill,rope,cache,resident_attention,silu");
+  assert(selected.lang);
+  assert(selected.lang_ops.selected(LangOp::RmsNorm));
+  assert(selected.lang_ops.selected(LangOp::ResidentAttention));
+  assert(!selected.lang_ops.selected(LangOp::Qkv));
+  assert(!selected.lang_ops.selected(LangOp::CompactQkv));
+  assert(lang_selected(selected.lang_ops, "allreduce"));
+
+  const auto all = parse_configuration("lang", "all");
+  assert(all.lang_ops.mask == kLangDefaultAllMask);
+  assert(all.lang_ops.selected(LangOp::Qkv));
+  assert(!all.lang_ops.selected(LangOp::CompactQkv));
+  assert(lang_selected(all.lang_ops, "all"));
+
+  const auto compact = parse_configuration(
+      "lang", "compact_qkv,qkv_zba,cache,resident_attention");
+  assert(compact.lang_ops.selected(LangOp::CompactQkv));
+  assert(!compact.lang_ops.selected(LangOp::Qkv));
+
+  // RPU_SOURCE_OPS=1 (and the diagnostic lang token) select the complete
+  // admitted language set without the per-operator variable.
+  for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+    const auto unified = parse_configuration("1", unset);
+    assert(unified.lang && unified.vision && unified.action);
+    assert(unified.lang_ops.mask == kLangDefaultAllMask);
+    assert(parse_configuration("lang", unset).lang_ops.mask ==
+           kLangDefaultAllMask);
+  }
+  const auto narrowed = parse_configuration("1", "rmsnorm");
+  assert(narrowed.lang_ops.selected(LangOp::RmsNorm));
+  assert(!narrowed.lang_ops.selected(LangOp::Qkv));
+  const auto reference = parse_configuration("0", nullptr);
+  assert(!reference.lang && reference.lang_ops.mask == 0);
+
+  for (const auto& invalid : {
+           std::pair<const char*, const char*>{"", "qkv"}, {nullptr, "qkv"},
+           {"0", "qkv"}, {"vision", "qkv"},
+           {"lang", "unknown"}, {"lang", "qkv,"},
+           {"lang", ",qkv"}, {"lang", "qkv,,o"},
+           {"lang", "qkv,qkv"}, {"lang", "all,o"},
+           {"lang", "qkv,compact_qkv"},
+           {"lang", "resident_attention"}}) {
+    bool rejected = false;
+    try {
+      (void)parse_configuration(invalid.first, invalid.second);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    assert(rejected);
+  }
+
+  setenv("RPU_SOURCE_OPS", "lang", 1);
+  setenv("RPU_QWEN35_LANG_SOURCE_OPS", "qkv,o", 1);
+  assert(configuration().lang_ops.selected(LangOp::Qkv));
+  assert(configuration().lang_ops.selected(LangOp::O));
+  setenv("RPU_QWEN35_LANG_SOURCE_OPS", "compact_qkv", 1);
+  assert(configuration().lang_ops.selected(LangOp::Qkv));
+  assert(!configuration().lang_ops.selected(LangOp::CompactQkv));
+}
+''')
+
+
+def test_lang_source_feature_probe_and_kernel_inventory():
+    cmake = (ROOT / "src/CMakeLists.txt").read_text()
+    cache = (ROOT / "src/core/rpu_kernel_cache.inc").read_text()
+    vision_source = (ROOT / "src/fused/rpu_qwen3_5_vision_source.h").read_text()
+
+    assert "RPU_OPS_HAS_LANG_FEATURES" in cmake
+    assert "RPU_HAS_SOURCE_LANG=1" in cmake
+    assert "&rpu_ops::abi::partial_rope_tp8" in cmake
+    assert "&rpu_ops::abi::causal_value_cache_insert_staged" in cmake
+    assert "&rpu_ops::abi::causal_sdpa_prefix_spm" in cmake
+    assert "static_assert(rpu_ops::abi::version ==" not in cmake
+    assert "abi::version == 6" not in vision_source
+    assert "rpu_ops::library_abi_version() == abi::version" in vision_source
+    for feature in (
+        "RPU_OPS_HAS_VISION_ABI6",
+        "RPU_OPS_HAS_ACTION_PREFIX_ABI6",
+        "RPU_OPS_HAS_ACTION_ABI10",
+        "RPU_OPS_HAS_EMBEDDING_ABI6",
+        "RPU_OPS_HAS_CAUSAL_CACHE_FEATURES",
+        "RPU_OPS_HAS_LANG_PLANAR_GEMM",
+        "RPU_OPS_HAS_LANG_COMPACT_QKV",
+    ):
+        assert feature in cmake
+
+    candidate_names = (
+        "kcache_insert_d256_f16",
+        "vcache_insert_d256_f16",
+        "rmsnorm_f16",
+        "causal_depthwise_conv1d_prefill_f16",
+        "causal_depthwise_conv1d_step_f16",
+        "silu_mul_fp16",
+        "bmm_fp16_spm",
+        "bmm_fp16_spm_128x128x64_colcol",
+        "bmm_fp16_spm_64x64x128_rowrow",
+        "bmm_fp16_spm_64x128x64_rowcol",
+        "bmm_fp16_spm_64x128x128_rowcol",
+        "unit_tril_inv_fp16",
+        "cumsum_fp16",
+        "tp_qkv_compact_f16",
+        "qkv_expand_kv_f16",
+        "causal_sdpa_prefix_spm_d256_f16",
+        "vcache_insert_staged_d256_f16",
+    )
+    assert len(candidate_names) == 17
+    for name in candidate_names:
+        assert cache.count(f'"{name}"') == 1
+    # The rejected ordinary D256 SDPA candidate must never replace the release
+    # implementation when the language cache selector is enabled.  Only the
+    # bounded resident-attention SDPA remains source-routed.
+    assert 'std::make_pair("causal_sdpa_d256_f16"' not in cache
+    for name in (
+        "lang_qkv", "lang_qkv_zba", "lang_gateup", "lang_o", "lang_down",
+        "all_reduce_residual", "fill_f16", "rope_f16",
+    ):
+        assert f'"{name}"' in cache
+    assert "source.causal_cache ||" in cache
+    assert "LangOp::ResidentAttention" in cache
+    for path in (
+        ROOT / "src/ops/rpu_action_prefix.cpp",
+        ROOT / "src/ops/rpu_embedding.cpp",
+        ROOT / "src/ops/rpu_llama_kvcache.cpp",
+    ):
+        source = path.read_text()
+        assert "abi::version == 6" not in source
+        assert "ABI 6 rpu_ops SDK" not in source
 
 
 def test_action_prefix_native_contract_is_gated_and_graph_safe():
@@ -626,6 +802,62 @@ def test_partial_fast_replay_keeps_mutable_prefix_register_sync():
         "cursor_ = nodes_.size()"
     )
     assert "op_stream_fully_skipped_ = skipped_from_stream_start" in body
+
+
+def test_embedding_native_contract_is_gated_and_zero_padded():
+    cmake = (ROOT / "src/CMakeLists.txt").read_text()
+    source = (ROOT / "src/ops/rpu_embedding.cpp").read_text()
+    board_hook = (ROOT / "tests/source_ops_graph_smoke.cpp").read_text()
+    cache = (ROOT / "src/core/rpu_kernel_cache.inc").read_text()
+    dispatch = (ROOT / "src/core/rpu_dispatch_registrations.inc").read_text()
+    body = source.split("at::Tensor rpu_gather_embedding_padded(", 1)[1]
+
+    assert "RPU_HAS_SOURCE_EMBEDDING=1" in cmake
+    assert 'std::make_pair("gather_embedding_f16",' in cache
+    assert body.index("!RpuKernelGraph::has_active()") < body.index(
+        'RECORD_FUNCTION("rpu::gather_embedding_padded"'
+    )
+    assert body.index("!RpuKernelGraph::has_active()") < body.index(
+        "SPM_ALLOC.init()"
+    )
+    assert body.index("!RpuKernelGraph::has_active()") < body.index(
+        "at::empty("
+    )
+    assert "vocab.size(0) == kWallVocabRows" in body
+    assert "ids.size(0) == valid_rows" in body
+    assert "output_rows <= kWallMaxRows" in body
+    assert "rpu_launch_source_gather_embedding_kernel" in body
+    assert "rpu_launch_gather_embedding_kernel" in body
+    assert "rpu_launch_fill_spm_kernel" in body
+    assert "c10::Half(0x0000, c10::Half::from_bits())" in body
+    assert body.index("SPM_ALLOC.reset_temporary()") < body.index(
+        "alloc_temporary_aliased"
+    )
+    assert "gather_embedding_padded(Tensor vocab, Tensor ids, int valid_rows, int output_rows) -> Tensor" in dispatch
+    assert "rpu_test_embedding_graph_guard" in board_hook
+    assert "graph.graph_size() == 0" in board_hook
+    assert "SPM_ALLOC.generation() == generation_before" in board_hook
+    assert "at::Tensor{}, at::Tensor{}" in board_hook
+
+
+def test_embedding_board_differential_harness_contract():
+    harness = (
+        ROOT / "tests/embedding_source_integration_validation.py"
+    ).read_text()
+    for case in (
+        "(1, 1)", "(15, 15)", "(16, 16)", "(17, 17)",
+        "(31, 31)", "(32, 32)", "(33, 33)",
+        "(63, 63)", "(64, 64)", "(65, 65)",
+        "(299, 320)", "(320, 320)", "(383, 384)", "(384, 384)",
+    ):
+        assert case in harness
+    assert 'expected_selector = "embedding" if args.arm == "source" else ""' in harness
+    assert "_validate_ids_cpu(invalid)" in harness
+    assert "same staging address ignored changed ID contents" in harness
+    assert "equal IDs at a different address changed output" in harness
+    assert "padding tail is not bitwise positive zero" in harness
+    assert '"release_eligible": False' in harness
+    assert "source and release receipts differ" in harness
 
 
 def test_embedding_native_contract_is_gated_and_zero_padded():
@@ -742,7 +974,7 @@ int main() {
 def test_rmsnorm_source_plan(tmp_path):
     include = Path(os.environ.get("RPU_OPS_INCLUDE_DIR", ROOT.parent / "rpu_ops/include"))
     abi = include / "rpu_ops/kernel_abi.hpp"
-    if not abi.is_file() or "RPU_OPS_HAS_RMSNORM" not in abi.read_text():
+    if not abi.is_file() or "RMSNormF16" not in abi.read_text():
         pytest.skip("RMSNorm-capable source SDK not selected")
     compile_and_run(tmp_path, r'''
 #include "rpu_source_ops.h"
@@ -753,16 +985,166 @@ int main() {
   assert(p && p->register_count == 11 && p->grid[0] == 20);
   assert(p->regs[1] == 0x20 && p->regs[3] == 0 && p->regs[5] == 0x40);
   assert(p->regs[10] == 0x0011 && p->cores == 8);
-  auto a = rmsnorm_plan(true, 0, 0, 0x200000, 32, 1024, 1e-6 / 16);
-  assert(a && a->regs[10] == 0x0001);
-  assert(!rmsnorm_plan(false, 0, 0, 0x200000, 32, 1024, 1e-6));
-  assert(!rmsnorm_plan(true, 0, 32, 0x200000, 32, 1024, 1e-6));
-  assert(!rmsnorm_plan(true, 0, 0, 32, 32, 1024, 1e-6));
-  assert(!rmsnorm_plan(true, 0x41000000, 0, 0x200000, 32, 1024, 1e-6));
-  assert(!rmsnorm_plan(true, 0, 0, 0x200000, 31, 1024, 1e-6));
+  auto a = rmsnorm_plan(true, 0, 0, 0x200000, 128, 128, 1e-6);
+  assert(a && a->regs[10] == 0x0011);
+  assert(!rmsnorm_plan(false, 0, 0, 0x200000, 128, 128, 1e-6));
+  assert(!rmsnorm_plan(true, 0, 32, 0x200000, 128, 128, 1e-6));
+  assert(!rmsnorm_plan(true, 0, 0, 32, 128, 128, 1e-6));
+  assert(!rmsnorm_plan(true, 0x41000000, 0, 0x200000, 128, 128, 1e-6));
+  assert(!rmsnorm_plan(true, 0, 0, 0x200000, 31, 128, 1e-6));
   assert(!rmsnorm_plan(true, 0, 0, 0x200000, 784, 1024, 1e-6));
   assert(!rmsnorm_plan(true, 0, 0, 0x200000, 32, 512, 1e-6));
-  assert(!rmsnorm_plan(true, 0, 0, 0x200000, 32, 1024, 0));
-  assert(!rmsnorm_plan(true, 0, 0, 0x200000, 32, 1024, 1e-20));
+  assert(!rmsnorm_plan(true, 0, 0, 0x200000, 128, 128, 0));
+  assert(!rmsnorm_plan(true, 0, 0, 0x200000, 128, 128, 1e-20));
 }
-''', sdk=True)
+''', sdk=True, defines=("RPU_OPS_HAS_RMSNORM=1",))
+
+
+def test_causal_cache_source_plan(tmp_path):
+    include = Path(os.environ.get("RPU_OPS_INCLUDE_DIR", ROOT.parent / "rpu_ops/include"))
+    if not (include / "rpu_ops/causal_attention_abi.hpp").is_file():
+        pytest.skip("causal-cache source SDK not selected")
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("C++ compiler unavailable")
+    cpp = tmp_path / "causal_cache_plan.cpp"
+    cpp.write_text(r'''
+#include "rpu_source_ops.h"
+#include <cassert>
+int main() {
+  using namespace rpu_source_ops;
+  auto k = causal_cache_plan(true, false, 0x40000100, 0x100000,
+                             384, 0, 8, 256, 8);
+  assert(k && k->register_count == 6 && k->cores == 8 && k->grid[0] == 24);
+  assert(k->regs[0] == 0x0100 && k->regs[1] == 0);
+  assert(k->regs[2] == 0x1000 && k->regs[3] == 0);
+  assert(k->regs[4] == 384 && k->regs[5] == 0);
+  auto v = causal_cache_plan(true, true, 0x40000100, 0x100000,
+                             384, 0, 8, 256, 8);
+  assert(v && v->grid[0] == 24);
+  assert(!causal_cache_plan(false, false, 0, 0x100000, 384, 0, 8, 256, 8));
+  assert(!causal_cache_plan(true, false, 0, 0x100000, 383, 0, 8, 256, 8));
+  assert(!causal_cache_plan(true, false, 0, 0x100000, 384, 1, 8, 256, 8));
+  assert(!causal_cache_plan(true, false, 0, 0x100000, 384, 0, 4, 256, 8));
+  assert(!causal_cache_plan(true, false, 0, 0x100000, 384, 0, 8, 128, 8));
+  assert(!causal_cache_plan(true, false, 0, 0x100000, 384, 0, 8, 256, 4));
+}
+''')
+    exe = tmp_path / "causal_cache_plan"
+    subprocess.run(
+        [compiler, "-std=c++17", "-DRPU_HAS_SOURCE_OPS=1",
+         "-DRPU_HAS_SOURCE_CAUSAL_CACHE=1", "-I", str(ROOT / "src/core"),
+         "-I", str(include), str(cpp), "-o", str(exe)],
+        check=True, capture_output=True, text=True,
+    )
+    subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+
+
+def test_lang_rope_and_resident_attention_abi7_plans(tmp_path):
+    include = Path(
+        os.environ.get("RPU_OPS_INCLUDE_DIR", ROOT.parent / "rpu_ops/include")
+    )
+    if not (include / "rpu_ops/causal_attention_abi.hpp").is_file():
+        pytest.skip("language source SDK not selected")
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("C++ compiler unavailable")
+    cpp = tmp_path / "lang_attention_abi.cpp"
+    cpp.write_text(r'''
+#include <rpu_ops/causal_attention_abi.hpp>
+#include <rpu_ops/kernel_abi.hpp>
+#include <cassert>
+#include <stdexcept>
+
+int main() {
+  namespace abi = rpu_ops::abi;
+  static_assert(abi::version == 7);
+
+  const auto rope = abi::partial_rope_tp8({
+      0x00000, 0x00000, 0x30000, 0x36000,
+      384, 1, 256, 64, 384, 0});
+  assert(rope.entry == abi::Entry::Rope);
+  assert(rope.cores == 8 && rope.register_count == 14);
+  assert(rope.grid[0] == 24 && rope.regs[8] == 384);
+  assert(rope.regs[9] == 1 && rope.regs[10] == 256 && rope.regs[11] == 64);
+
+  const auto staged = abi::causal_value_cache_insert_staged({
+      0x60000, 0x90000, 0x100000, 384, 0});
+  assert(staged.entry == abi::Entry::VcacheInsertStagedD256);
+  assert(staged.cores == 8 && staged.register_count == 8);
+  assert(staged.grid[0] == 24 && staged.regs[4] == 0x1000);
+  assert(staged.regs[5] == 0 && staged.regs[6] == 384 && staged.regs[7] == 0);
+
+  const auto resident = abi::causal_sdpa_prefix_spm({
+      0x90000, 0x00000, 0x30000, 0x60000, 384, 384});
+  assert(resident.entry == abi::Entry::CausalSdpaPrefixSpmD256);
+  assert(resident.cores == 8 && resident.register_count == 10);
+  assert(resident.grid[0] == 8);
+
+  bool rejected = false;
+  try {
+    (void)abi::partial_rope_tp8({
+        0, 0, 0x30000, 0x36000, 383, 1, 256, 64, 384, 0});
+  } catch (const std::invalid_argument&) { rejected = true; }
+  assert(rejected);
+
+  rejected = false;
+  try {
+    (void)abi::causal_sdpa_prefix_spm({
+        0, 0, 0x30000, 0x60000, 384, 384});
+  } catch (const std::invalid_argument&) { rejected = true; }
+  assert(rejected);
+}
+''')
+    exe = tmp_path / "lang_attention_abi"
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-I",
+            str(include),
+            str(cpp),
+            "-o",
+            str(exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+
+
+def test_wall_lang_rope_cache_resident_dispatch_contract():
+    model = (ROOT / "src/fused/rpu_qwen3_5_model.cpp").read_text()
+    source = (
+        ROOT / "src/fused/rpu_qwen3_5_lang_attention_source.h"
+    ).read_text()
+    cache = (ROOT / "src/ops/rpu_llama_kvcache.cpp").read_text()
+
+    assert '"source_rope_cos"' in model and '"source_rope_sin"' in model
+    assert "StorageClass::Persistent" in model
+    assert "rpu_launch_ddr_broadcast_spm_dma(" in model
+    assert "lang_ops.mask" in model and "detail::layout_mix" in model
+    assert "!action_mode_" in model
+
+    full_attention = model.split(
+        "void Qwen3_5Model::build_full_attention", 1
+    )[1].split("void Qwen3_5Model::build_gdn", 1)[0]
+    assert full_attention.count("rpu_launch_insert_vcache_spm_unified(") == 1
+    assert "staged_value_cache_insert(" in full_attention
+    assert "resident_attention(" in full_attention
+    assert 'addr(0, "q")' in full_attention
+    assert 'addr(0, "k")' in full_attention
+    assert 'addr(0, "resident_v")' in full_attention
+
+    assert "GraphDdrRegisterRole::ValueCache" in source
+    assert "GraphDdrRegisterAccess::Write" in source
+    assert "4, 5" in source
+    assert "abi::partial_rope_tp8" in source
+    assert "abi::causal_value_cache_insert_staged" in source
+    assert "abi::causal_sdpa_prefix_spm" in source
+    assert "program is unavailable" in source
+    assert "parameter binding failed" in source
+
+    assert "source.causal_cache ||" in cache
+    assert "LangOp::Cache" in cache

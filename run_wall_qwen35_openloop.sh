@@ -49,9 +49,10 @@ It also enables padded on-device embedding and caching allocation for the
 live Wall policy. The default embedding kernel remains the release implementation.
 WALL_QWEN35_OPT=0: Vision 3 + Language/Prefill 3 + Action 10 Graphs on this episode.
 It retains the legacy embedding path and leaves allocator selection unchanged.
-RPU_SOURCE_OPS=1 (default): source kernels for Vision and Action, including
-Action Prefix copy. RPU_SOURCE_OPS=0: reference kernels throughout.
-Source selection is independent of WALL_QWEN35_OPT; Prefill/embedding stay reference.
+RPU_SOURCE_OPS=1 (default): source kernels for Vision, Language Prefill and
+Action, including Action Prefix copy. RPU_SOURCE_OPS=0: reference kernels
+throughout. Source selection is independent of WALL_QWEN35_OPT; embedding
+stays reference.
 Both arms use FP16 Action I/O/Euler with FP32 GEMM accumulation; time/Ada
 conditioning remains a one-time CPU FP32 precompute. Optimized Prefill executes
 its entire 64..384-row prefix bucket in one outer chunk; the internal 64-row
@@ -107,7 +108,7 @@ Environment overrides:
   RPU_OPS_ROOT (default: ../rpu_ops beside this script),
   RPU_KERNEL_LIB_PATH (default: RPU_OPS_ROOT/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref),
   RHINO_LAUNCH_LIB_DIR (default: RPU_OPS_ROOT/runtime/launch/lib),
-  RPU_SOURCE_OPS (0=reference, 1=Vision+Action source; default 1),
+  RPU_SOURCE_OPS (0=reference, 1=Vision+Language+Action source; default 1),
   RPU_OPS_LIBRARY, PYTHONPATH, RUN_ID.
 Runtime path precedence: explicit caller override, ENV_SH, repository default.
 The REF sidecar and Launch shared library must exist; no legacy path fallback.
