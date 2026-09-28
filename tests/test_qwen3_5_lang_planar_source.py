@@ -26,6 +26,24 @@ def _linear(weight):
     return SimpleNamespace(weight=torch.nn.Parameter(weight, requires_grad=False))
 
 
+@pytest.mark.parametrize("selector", ("1", "lang"))
+def test_language_source_selector_matches_native_before_weight_mutation(
+    monkeypatch, selector,
+):
+    monkeypatch.setenv("RPU_SOURCE_OPS", selector)
+    backend = SimpleNamespace(_cpp_ext=SimpleNamespace(
+        _source_lang_enabled=lambda: True,
+        _source_lang_selected=lambda name: name in {"qkv", "gateup"},
+        _source_lang_planar_available=lambda: True,
+    ))
+    assert text._selected_planar_lang_source_ops(backend) == frozenset(
+        {"qkv", "gateup"}
+    )
+    monkeypatch.setenv("RPU_SOURCE_OPS", "0")
+    with pytest.raises(RuntimeError, match="changed after native initialization"):
+        text._selected_planar_lang_source_ops(backend)
+
+
 def test_compact_selection_requires_native_feature_and_remains_qkv_exclusive(
     monkeypatch,
 ):

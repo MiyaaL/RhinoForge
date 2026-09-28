@@ -3,8 +3,8 @@
 Wall Vision 前置路径继承 `WALL_QWEN35_OPT=1`（未设置时也是 policy 默认值）：
 启用板上 FP16 padded embedding，并在策略存活期间启用缓存分配器。open-loop runner
 使用独立的 `RPU_SOURCE_OPS=0/1` 开关，默认在 backend 导入前设为 `1`：
-`1` 同时启用 Vision 和 Action 源码 kernel（包括 Action Prefix copy），`0` 使用
-reference kernel；两种模式的 Prefill 和 embedding 均保持 reference。
+`1` 同时启用 Vision、Language Prefill 和 Action 源码 kernel（包括 Action Prefix
+copy），`0` 全部使用 reference kernel；embedding 保持 reference。
 调用方设置经过 `ENV_SH` 激活和 sudo 后仍生效，`ENV_SH` 中的旧 selector 被忽略。
 关闭策略或安装失败时恢复原分配器设置。`WALL_QWEN35_OPT=0` 保留旧
 embedding 路径且不改变分配器设置，无需新增环境变量。默认 kernel

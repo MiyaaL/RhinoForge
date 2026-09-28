@@ -3,9 +3,9 @@
 Wall pre-Vision defaults: `WALL_QWEN35_OPT=1` (also the policy's unset default)
 enables padded on-device FP16 embedding and caching allocation during the live
 policy. Source selection is independent: the open-loop shell runner accepts only
-`RPU_SOURCE_OPS=0/1`, defaulting to `1` before backend import. `1` enables Vision
-and Action source kernels (including Action Prefix copy); `0` uses reference
-kernels. Prefill and embedding remain reference in both modes. Caller selection
+`RPU_SOURCE_OPS=0/1`, defaulting to `1` before backend import. `1` enables
+Vision, Language Prefill and Action source kernels (including Action Prefix
+copy); `0` uses reference kernels throughout. Embedding remains reference. Caller selection
 survives `ENV_SH` activation and sudo; stale selectors in `ENV_SH` are ignored.
 The previous allocator setting is restored on close or installation failure.
 `WALL_QWEN35_OPT=0` retains the legacy embedding path and does not change the

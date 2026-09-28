@@ -187,10 +187,10 @@ The single cold environment switch `WALL_QWEN35_OPT` is sampled by
 `from_checkpoint()`: unset/`1` enables Vision1 + Prefill1 + Action1;
 `0` restores per-image Vision and per-step Action (3+3+10 on the recorded
 open-loop episode). There is no separate `action_execution` argument.
-The open-loop runner exports the enabled value before importing the backend;
-when the build is source-linked and `RPU_SOURCE_OPS` is absent, that value also
-selects the diagnostic Action Prefix source wrapper. An explicit
-`RPU_SOURCE_OPS` value, including empty, remains authoritative.
+The open-loop runner sets `RPU_SOURCE_OPS=1` before backend import by
+default, selecting the bounded Vision, Language Prefill and Action source
+paths. `RPU_SOURCE_OPS=0` selects reference paths. A direct import with the
+variable absent leaves source kernels off; caller selection remains authoritative.
 Both modes use half I/O weights, half GEMM outputs with ACC32, and half positive
 Euler updates. Time/Ada stays a one-time CPU FP32 precompute uploaded in FP16;
 normalization and public outputs remain CPU FP32. The historical FP32 host

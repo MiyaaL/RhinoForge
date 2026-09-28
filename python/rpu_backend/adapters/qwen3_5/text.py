@@ -337,15 +337,15 @@ _PLANAR_LANG_SOURCE_OPS = ("qkv", "qkv_zba", "compact_qkv", "gateup")
 
 def _selected_planar_lang_source_ops(rpu_backend):
     """Return the immutable native planar selection before weight mutation."""
-    source_tokens = os.environ.get("RPU_SOURCE_OPS", "").split(",")
-    env_selected = "lang" in source_tokens
+    source_selector = os.environ.get("RPU_SOURCE_OPS", "")
+    env_selected = source_selector == "1" or "lang" in source_selector.split(",")
     extension = getattr(rpu_backend, "_cpp_ext", None)
     enabled_query = getattr(extension, "_source_lang_enabled", None)
     selected_query = getattr(extension, "_source_lang_selected", None)
     if not callable(enabled_query) or not callable(selected_query):
         if env_selected:
             raise RuntimeError(
-                "RPU_SOURCE_OPS=lang requires a rebuilt RhinoForge linked "
+                "RPU_SOURCE_OPS=1 or lang requires a rebuilt RhinoForge linked "
                 "with a language-source-capable rpu_ops SDK"
             )
         return frozenset()
