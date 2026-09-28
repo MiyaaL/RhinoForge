@@ -41,6 +41,7 @@ from .text import (  # noqa: F401
     _text_config,
     _validate_text_install_options,
     _validate_layer_types,
+    _selected_planar_lang_source_ops,
     layer_types_to_is_full,
     install_qwen3_5_text_for_rpu,
     run_qwen3_5_text,
@@ -502,7 +503,7 @@ class Qwen3_5Adapter:
         # before any ownership claim, dtype conversion, or weight swizzle.
         # Constructor-time admission alone is insufficient across a delayed
         # install because checkpoint files may have changed in the meantime.
-        _admit_wall_cache_only_model(model)
+        cache_only = _admit_wall_cache_only_model(model)
         state = _qwen3_5_text_runtime_state(model)
         if state is not None:
             _sync_adapter_text_state(self, state)
@@ -523,6 +524,14 @@ class Qwen3_5Adapter:
         # Cold handle/environment settings must fail before live ownership is
         # claimed and before dtype conversion/weight swizzling can mutate the model.
         max_seq_len, _, _ = _validate_text_install_options(max_seq_len)
+        import rpu_backend as _rb
+
+        selected_planar_source = _selected_planar_lang_source_ops(_rb)
+        if selected_planar_source and not cache_only:
+            raise UnsupportedModelError(
+                "Wall planar language source GEMMs require the admitted "
+                "cache-only Wall Qwen3.5 checkpoint"
+            )
         if not _SWIZZLE_LOCK.acquire(blocking=False):
             raise RPUBackendError(
                 "Qwen3_5Adapter.to_rpu(): another Qwen3.5 swizzle is in progress."
@@ -564,7 +573,12 @@ class Qwen3_5Adapter:
             model.half()
             inner = getattr(model.model, "language_model", model.model)
             _out_emb = model.get_output_embeddings()
-            inner.to("rpu")
+            # Source planar weights must be packed from untouched CPU FP16
+            # tensors before any module-wide device move or swizzle. The
+            # installed fused handle owns the RPU weights; only the embedding
+            # table remains Python-visible to the Wall prefill path.
+            if not selected_planar_source:
+                inner.to("rpu")
 
             # ── Step A: text backbone (swizzle + create + set_weights) ──
             handle = install_qwen3_5_text_for_rpu(
@@ -572,7 +586,10 @@ class Qwen3_5Adapter:
                 model.config,
                 max_seq_len,
                 execution_config=getattr(model, "_rpu_execution", None),
+                _cpu_stage_weights=bool(selected_planar_source),
             )
+            if selected_planar_source:
+                inner.embed_tokens.to("rpu")
             self._handle = handle
             # Mirror the per-model GraphCache for adapter-level diagnostics.
             self._graph_cache = inner._rpu_qwen3_5.graph_cache
@@ -585,7 +602,6 @@ class Qwen3_5Adapter:
             # cache-only and deliberately owns the no-lm-head exception instead
             # of padding vocabulary semantics or pretending adjacent CausalLM
             # profiles are supported.
-            cache_only = _is_admitted_wall_cache_only(model)
             embed = inner.embed_tokens
 
             # lm_head on RPU via rpu_linear (aten::linear), exactly like Qwen3 — NOT

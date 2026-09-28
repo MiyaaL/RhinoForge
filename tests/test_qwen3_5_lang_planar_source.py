@@ -44,6 +44,55 @@ def test_language_source_selector_matches_native_before_weight_mutation(
         text._selected_planar_lang_source_ops(backend)
 
 
+@pytest.mark.parametrize("source_selected", (False, True))
+def test_wall_adapter_stages_source_weights_before_embedding_upload(
+    monkeypatch, source_selected,
+):
+    from rpu_backend.adapters import qwen3_5
+    from rpu_backend.runtime import hw_attrs
+
+    calls = []
+    embed = SimpleNamespace()
+    embed.to = lambda device: calls.append(("embedding", device)) or embed
+    inner = SimpleNamespace(embed_tokens=embed)
+    inner.to = lambda device: calls.append(("backbone", device)) or inner
+    model = SimpleNamespace(
+        model=SimpleNamespace(language_model=inner),
+        config=SimpleNamespace(),
+        half=lambda: calls.append(("half",)),
+        get_output_embeddings=lambda: None,
+    )
+    adapter = object.__new__(qwen3_5.Qwen3_5Adapter)
+    adapter.model = model
+    adapter._rpu_is_ready = False
+    adapter._handle = None
+    adapter._graph_cache = None
+
+    monkeypatch.setattr(qwen3_5, "_admit_wall_cache_only_model", lambda _: True)
+    monkeypatch.setattr(qwen3_5, "_qwen3_5_text_runtime_state", lambda _: None)
+    monkeypatch.setattr(qwen3_5, "_validate_text_install_options", lambda _: (512, 0, 0))
+    monkeypatch.setattr(qwen3_5, "_selected_planar_lang_source_ops",
+                        lambda _: frozenset({"qkv"}) if source_selected else frozenset())
+    monkeypatch.setattr(qwen3_5, "_claim_live_instance", lambda _: None)
+    monkeypatch.setattr(hw_attrs, "validate_preinstall", lambda _: None)
+    monkeypatch.setattr(hw_attrs, "validate_postinstall", lambda _: None)
+    monkeypatch.setattr(hw_attrs, "install_hw_attr_validator", lambda _: None)
+
+    def install(backbone, config, max_seq_len, **kwargs):
+        assert backbone is inner and max_seq_len == 512
+        calls.append(("install", kwargs["_cpu_stage_weights"]))
+        inner._rpu_qwen3_5 = SimpleNamespace(graph_cache=object())
+        return 42
+
+    monkeypatch.setattr(qwen3_5, "install_qwen3_5_text_for_rpu", install)
+    assert adapter.to_rpu(max_seq_len=512) is model
+    assert calls == (
+        [("half",), ("install", True), ("embedding", "rpu")]
+        if source_selected else
+        [("half",), ("backbone", "rpu"), ("install", False)]
+    )
+
+
 def test_compact_selection_requires_native_feature_and_remains_qkv_exclusive(
     monkeypatch,
 ):
