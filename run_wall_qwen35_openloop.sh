@@ -47,13 +47,13 @@ the recorded master-arm absolute trajectory. It never commands a robot.
 
 WALL_QWEN35_OPT=1 (default): Vision 1 + Language/Prefill 1 + Action 1 Graph.
 It also enables padded on-device embedding and caching allocation for the
-live Wall policy. The default embedding kernel remains the release implementation.
+live Wall policy. Source packed embedding runs inside the Vision Graph.
 WALL_QWEN35_OPT=0: Vision 3 + Language/Prefill 3 + Action 10 Graphs on this episode.
 It retains the legacy embedding path and leaves allocator selection unchanged.
 RPU_SOURCE_OPS=1 (default): source kernels for Vision, Language Prefill and
 Action, including Action Prefix copy. RPU_SOURCE_OPS=0: reference kernels
-throughout. Source selection is independent of WALL_QWEN35_OPT; embedding
-stays reference.
+throughout. Source selection is independent of WALL_QWEN35_OPT.
+Image resize, normalization and patch packing remain on CPU in both arms.
 Source Language Prefill uses the conv/GDR fusion by default. Set
 RPU_QWEN35_LANG_FUSION=0 for the unfused comparison arm.
 Both arms use FP16 Action I/O/Euler with FP32 GEMM accumulation; time/Ada

@@ -37,7 +37,9 @@ library, alongside the complete reference asset. Builds locate it with
 `rpu_ops_DIR`; an installed SDK is discovered through `rpu_ops.get_prefix()`.
 `RPU_SOURCE_OPS=1` selects the bounded Wall Vision, Language Prefill and Action
 source paths, including Action Prefix copy; `0` uses reference kernels. The Wall open-loop
-shell runner defaults to `1` and accepts only `0/1`. Embedding stays reference. `WALL_QWEN35_OPT` controls execution planning independently. Generic
+shell runner defaults to `1` and accepts only `0/1`. Optimized packed source
+Vision includes embedding in its Graph; the reference arm retains its immediate
+gather. `WALL_QWEN35_OPT` controls execution planning independently. Generic
 imports with no source setting keep source off; named selectors and the empty
 reference selector remain available to direct component diagnostics. Shape,
 aliasing, address and core-count guards run before selection. The separate
@@ -53,7 +55,7 @@ documented finite input range. This experimental operator selection does not
 extend the model support profile.
 
 `RPU_SOURCE_OPS=vision` selects the complete source operator path for the bounded
-Wall Qwen3.5 FP16 tower. It requires source ABI 6, eight cores, hidden 1024,
+Wall Qwen3.5 FP16 tower. It requires a compatible ABI 6 or 10 SDK, eight cores, hidden 1024,
 merger output 2048, and single-frame even image grids up to 14x14. Three images
 may share one packed call, up to 588 rows. Unsupported source calls fail before
 launch instead of mixing reference operators into the selected Vision graph.
@@ -65,7 +67,7 @@ selectors retain their existing single-core contracts. See
 [Vision source validation](vision_source_integration.md) for reproduction and
 the distinction between integration, numerical quality and release support.
 
-The private Wall prefill assembly path uses
+The source-off private Wall prefill assembly path uses
 `rpu::gather_embedding_padded(vocab, ids, valid_rows, output_rows)` outside
 Graph capture. It accepts only the exact FP16 `[256277,2048]` vocabulary,
 CPU-validated int32 IDs and at most 384 output rows. The default path gathers
@@ -75,6 +77,14 @@ the distinct ABI 6 `gather_embedding_f16` source program, which performs both
 operations. Both paths reset temporary SPM before and after the synchronous
 kernel/DMA sequence. The source program and local receipts are diagnostic and
 do not replace a release-owner-admitted combined operator asset.
+
+Optimized packed source Vision instead owns the embedding launch and its
+temporary SPM inside the retained Graph. IDs occupy stable bucketed storage
+with a `-1` padding suffix; every request refreshes the IDs and the mutable
+destination address. The adapter checks the native embedding parameters before
+weight transformation. Image preprocessing remains on CPU. The separate RPU
+preprocessing prototype is disabled by default after numerical and device-hang
+failures; its explicit standalone diagnostic flag never installs it in Wall.
 
 The optimized Wall Action path uses ABI 6 `copy_physical_prefix_f16` to copy the
 six physical K/V prefixes and clear the 64-row bucket gap. With the one-Graph

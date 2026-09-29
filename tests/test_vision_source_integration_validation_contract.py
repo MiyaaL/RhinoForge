@@ -147,7 +147,8 @@ def test_owned_checkpoint_tensor_breaks_safetensors_mapping_alias(tmp_path):
         assert torch.equal(handle.get_tensor("weight"), expected)
 
 
-def test_source_ops_runtime_identity_binds_library_manifest_and_sources(tmp_path):
+@pytest.mark.parametrize("abi_version", [6, 10])
+def test_source_ops_runtime_identity_binds_library_manifest_and_sources(tmp_path, abi_version):
     validation = _load_module()
     root = tmp_path / "rpu_ops"
     source = root / "kernels/gemm/vision/vision_qkv.rc"
@@ -161,7 +162,7 @@ def test_source_ops_runtime_identity_binds_library_manifest_and_sources(tmp_path
     share.mkdir(parents=True)
     build = {
         "schema": "rpu-ops-build-v1",
-        "abi_version": 6,
+        "abi_version": abi_version,
         "sources": {
             "gemm/vision/vision_qkv.rc": {
                 "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
@@ -170,11 +171,11 @@ def test_source_ops_runtime_identity_binds_library_manifest_and_sources(tmp_path
         },
     }
     (share / "build.json").write_text(json.dumps(build))
-    (share / "catalog.json").write_text('{"abi_version": 6, "kernels": []}\n')
+    (share / "catalog.json").write_text(json.dumps({"abi_version": abi_version, "kernels": []}))
     loaded = {
         "schema": "rhinoforge-rpu-ops-identity-v1",
-        "abi_version": 6,
-        "soname": "librpu_ops.so.6",
+        "abi_version": abi_version,
+        "soname": f"librpu_ops.so.{abi_version}",
         "sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
         "path": str(library),
     }
@@ -189,6 +190,20 @@ def test_source_ops_runtime_identity_binds_library_manifest_and_sources(tmp_path
     source.write_text("different source\n")
     with pytest.raises(RuntimeError, match="source identity mismatch"):
         validation.source_ops_runtime_identity(root, backend)
+
+
+@pytest.mark.parametrize("abi_version", [6.0, 10.0, True, "6", 7])
+def test_source_ops_runtime_identity_rejects_invalid_abi_type_or_version(tmp_path, abi_version):
+    validation = _load_module()
+    backend = SimpleNamespace(_cpp_ext=SimpleNamespace(_source_ops_loaded_identity={
+        "schema": "rhinoforge-rpu-ops-identity-v1",
+        "abi_version": abi_version,
+        "soname": f"librpu_ops.so.{abi_version}",
+        "sha256": "0" * 64,
+        "path": str(tmp_path / "unopened-library.so"),
+    }))
+    with pytest.raises(RuntimeError, match="Vision ABI 6 or 10"):
+        validation.source_ops_runtime_identity(tmp_path, backend)
 
 
 def test_source_ops_runtime_identity_rejects_manifest_path_escape(tmp_path):

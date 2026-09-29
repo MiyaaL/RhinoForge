@@ -18,8 +18,8 @@
 //
 // Encoding runs as a KV_FIRST two-phase bidirectional pass (mirrors gemma):
 //   Phase 1 emit_kv_first_body()   — LN1 → Q/K/V Linear+bias → 2D-rope → insert
-//                                    all K/V at absolute pos → stash rope'd Q to DDR.
-//   Phase 2 build_layer_subgraph() — load Q back → SDPA over full KV (bidir) →
+//                                    all K/V at absolute pos → preserve rope'd Q.
+//   Phase 2 build_layer_subgraph() — consume Q → SDPA over full KV (bidir) →
 //                                    o_proj+AllReduce+resid → LN2 → fc1+GELU →
 //                                    fc2+AllReduce+resid.
 #pragma once
@@ -103,7 +103,9 @@ public:
     //             is the COL-parallel bias convention. NOT the row-parallel
     //             fill+broadcast one.
     // Position embeddings are computed by the adapter with HF's implementation
-    // and supplied to forward() as a mutable-DMA source.
+    // and supplied to forward() as a mutable-DMA source. Source Vision uses
+    // [8,N,hidden/8] col shards (legacy [N,hidden] is also accepted); temporal
+    // reference uses col shards, and spatial reference keeps [N,hidden].
     void set_patch_embed(const at::Tensor& pe_w, const at::Tensor& pe_b);
 
     // set_merger — opt into the in-graph patch merger (runs as a post_layers_fn,
@@ -214,7 +216,9 @@ public:
         at::IntArrayRef fusion_row_starts = {},
         int64_t temporal_num_frames = 1,
         int64_t camera_batch_count = 1,
-        at::IntArrayRef image_patch_counts = {});
+        at::IntArrayRef image_patch_counts = {},
+        const std::optional<at::Tensor>& embedding_vocab = std::nullopt,
+        const std::optional<at::Tensor>& embedding_ids = std::nullopt);
 
 protected:
     // Graph-plan hooks + SPM layout + per-layer build (framework calls these).
@@ -260,9 +264,9 @@ protected:
 
     // emit_merger — post_layers_fn hook: patch merger, once per
     // forward, AFTER the layer loop, inside the same graph scope. Reads the
-    // tower's FULL [S, hidden] output back from output_tensor() DDR in chunks
-    // (the tower is KV_FIRST-chunked, so at post_layers time the complete result
-    // lives in DDR, not SPM) and applies LN → reshape [cs,hidden]→[cs/4,hidden*4]
+    // tower's full [S, hidden] output in chunks, from persistent SPM for source
+    // or output_tensor() DDR for reference, and applies
+    // LN → reshape [cs,hidden]→[cs/4,hidden*4]
     // → fc1(col)+GELU → fc2(row)+all_reduce → writes merged_buf_ DDR. Only
     // registered when set_merger() was called.
     void emit_merger();
@@ -277,6 +281,7 @@ private:
     // Stable DDR ownership across every retained Graph signature. Host expands
     // the selected (h,w) rows before each forward; preload replays the DMA.
     at::Tensor source_rope_cos_, source_rope_sin_;
+    std::vector<int16_t> source_rope_positions_;
     at::Tensor position_idx_keepalive_;
     int64_t max_hw_ = 0;
     bool has_rope_ = false;
@@ -290,7 +295,7 @@ private:
     // not just its DDR address. Recreating narrow() inside an emitter is unsafe.
     std::vector<std::array<at::Tensor, 3>> spatial_k_caches_;
     std::vector<std::array<at::Tensor, 3>> spatial_v_caches_;
-    at::Tensor q_ddr_buf_;   // KV_FIRST Phase1→Phase2 的 rope 后 Q（DDR 暂存）
+    at::Tensor q_ddr_buf_;   // Reference KV_FIRST Q staging; source keeps Q in SPM.
 
     // G0.5 K=6 factorized temporal attention. Only the temporal SDPA caches
     // live in DDR; Q/K/attention-output staging stays in SPM per camera.
@@ -301,6 +306,7 @@ private:
     int64_t temporal_patches_per_frame_ = 0;
     int64_t current_temporal_num_frames_ = 1;
     bool current_compact_step0_ = false;
+    bool current_step0_pos_sharded_ = false;
     bool has_temporal_ = false;
 
     // ── STEP 0 state (set_patch_embed / emit_step0) ─────────────────────────────
@@ -326,6 +332,9 @@ private:
     // would bake forward #1's address and silently feed stale pixels thereafter.
     uint64_t pixel_src_base_ = 0;
     uint64_t step0_pos_src_base_ = 0;
+    at::Tensor embedding_vocab_, embedding_ids_;
+    int64_t embedding_rows_ = 0, embedding_output_rows_ = 0;
+    uint64_t embedding_dst_base_ = 0;
     // Owning refs for the two bases above — the graph dereferences them at
     // execution, i.e. after forward() has returned.
     at::Tensor pixel_src_ref_;

@@ -4,11 +4,18 @@ Wall Vision 前置路径继承 `WALL_QWEN35_OPT=1`（未设置时也是 policy �
 启用板上 FP16 padded embedding，并在策略存活期间启用缓存分配器。open-loop runner
 使用独立的 `RPU_SOURCE_OPS=0/1` 开关，默认在 backend 导入前设为 `1`：
 `1` 同时启用 Vision、Language Prefill 和 Action 源码 kernel（包括 Action Prefix
-copy），`0` 全部使用 reference kernel；embedding 保持 reference。
+copy），`0` 全部使用 reference kernel。优化后的 packed Wall source 路径把
+embedding 放进 Vision Graph，source 关闭时保留 reference gather。图像解码、resize、
+normalize、patch packing、tokenization 和几何元数据仍由 CPU 处理。
 调用方设置经过 `ENV_SH` 激活和 sudo 后仍生效，`ENV_SH` 中的旧 selector 被忽略。
 关闭策略或安装失败时恢复原分配器设置。`WALL_QWEN35_OPT=0` 保留旧
-embedding 路径且不改变分配器设置，无需新增环境变量。默认 kernel
-仍为 release；ABI 6 的 `gather_embedding_f16` source 仅供诊断，不具备发布资格。
+embedding 路径且不改变分配器设置，无需新增环境变量。`gather_embedding_f16`
+仍为本地 source candidate，本次集成不改变 release 准入状态。
+
+独立 RPU 图像预处理原型已有数值错误和设备挂起记录，默认隔离。只有显式设置
+`RPU_WALL_QWEN35_PREPROCESS_DIAGNOSTIC=1`，其 Python 构造器和 native 入口才允许
+独立诊断；否则 availability 为 false。该开关不会把原型接入 Wall policy。
+详见[诊断边界](vision_source_integration.md#wall-host-and-graph-boundary)。
 
 `RPU_QWEN35_LANG_FUSION=1` 在完整 Language source 路径中启用实验性的
 Conv/GDR 两算子 prefill 融合；`0` 保留未融合对照。Wall open-loop 脚本默认

@@ -65,7 +65,7 @@ Require every release `binary_Nx1_NxC`, `binary_1xC_NxC` and
 `binary_Bx1xC_BxNxC` variant, and the release `l2norm`, to disappear in both
 stages when `bcast` and `l2norm` are selected.
 For the complete Wall Vision component diagnostic, select `RPU_SOURCE_OPS=vision`
-before import and verify ABI 6 before weight conversion. Use an empty selector for the
+before import and verify the installed ABI 6 or 10 identity before weight conversion. Use an empty selector for the
 Reference Vision arm so the component comparison changes only Vision.
 Check every retained Vision compute node against the source entry list; test
 aligned cache/weight ownership, expanded RoPE refresh, independent merger LN
@@ -74,6 +74,13 @@ immutable and report checkpoint-to-FP16 rounding separately. Keep downstream
 Prefill and Action stability outside the Vision component acceptance decision.
 The runnable verifier and build instructions are
 in [Vision source integration](../docs/vision_source_integration.md).
+For source Vision DMA changes, compare the original and candidate FP16 outputs
+exactly, then run the independent FP32 and retained-Graph gates at both 392 and
+588 rows. Check that persistent hidden scratch survives STEP0/encoder/merger,
+Q survives the KV/compute boundary, and sharded position addition preserves
+column order. Keep the public encoder output and debug snapshots valid. Count
+explicit DMA separately from compute-internal K/V and weight traffic; profile
+with the actual bus-counter frequency and keep raw traces outside Git.
 For the Wall pre-Vision embedding path, inherit the cold
 `WALL_QWEN35_OPT` selection: optimized mode installs padded
 gather and enables caching allocation until close (also restored on install
@@ -206,6 +213,16 @@ rebuild/reinstall the extension before verifying new files on the board.
    diagnostic payloads.
 
 ## Save a reusable answer
+
+For Wall preprocessing and Vision boundary work, keep the known-failing RPU
+preprocessing prototype quarantined behind its standalone diagnostic opt-in;
+the policy and open-loop receipt must continue to identify CPU preprocessing.
+The prototype owns a separate GraphCache. Verify
+Pillow pixel/FP16 parity, geometry A/B/A, changed contents at stable input
+addresses and retained fresh outputs before timing. Metadata reuse must compare
+actual grids, token layouts and positions. Bucketed embedding inside Vision
+must refresh input IDs and the output DMA address even under fast replay; test
+different real prefix lengths within the same physical bucket.
 
 When packing independent image streams, update the
 [three-stage contract](concepts/three-stage-chunk-plan.md), Graph replay-count

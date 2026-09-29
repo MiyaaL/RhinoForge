@@ -199,6 +199,7 @@ INTERNAL_HW_ATTRS_TRANSITIONAL: frozenset[str] = frozenset({
     "_rpu_vision_position_idx_keepalive",
     "_rpu_vision_position_idx_cpu", "_rpu_vision_position_idx_grid",
     "_rpu_vision_position_idx_cache_key",
+    "_rpu_vision_metadata_cache",
     "_rpu_vision_step0",
     "_rpu_vision_patch_embed_w", "_rpu_vision_patch_embed_b",
     "_rpu_vision_pe_w_swz", "_rpu_vision_pe_b_rpu",

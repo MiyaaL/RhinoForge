@@ -5,13 +5,23 @@ enables padded on-device FP16 embedding and caching allocation during the live
 policy. Source selection is independent: the open-loop shell runner accepts only
 `RPU_SOURCE_OPS=0/1`, defaulting to `1` before backend import. `1` enables
 Vision, Language Prefill and Action source kernels (including Action Prefix
-copy); `0` uses reference kernels throughout. Embedding remains reference. Caller selection
+copy); `0` uses reference kernels throughout. The optimized packed source
+Wall path gathers embedding inside Vision's Graph; source-off retains its
+reference gather. Image decoding, resize, normalization, patch packing,
+tokenization and geometry metadata remain on CPU. Caller selection
 survives `ENV_SH` activation and sudo; stale selectors in `ENV_SH` are ignored.
 The previous allocator setting is restored on close or installation failure.
 `WALL_QWEN35_OPT=0` retains the legacy embedding path and does not change the
-allocator setting. No additional environment switch is required. The default
-embedding program remains the release implementation; the ABI 6 source
-`gather_embedding_f16` remains diagnostic and non-release-eligible.
+allocator setting. No additional environment switch is required. Source
+`gather_embedding_f16` remains a local source candidate; this integration does
+not change its release admission.
+
+The separate RPU image-preprocessing prototype is quarantined after numerical
+corruption and a device hang. Its Python constructor and native operation
+require exact `RPU_WALL_QWEN35_PREPROCESS_DIAGNOSTIC=1`; availability is false
+otherwise. This flag only admits standalone diagnostics and never installs the
+prototype in the Wall policy. See the
+[diagnostic boundary](vision_source_integration.md#wall-host-and-graph-boundary).
 
 `RPU_QWEN35_LANG_FUSION=1` selects the experimental two-program conv/GDR
 prefill mixer with the complete language source set. `0` retains the unfused

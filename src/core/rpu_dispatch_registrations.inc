@@ -3,6 +3,10 @@
 // not an independently compiled registration component.
 
 TORCH_LIBRARY(rpu, m) {
+  m.def("wall_qwen35_preprocess_available() -> bool", TORCH_FN(rpu_wall_qwen35_preprocess_available));
+  m.def("wall_qwen35_preprocess(Tensor[] raw, Tensor(b!)[] intermediate, "
+        "Tensor[] horizontal, Tensor[] vertical, Tensor lut, Tensor(a!) output, int[] geometry) -> ()",
+        TORCH_FN(rpu_wall_qwen35_preprocess));
   m.def("conv2d_mc_nhwc(Tensor input_nhwc, Tensor weight_nhwc, Tensor? bias, int[] stride, int[] padding, int[] dilation, int core_num) -> Tensor");
   m.def("rms_norm(Tensor input, int[] normalized_shape, Tensor weight, float eps=1e-5) -> Tensor");
   // RoPE: apply_rotary_pos_emb(query, key, cos, sin, position_ids) -> (query_rot, key_rot)
@@ -621,7 +625,8 @@ TORCH_LIBRARY(rpu, m) {
         "Tensor? step0_pos=None, "
         "Tensor(a!)? fusion_target=None, int[] fusion_row_starts=[], "
         "int temporal_num_frames=1, int camera_batch_count=1, "
-        "int[] image_patch_counts=[]) -> Tensor");
+        "int[] image_patch_counts=[], Tensor? embedding_vocab=None, "
+        "Tensor? embedding_ids=None) -> Tensor");
 
   // Qwen2.5-VL Vision Encoder. See src/fused/rpu_qwen25vl_vision_model.cpp.
   m.def("qwen25vl_vision_create", TORCH_FN(rpu_qwen25vl_vision_create));

@@ -377,6 +377,40 @@ def _visual_run_starts(input_ids_cpu, image_token_id, split_sizes):
     return starts
 
 
+def _vision_metadata_cache(vision_model):
+    cache = vars(vision_model).get("_rpu_vision_metadata_cache")
+    if cache is None:
+        cache = {}
+        vision_model._rpu_vision_metadata_cache = cache
+    return cache
+
+
+def _cached_vision_grid(vision_model, grid, merge):
+    cache = _vision_metadata_cache(vision_model)
+    previous = cache.get("grid")
+    if previous is None or previous[0] != merge or not torch.equal(previous[1], grid):
+        rows, _ = _validate_vision_grid(grid, merge, "Qwen3.5 vision forward")
+        previous = (merge, grid.clone(), tuple(tuple(row) for row in rows),
+                    tuple(t*h*w for t,h,w in rows))
+        cache["grid"] = previous
+    return previous[2], previous[3]
+
+
+def _cached_visual_run_starts(vision_model, ids, image_token_id, grid):
+    """One content-keyed layout; same storage/shape does not imply same tokens."""
+    cache = _vision_metadata_cache(vision_model)
+    merge = int(vision_model.config.spatial_merge_size)
+    previous = cache.get("token_layout")
+    if (previous is not None and previous[0] == (image_token_id, merge)
+            and torch.equal(previous[1], grid) and torch.equal(previous[2], ids)):
+        return previous[3]
+    rows, _ = _validate_vision_grid(grid, merge, "Qwen3.5 vision fuse")
+    splits = [t * h * w // (merge * merge) for t, h, w in rows]
+    starts = _visual_run_starts(ids, image_token_id, splits)
+    cache["token_layout"] = ((image_token_id, merge), grid.clone(), ids.clone(), starts)
+    return starts
+
+
 def _qwen3_5_vision_destroy_handle(h: int) -> None:
     try:
         torch.ops.rpu.qwen3_5_vision_destroy(h)
@@ -386,13 +420,34 @@ def _qwen3_5_vision_destroy_handle(h: int) -> None:
 
 def _require_packed_spatial_vision_native() -> None:
     """Fail before weight loading/conversion when Python and native ABIs differ."""
+    source_selector = os.environ.get("RPU_SOURCE_OPS", "")
+    source_requested = source_selector == "1" or "vision" in source_selector.split(",")
+    native_selection = getattr(
+        getattr(rpu_backend, "_cpp_ext", None), "_source_vision_enabled", None
+    )
+    source_vision = source_requested or (
+        native_selection is not None and native_selection()
+    )
+    # Source packed Vision gathers the text bucket in the same Graph. The old
+    # packed ABI can accept image lengths but cannot receive these operands.
+    # Check the positional suffix as well as names/types before any weights
+    # are transformed; an installed older extension must remain retryable.
+    required = [("image_patch_counts", "List[int]")]
+    if source_vision:
+        required.extend((("embedding_vocab", "Optional[Tensor]"),
+                         ("embedding_ids", "Optional[Tensor]")))
     try:
         schema = torch.ops.rpu.qwen3_5_vision_forward.default._schema
-        compatible = "image_patch_counts" in {arg.name for arg in schema.arguments}
-    except AttributeError:
+        arguments = [(arg.name, str(arg.type)) for arg in schema.arguments]
+        start = arguments.index(required[0])
+        compatible = arguments[start:start + len(required)] == required
+    except (AttributeError, ValueError):
         compatible = False
     if not compatible:
-        raise RuntimeError("Wall packed vision requires rebuilding the native extension")
+        capability = "source vision with deferred embedding" if source_vision else "packed vision"
+        raise RuntimeError(
+            f"Wall {capability} requires rebuilding the native extension"
+        )
 
 
 def _make_dummy_vision_kv_caches(
@@ -622,6 +677,50 @@ def _rollback_qwen3_5_vision_install(vision_model) -> None:
         model_state["forward"] = original_forward
 
 
+def _ensure_vision_installed(model, vision_model):
+    """Reuse a validated installation while checking its owners and poison flags.
+
+    The public installer still performs the complete transactional audit. The
+    hot path compares owned objects directly, avoiding nn.Module's repeated
+    attribute lookup and a second traversal of converted weights.
+    """
+    state = vars(vision_model)
+    metadata = state.get("_rpu_vision_metadata_cache", {})
+    stamp = metadata.get("installation")
+    if stamp is not None:
+        owners, blocks, packed = stamp
+        finalizer = state.get("_rpu_vision_handle_finalizer")
+        if (not state.get("_rpu_vision_installing", False)
+                and all(state.get(name) is owner for name, owner in owners)
+                and finalizer is not None and finalizer.alive
+                and "_rpu_vision_graph_key" in state and "_rpu_vision_graph_sig" in state
+                and (not state.get("_rpu_vision_step0") or all(name in state for name in (
+                    "_rpu_vision_step0_pos_grid", "_rpu_vision_step0_pos",
+                    "_rpu_vision_step0_pos_temporal_num_frames",
+                    "_rpu_vision_step0_pos_camera_batch_count")))
+                and state.get("_wall_qwen35_packed_vision", False) == packed
+                and (not packed or (
+                    state["_rpu_vision_kv_cache"].batch_size == 3 and
+                    state["_rpu_vision_kv_cache"].max_seq_len == 196))
+                and vision_model.blocks is blocks
+                and len(blocks) == state["_rpu_vision_num_layers"]
+                and all(vars(block).get("_rpu_qwen3_5_vision_weights_converted") is True
+                        and not vars(block).get("_rpu_qwen3_5_vision_conversion_started", False)
+                        for block in blocks)
+                and state["_rpu_vision_graph_cache"].max_entries()
+                    == state["_rpu_vision_graph_max_entries"]):
+            return
+    install_qwen3_5_vision_for_rpu(model)
+    names = set(_QWEN3_5_VISION_READY_ATTRS) - {
+        "_rpu_vision_graph_key", "_rpu_vision_graph_sig"}
+    names.update(("forward", "_rpu_vision_pe_w_swz", "_rpu_vision_pe_b_rpu",
+                  "_rpu_vision_merger_refs"))
+    _vision_metadata_cache(vision_model)["installation"] = (
+        tuple((name, state.get(name)) for name in names), vision_model.blocks,
+        state.get("_wall_qwen35_packed_vision", False),
+    )
+
+
 def install_qwen3_5_vision_for_rpu(
     model,
     *,
@@ -737,6 +836,10 @@ def _install_qwen3_5_vision_for_rpu_impl(
             "RPU_SOURCE_OPS changed after native initialization; start a fresh process"
         )
     if source_vision:
+        if not packed_spatial:
+            # The same native revision also admits per-core STEP0 positions
+            # for standalone source Vision; old packed-only builds do not.
+            _require_packed_spatial_vision_native()
         if (
             int(cfg.out_hidden_size) != 2048
             or spatial_merge_size != 2
@@ -1013,6 +1116,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
     cache = self._rpu_vision_kv_cache
     fusion_target = kwargs.pop("_rpu_fusion_target", None)
     fusion_run_starts = kwargs.pop("_rpu_fusion_run_starts", None)
+    embedding = kwargs.pop("_rpu_embedding", None)
     temporal_num_frames = int(kwargs.pop("_rpu_temporal_num_frames", 1))
     camera_batch_count = int(kwargs.pop("_rpu_camera_batch_count", 1))
     if temporal_num_frames < 1:
@@ -1020,12 +1124,11 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
     if camera_batch_count not in (1, 3):
         raise ValueError("_rpu_camera_batch_count must be 1 or 3")
     grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.device.type != "cpu" else grid_thw
-    _validate_vision_grid(
-        grid_thw_cpu, spatial_merge_size, "Qwen3.5 vision forward")
+    grid_rows, patch_counts = _cached_vision_grid(self, grid_thw_cpu, spatial_merge_size)
+    bounded_spatial_grid = all(t == 1 and h <= 14 and w <= 14 for t,h,w in grid_rows)
     if getattr(self, "_rpu_vision_source", False):
         if (
-            not bool(torch.all(grid_thw_cpu[:, 0] == 1))
-            or not bool(torch.all(grid_thw_cpu[:, 1:] <= 14))
+            not bounded_spatial_grid
             or temporal_num_frames != 1
             or camera_batch_count != 1
             or hidden_states.dim() != 2
@@ -1039,8 +1142,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
     if packed_spatial:
         if (
             tuple(grid_thw_cpu.shape) != (3, 3)
-            or not bool(torch.all(grid_thw_cpu[:, 0] == 1))
-            or not bool(torch.all(grid_thw_cpu[:, 1:] <= 14))
+            or not bounded_spatial_grid
             or spatial_merge_size != 2
             or temporal_num_frames != 1 or camera_batch_count != 1
             or hidden_states.dim() != 2
@@ -1049,7 +1151,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
                 "Wall packed vision requires exactly three single-frame images "
                 "with even H/W <=14 patches and spatial_merge_size=2"
             )
-        image_patch_counts = tuple(int(x) for x in grid_thw_cpu.prod(-1).tolist())
+        image_patch_counts = patch_counts
         if hidden_states.size(0) != sum(image_patch_counts):
             raise ValueError("Wall packed vision pixel rows do not match image grids")
     step0_on = getattr(self, "_rpu_vision_step0", False)
@@ -1092,7 +1194,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
     k_caches = [cache.k_caches[i] for i in range(num_layers)]
     v_caches = [cache.v_caches[i] for i in range(num_layers)]
 
-    patches_per_image = grid_thw_cpu.prod(-1).tolist()  # [n_0, n_1, ...]
+    patches_per_image = patch_counts
     total_patches = sum(patches_per_image)
     if compact_input:
         if (
@@ -1143,6 +1245,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
     # its per-image output via the getter and cat (merge-then-cat). RPU_VISION_MERGER=0
     # leaves this off and falls back to the CPU merger over the cat'd last_hidden.
     merger_on = getattr(self, "_rpu_vision_has_merger", False)
+    sharded_step0_pos = temporal_num_frames > 1 or getattr(self, "_rpu_vision_source", False)
     step0_pos_all = None
     if step0_on:
         cached_grid = self._rpu_vision_step0_pos_grid
@@ -1155,7 +1258,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
             or not torch.equal(cached_grid, grid_thw_cpu)
         ):
             pos_cpu = type(self).fast_pos_embed_interpolate(self, grid_thw_cpu)
-            if temporal_num_frames > 1:
+            if sharded_step0_pos:
                 packed = []
                 pos_offset = 0
                 for _, n_i, _ in groups:
@@ -1208,17 +1311,24 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
                 f"position_idx rows {pos_idx_cpu.size(0)} != "
                 f"image_{i} patches {n_i}"
             )
-        if getattr(self, "_rpu_vision_rope_disable", False):
-            keepalive.narrow(0, 0, n_i).zero_()
-        else:
-            keepalive.narrow(0, 0, n_i).copy_(pos_idx_cpu.to(keepalive.device))
+        metadata = _vision_metadata_cache(self)
+        rope_disabled = bool(getattr(self, "_rpu_vision_rope_disable", False))
+        uploaded = metadata.get("position_upload")
+        if (uploaded is None or uploaded[0] is not keepalive
+                or uploaded[1] != rope_disabled
+                or not torch.equal(uploaded[2], pos_idx_cpu)):
+            if rope_disabled:
+                keepalive.narrow(0, 0, n_i).zero_()
+            else:
+                keepalive.narrow(0, 0, n_i).copy_(pos_idx_cpu.to(keepalive.device))
+            metadata["position_upload"] = (keepalive, rope_disabled, pos_idx_cpu.clone())
 
         cache.reset_to_position(0)
 
         embed_i_3d = embed_i.unsqueeze(0).contiguous()
         if step0_pos_all is None:
             step0_pos_i = None
-        elif temporal_num_frames > 1:
+        elif sharded_step0_pos:
             step0_pos_i = step0_pos_all[i]
         else:
             step0_pos_i = step0_pos_all.narrow(0, offset, n_i)
@@ -1235,6 +1345,15 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
             camera_batch_count,
             image_patch_counts,
         )
+        embedding_key = ()
+        if embedding is not None:
+            if not packed_spatial or not direct_fusion or not step0_on:
+                raise ValueError("in-Graph embedding requires packed Wall STEP0 and direct fusion")
+            op_args += tuple(embedding)
+            embedding_key = (
+                int(embedding[1].numel()) if self._rpu_vision_source
+                else int(kwargs.get("_rpu_embedding_valid_rows", embedding[1].numel())),
+                int(fusion_target.shape[1]))
 
         if getattr(self, "_rpu_vision_graph_disable", False):
             # Diagnostic fallback; every kernel incurs one host↔RPU round trip.
@@ -1249,6 +1368,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
                 temporal_num_frames, camera_batch_count, direct_fusion,
                 compact_input, tuple(embed_i.shape),
                 image_patch_counts,
+                embedding_key,
             )
             if self._rpu_vision_graph_key != key:
                 # A bounded one-entry cache evicts on a changed triple. Larger
@@ -1268,6 +1388,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
                         num_layers, temporal_num_frames, camera_batch_count,
                         int(direct_fusion), int(compact_input),
                         *image_patch_counts,
+                        *embedding_key,
                     ],
                     dtypes=[torch.float16],
                 )
@@ -1351,6 +1472,7 @@ def _resolve_prefill_position_ids(
     attention_mask,
     past_key_values,
     mm_token_type_ids,
+    metadata=None,
 ):
     """Use caller positions when present; otherwise run HF's M-RoPE builder.
 
@@ -1380,13 +1502,26 @@ def _resolve_prefill_position_ids(
                 "Qwen3.5 supplied position_ids must exactly cover the current "
                 f"input length {sequence_length}."
             )
+        padded_length = (int(hidden.shape[1]) if isinstance(hidden, torch.Tensor)
+                         and hidden.dim() == 3 else sequence_length)
+        cached = None if metadata is None else metadata.get("prefill_positions")
+        if (cached is not None and cached[0] == (sequence_length, padded_length)
+                and torch.equal(cached[1], raw)):
+            fusion.rope_deltas = cached[3]
+            return cached[2]
         position_ids = _normalize_prefill_position_ids(
             raw,
             real_len=sequence_length,
-            padded_len=sequence_length,
+            padded_len=padded_length,
         ).long().contiguous()
-        delta = int(position_ids.max().item()) + 1 - sequence_length
+        delta = int(position_ids[:, :sequence_length].max().item()) + 1 - sequence_length
         fusion.rope_deltas = torch.tensor([[delta]], dtype=torch.long)
+        if metadata is not None:
+            # Own the canonical result: inference tensors have no reliable
+            # version counter and the caller may overwrite the same storage.
+            position_ids = position_ids.clone()
+            metadata["prefill_positions"] = (
+                (sequence_length, padded_length), raw.clone(), position_ids, fusion.rope_deltas)
         return position_ids
 
     if mm_token_type_ids is None:
@@ -1439,7 +1574,7 @@ def _expand_visual_mask_for_hidden(visual_mask, hidden):
 def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
                        *, attention_mask=None, video_grid_thw=None,
                        position_ids=None, mm_token_type_ids=None,
-                       past_key_values=None, **kw):
+                       past_key_values=None, embedding=None, **kw):
     """Run the vision tower + fuse into ``hidden``; return ``(hidden, position_ids)``.
 
     ``model`` is the top ``Qwen3_5ForConditionalGeneration``; ``model.model`` is the
@@ -1463,7 +1598,7 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
     # RPU only when an image actually arrives.
     # The installer is a cheap locked no-op after commit and also validates
     # that an apparent existing handle still has a live finalizer.
-    install_qwen3_5_vision_for_rpu(model)
+    _ensure_vision_installed(model, vision_model)
 
     if image_grid_thw is None:
         raise ValueError("Qwen3.5 vision fuse: image_grid_thw must accompany pixel_values.")
@@ -1475,17 +1610,15 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
     if input_ids is None:
         raise ValueError("Qwen3.5 vision fuse: input_ids required to locate image tokens.")
     input_ids_cpu = input_ids.to("cpu")
-    visual_mask = (input_ids_cpu == image_token_id)
-    n_visual_tokens = int(visual_mask.sum())
-    split_sizes = (image_grid_thw.detach().cpu().prod(-1) //
-                   int(vision_model.config.spatial_merge_size) ** 2).tolist()
-    if sum(split_sizes) != n_visual_tokens:
-        raise RuntimeError(
-            f"Qwen3.5 vision fuse: image embeds rows {sum(split_sizes)} "
-            f"!= image token count {n_visual_tokens}")
-
-    run_starts = _visual_run_starts(input_ids_cpu, image_token_id, split_sizes)
+    run_starts = _cached_visual_run_starts(
+        vision_model, input_ids_cpu, image_token_id, image_grid_thw.detach().cpu())
     direct_fusion = getattr(vision_model, "_rpu_vision_has_merger", False) and run_starts is not None
+    if embedding is not None and (not direct_fusion or not vision_model._rpu_vision_step0):
+        vocab, ids = embedding
+        ids = ids[:input_ids_cpu.numel()]
+        hidden = torch.ops.rpu.gather_embedding_padded(
+            vocab, ids, ids.numel(), hidden.shape[1]).unsqueeze(0)
+        embedding = None
     if direct_fusion:
         # The Wall padded gather already returns contiguous RPU FP16 storage.
         # Avoid recording a misleading [1,N,2048] aten::to wrapper when no
@@ -1497,9 +1630,10 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
             hidden = hidden.contiguous()
         with torch.no_grad():
             vision_model(
-                pixel_values.type(vision_model.dtype), grid_thw=image_grid_thw,
+                pixel_values.to(dtype=torch.float16), grid_thw=image_grid_thw,
                 return_dict=True, _rpu_fusion_target=hidden,
-                _rpu_fusion_run_starts=run_starts)
+                _rpu_fusion_run_starts=run_starts, _rpu_embedding=embedding,
+                _rpu_embedding_valid_rows=input_ids_cpu.numel())
     else:
         with torch.no_grad():
             image_outputs = fusion.get_image_features(
@@ -1507,7 +1641,7 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
         image_embeds = torch.cat(list(image_outputs.pooler_output), dim=0)
         hidden_cpu = hidden.to("cpu", dtype=torch.float16)
         visual_mask_expanded = _expand_visual_mask_for_hidden(
-            visual_mask, hidden_cpu
+            input_ids_cpu == image_token_id, hidden_cpu
         )
         hidden_cpu = hidden_cpu.masked_scatter(
             visual_mask_expanded, image_embeds.to("cpu", dtype=torch.float16))
@@ -1525,6 +1659,7 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
         attention_mask=attention_mask,
         past_key_values=past_key_values,
         mm_token_type_ids=mm_token_type_ids,
+        metadata=_vision_metadata_cache(vision_model),
     )
 
     # Push the decode M-RoPE offset (HF rope_deltas, set by compute_3d_position_ids)

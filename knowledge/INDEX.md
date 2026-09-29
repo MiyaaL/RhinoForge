@@ -9,6 +9,9 @@ and source remain authoritative; see [the schema](SCHEMA.md) and
 - [Wall language conv/GDR fusion](../docs/qwen35_linear_fusion.md): two-program
   prefill boundary, exact profile, cache/padding ownership and roofline limits.
 
+- [Wall source Vision boundary](../docs/vision_source_integration.md#wall-host-and-graph-boundary):
+  metadata invalidation, fast replay, bucketed embedding and quarantined image preprocessing.
+
 - [Architecture](../docs/architecture.md): runtime layers, FusedModelBase, SPM,
   Graph/batch execution, and DMA ownership.
 - [API reference](../docs/api_reference.md): supported Python and `torch.rpu`

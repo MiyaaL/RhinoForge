@@ -592,6 +592,27 @@ def test_fused_resize_patches_match_complete_images(dtype):
     assert torch.equal(actual, retained)
 
 
+@pytest.mark.parametrize("recording", [False, True])
+def test_image_worker_ranges_exist_only_while_recording(monkeypatch, recording):
+    import numpy as np
+    names = []
+
+    @contextlib.contextmanager
+    def scope(name):
+        names.append(name)
+        yield
+
+    monkeypatch.setattr(wall_preprocessing, "_profile_scope", scope)
+    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: recording)
+    image = Image.new("RGB", (64, 64), (1, 2, 3))
+    output = np.empty((4, 1536), dtype=np.float16)
+    wall_preprocessing._resize_and_pack(image, (32, 32), (0, 0, 64, 64), np.float16, output)
+    assert names == ([
+        "wall_qwen35_preprocess_resize",
+        "wall_qwen35_preprocess_fp16_normalize_patch_pack",
+    ] if recording else [])
+
+
 def test_digitize_state_negative_view_matches_materialized_values():
     value = torch.linspace(-1, 1, 26).reshape(1, 1, 26)
     negative = torch._neg_view(value)

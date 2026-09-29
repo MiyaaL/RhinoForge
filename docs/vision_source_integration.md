@@ -6,7 +6,7 @@ Use an empty `RPU_SOURCE_OPS` value for the independent reference arm and exact
 Prefill and Action do not execute in this component comparison. Known
 downstream reference-path anomalies therefore do not decide Vision accuracy.
 
-The current build uses the feature-branch `rpu_ops` ABI 6 SDK. The packaged
+The component verifier accepts `rpu_ops` ABI 6 and ABI 10 SDKs. The packaged
 RhinoForge extension records the exact SDK library SHA-256, ABI and SONAME.
 At import, the loader verifies and preloads that inode before executing the
 extension, then requires one unchanged mapped `librpu_ops` identity. A source
@@ -16,8 +16,9 @@ inconsistent.
 The published v2 component observations predate this ABI migration and were
 collected with ABI 4. They remain historical diagnostic evidence only: their
 numerical conclusions and kernel identities are not automatically transferable
-to ABI 6. Re-run every numerical, hard-semantic and retained-Graph gate against
-the exact ABI 6 library before making a current support or performance claim.
+to a different SDK or host implementation. Re-run every numerical,
+hard-semantic and retained-Graph gate against the exact installed library
+before making a current support or performance claim.
 
 The Wall shell runner now defaults to `RPU_SOURCE_OPS=1`, selecting Vision,
 Language Prefill and Action together (Language and Action require ABI 10);
@@ -44,7 +45,28 @@ conversion or launch. Source weights and caches have owned, stable,
 refreshed before retained preload DMA. Merger LayerNorm uses distinct output
 storage until FC1 has consumed it.
 
-The retained Vision Graph must use all 17 source programs and no reference
+For this single-chunk source profile, STEP0 writes replicated hidden states to
+one persistent SPM scratch allocation, sized for 588 rows. The encoder reuses
+it for residuals and the merger reads it directly, including both merger
+chunks at the maximum envelope. Every forward refreshes the scratch; no
+activation contents are reused across requests. The duplicate phase-2 input
+DMA is omitted. Q remains in a LayerWide SPM allocation through attention,
+with `q_comp` as an alias, removing each layer's Q spill and reload.
+
+The adapter packs position embeddings as `[8,N,128]`; each core loads and adds
+its own columns before all-gather. The native source entry also accepts legacy
+`[N,1024]` positions. Position layout participates in the native layout hash.
+The final encoder DDR write remains for `last_hidden_state`, and debug mode
+retains the STEP0 DDR snapshot. K/V insertion and attention's internal DDR
+reads are unchanged. These changes apply only to the admitted source profile;
+reference and temporal execution retain their existing staging.
+
+For the 392-row, three-image direct-fusion call without debug exports, the
+expected explicit DMA payload falls from 74.892578125 MiB to 13.642578125 MiB,
+and DMA commands from 1678 to 1269. This accounting excludes memory transfers
+inside compute programs and does not by itself establish a latency speedup.
+
+The standalone tower Graph must use all 17 source programs and no reference
 compute fallback:
 
 | Stage | Source programs |
@@ -55,6 +77,100 @@ compute fallback:
 | Encoder MLP | `vision_up`, `gelu_f16`, `vision_down` |
 | Merger | `layernorm_f16`, `merger_fc1`, `gelu_f16`, `merger_fc2` |
 | Initialization and reduction | `fill_f16`, `all_reduce_residual` |
+
+## Wall host and Graph boundary
+
+The spatial source path enables FusedModelBase fast replay: pointer updates,
+input publication and synchronization still run on every call, while the
+recorded layer/preload/post sequence is reused. Installation checks retain
+owner/finalizer/poison guards. Grid and token-layout caches compare owned CPU
+content snapshots, so in-place changes and equal-area grid changes invalidate
+them. Source RoPE expansion and position uploads are skipped only when their
+actual positions and owners are unchanged. Supplied Wall positions are
+normalized once into the text bucket and reused read-only by text.
+
+In optimized packed Wall inference, `gather_embedding_f16` is an additional
+source program inside the Vision Graph. Its temporary SPM is declared through
+FusedModelBase, and the Graph owns the copy to the fresh hidden-state output.
+The stable IDs allocation contains a complete bucket with a `-1` padding suffix;
+changing the real prefix within a source bucket does not change the Graph.
+Each call refreshes IDs and destination addresses. The source-off Wall arm
+retains its existing immediate reference gather/fill path.
+
+Wall image resize, normalization and patch packing remain on CPU with both
+source selections. The separate `rpu_wall_qwen35_preprocess` prototype is
+quarantined: the current device sources have reproduced numerical corruption
+and a device hang. It is not installed by `WallQwen35Runtime`, and no source
+selector enables it. The diagnostic flag does not change that policy behavior.
+
+The prototype has its own GraphCache, independent of Vision, with six source
+launches for separable bicubic resize, integer clipping, FP16 normalization,
+patch packing and temporal duplication. Its intended envelope is three RGB
+images with sides in `[1,4096]` and resized sides that are multiples of 32 up
+to 224. This is an input contract, not a validated numerical envelope.
+Geometry participates in the signature, pixel contents are uploaded on every
+request, and output storage is fresh. Native admission rejects overlapping
+writable/input buffers. The sources live in
+`rpu_ops/kernels/wall_qwen35/preprocess/`; a matching SDK/native build and exact
+`RPU_WALL_QWEN35_PREPROCESS_DIAGNOSTIC=1` are required even to construct it.
+Availability is false by default, and the native operation independently
+checks the flag before launching.
+
+`tests/wall_qwen35_preprocess_validation.py` is only for explicit standalone
+diagnostics under the canonical board lease; read its required diagnostic
+opt-in before running it. It checks independent Pillow parity, fresh-output
+retention, changed pixels and geometry A/B/A before timing. A failing result
+must not enable this path in Wall. Standalone tower validation below does not
+exercise embedding or preprocessing; the public Wall launcher covers the
+Vision/embedding lifecycle with CPU image preprocessing.
+
+## Integration checks on 2026-09-29
+
+The revised adapter rejects incompatible packed/source native schemas before
+text weight conversion, including missing or reordered embedding parameters.
+The native source path also rejects an SDK without source embedding support;
+it cannot fall back to reference gather for the `-1` padding sentinel.
+
+The rebuilt native extension passed canonical Vision validation at 392 and
+588 patches against both frozen CPU FP32 references. A/B/A and fresh-address
+replay, retained outputs, camera isolation, direct merger destinations and
+one-entry Graph invariants passed. A separate process passed all 24 layer
+comparisons, including the maximum-shape debug path.
+
+[`wall_qwen35_vision_embedding_validation.py`](../tests/wall_qwen35_vision_embedding_validation.py)
+adds a same-dtype check for the deferred embedding boundary. With a synthetic
+exact-profile vocabulary, it composes independently known text embeddings with
+the nonembedding Vision result. Logical lengths 318/319/318 share a 320-row
+bucket while IDs, pixels, image offsets and destination addresses change.
+All three outputs matched bitwise, padding was positive zero, and retained
+outputs survived replay and teardown. The embedding sequence kept one BUILD,
+one cache entry and one segment, with replay counts 0/1/2. To reproduce after
+generating canonical gold, use a fresh process under the canonical board lease:
+
+```bash
+RPU_SOURCE_OPS=vision RPU_QWEN35_LANG_FUSION=0 \
+  python tests/wall_qwen35_vision_embedding_validation.py \
+  --gold /path/to/frozen-vision-gold --output /path/outside/repository/embedding.json
+```
+
+The public Wall runner completed two requests (prefixes 308/310, 64 action
+steps) with common noise. Its three prediction arrays exactly matched the
+previous passing fusion run. Vision, Prefill and Action each retained one Graph
+with no recapture and valid invariants. CPU image preprocessing remained in use.
+
+The final host checks passed 532 RhinoForge tests and 32 rpu_ops CTest checks.
+The preprocessing admission check confirmed default rejection, exact opt-in
+and revocation without executing either faulty preprocessing program. Those
+programs remain quarantined; this work does not establish their numerical
+correctness, change the model support status or certify task quality.
+
+Private receipts are retained under
+`/mnt/nvme/miyaa/work/prof/wall_remaining_20260929/`:
+`vision-validate/receipt.json`, `vision-layers/receipt.json`,
+`vision-embedding-final.json`, `preprocess-admission.json`, `wall-parity.json` and
+`wall-accepted/`. Independent FP32 gold is under the adjacent
+`wall_remaining_20260929_cpu/gold-final/` directory. Tensor data and binaries
+are not checked in.
 
 ## Numerical contract
 
@@ -111,6 +227,9 @@ cmake --build /tmp/rhinoforge-build -j16
 The built `librpu_ops.so` must advertise the SONAME selected by the installed
 CMake package's `rpu_ops_ABI_VERSION`. RhinoForge feature-probes the required
 Vision entries and uses that ABI value to generate its package identity sidecar.
+
+With an ABI 10 SDK, the SONAME and exported version must instead be
+`librpu_ops.so.10` and `10`; use that same library in the commands below.
 
 ## Reproduce component validation
 

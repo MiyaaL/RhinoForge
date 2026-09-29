@@ -37,6 +37,8 @@ def _graph_fnv1a_64(value: str) -> int:
 
 
 _GRAPH_DTYPE_CODE = {
+    torch.uint8: 0,
+    torch.int16: 2,
     torch.float16: 5,
     torch.bfloat16: 15,
     torch.float32: 6,

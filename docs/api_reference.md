@@ -183,6 +183,14 @@ The fallback retains exact-prefix, per-step Action execution. Padding can change
 FP16 attention rounding; this is not a bitwise-equivalence claim.
 These optimizations are internal to the Wall
 profile and do not broaden the generic Qwen3.5 execution API.
+Image resize, normalization and patch packing remain on CPU in both source
+and reference Wall runs. Packed source Vision owns bucketed embedding and
+supports fast replay. Pixel contents, token IDs and output addresses are
+refreshed per request; geometry and token-layout caches are content-sensitive.
+The separate RPU preprocessing prototype is quarantined after numerical
+corruption and a device hang; it is not enabled by source selection or by the
+policy API.
+See [the source integration boundary](vision_source_integration.md#wall-host-and-graph-boundary).
 The single cold environment switch `WALL_QWEN35_OPT` is sampled by
 `from_checkpoint()`: unset/`1` enables Vision1 + Prefill1 + Action1;
 `0` restores per-image Vision and per-step Action (3+3+10 on the recorded

@@ -9,6 +9,7 @@ image processor.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Executor, wait
@@ -441,11 +442,23 @@ def _pack_image_array(image, dtype, output=None):
     return pixels
 
 
+def _worker_profile_scope(name: str):
+    """Profile range for image-pool jobs, skipped when this thread is not recording.
+
+    The pool can start before the profiler session, leaving worker threads
+    unrecorded. Avoid record_function overhead unless this thread is recording.
+    """
+
+    if not torch.autograd._profiler_enabled():
+        return contextlib.nullcontext()
+    return _profile_scope(name)
+
+
 def _resize_and_pack(image, size, box, dtype, output=None):
-    with _profile_scope("wall_qwen35_preprocess_resize"):
+    with _worker_profile_scope("wall_qwen35_preprocess_resize"):
         resized = (_resize_camera(image) if box is None else
                    image.resize(size, Image.Resampling.BICUBIC, box))
-    with _profile_scope("wall_qwen35_preprocess_fp16_normalize_patch_pack"):
+    with _worker_profile_scope("wall_qwen35_preprocess_fp16_normalize_patch_pack"):
         return _pack_image_array(resized, dtype, output)
 
 
@@ -776,8 +789,13 @@ def prepare_wall_qwen35_input(
     max_seq_length: int = MAX_SEQ_LENGTH,
     image_executor: Executor | None = None,
     pixel_dtype: torch.dtype = torch.float32,
+    image_preprocessor=None,
 ) -> WallQwen35PreparedInput:
-    """Prepare one exact-profile image/state/action request on CPU."""
+    """Prepare one exact-profile request; policy image processing uses CPU.
+
+    ``image_preprocessor`` is an explicit injection point for standalone
+    diagnostics. The Wall policy does not install the quarantined RPU prototype.
+    """
 
     if dataset_key != "x2_normal":
         raise ValueError(
@@ -815,7 +833,18 @@ def prepare_wall_qwen35_input(
         )
     image_processor.do_resize = False
     image_futures = None
-    if (
+    if image_preprocessor is not None:
+        sizes = []
+        for value in values:
+            if isinstance(value, (str, Path)):
+                with Image.open(value) as image:
+                    sizes.append(_dataset_v2_size(image.size))
+            else:
+                sizes.append(_dataset_v2_size(value.size))
+        grids = torch.tensor([(1, h // patch_size, w // patch_size)
+                              for h, w in sizes], dtype=torch.int64)
+        image_inputs = {"pixel_values": image_preprocessor(values, sizes)}
+    elif (
         image_executor is not None
         and _use_numpy_image_inputs(image_processor)
         and all(isinstance(value, Image.Image) for value in values)

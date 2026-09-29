@@ -250,6 +250,7 @@ class WallQwen35Runtime:
         self._manifest = profile
         self._processor = None
         self._image_executor = None
+        self._image_preprocessor = None
 
         checkpoint_module, _ = _wall_modules()
         if self._manifest is None:
@@ -333,6 +334,9 @@ class WallQwen35Runtime:
 
             _require_packed_spatial_vision_native()
             action_module.require_wall_fp16_loop_runtime()
+            # The source image-preprocess Graph stays out of the public runner:
+            # its scalar DDR scatter kernels corrupted outputs and hung the RPU
+            # during validation. CPU preprocessing remains the policy path.
             if self.wall_qwen35_opt:
                 # Process-global allocator policy is owned for this live Wall
                 # instance only. DataPtr deleters retain their allocator, so
@@ -469,6 +473,7 @@ class WallQwen35Runtime:
                 max_seq_length=self.max_seq_len,
                 image_executor=self._image_executor,
                 pixel_dtype=torch.float16,
+                image_preprocessor=self._image_preprocessor,
             )
 
     def _build_prefix(self, prepared: WallQwen35PreparedInput):
@@ -651,6 +656,10 @@ class WallQwen35Runtime:
     def close(self):
         if self._closed:
             return
+        image_preprocessor = getattr(self, "_image_preprocessor", None)
+        if image_preprocessor is not None:
+            image_preprocessor.close()
+            self._image_preprocessor = None
         image_executor = getattr(self, "_image_executor", None)
         if image_executor is not None:
             image_executor.shutdown(wait=True, cancel_futures=True)

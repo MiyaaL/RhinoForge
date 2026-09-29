@@ -68,9 +68,10 @@ def test_missing_prefill_positions_keep_hf_fallback():
 
 
 @pytest.fixture
-def packed_runtime(monkeypatch):
+def packed_runtime(monkeypatch, request):
     # Execute the real adapter control flow, redirecting only device transfers
     # and native/Graph endpoints to CPU doubles.
+    width = getattr(request, "param", 4)
     tensor_to = torch.Tensor.to
 
     def cpu_to(tensor, *args, **kwargs):
@@ -104,7 +105,8 @@ def packed_runtime(monkeypatch):
             # Image-specific values let the test check that all positions are
             # forwarded in order, including when the geometry changes.
             return torch.cat([
-                torch.full((int(t * h * w), 4), float(h + w))
+                torch.full((int(t * h * w), width), float(h + w))
+                + torch.arange(width) / 16
                 for t, h, w in grid.tolist()
             ]).half()
 
@@ -113,7 +115,7 @@ def packed_runtime(monkeypatch):
                          reset_to_position=lambda pos: None)
     tower = Tower(
         _rpu_vision_handle=7, _rpu_vision_spatial_merge_size=2,
-        _rpu_vision_num_layers=1, _rpu_vision_hidden_size=4,
+        _rpu_vision_num_layers=1, _rpu_vision_hidden_size=width,
         _rpu_vision_kv_cache=kv, _rpu_vision_packed_spatial=True,
         _rpu_vision_step0=True, _rpu_vision_has_merger=True,
         _rpu_vision_position_idx_keepalive=torch.zeros((588, 2), dtype=torch.int16),
@@ -132,6 +134,8 @@ def packed_runtime(monkeypatch):
         _, pixels, _, _, n, pos, target, starts, _, _, lengths = args
         # CPU oracle for the native contract: independent per-image attention,
         # shared rowwise work, then four-patch merger, preserving pixel order.
+        if pos.ndim == 3:
+            pos = pos.permute(1, 0, 2).reshape(n, width)
         rows = (pixels.squeeze(0) + pos).float()
         lengths = lengths or (n,)
         attended = []
@@ -142,10 +146,10 @@ def packed_runtime(monkeypatch):
         result = torch.cat(attended).half().unsqueeze(0)
         # Reuse the same output buffers, like native. The adapter must clone.
         if n not in buffers:
-            buffers[n] = (torch.empty_like(result), torch.empty((1, n // 4, 4)))
+            buffers[n] = (torch.empty_like(result), torch.empty((1, n // 4, width)))
         out, merged = buffers[n]
         out.copy_(result)
-        merged.copy_(out.reshape(1, n // 4, 4, 4).mean(2))
+        merged.copy_(out.reshape(1, n // 4, 4, width).mean(2))
         if target is not None:
             offset = 0
             for start, count in zip(starts, lengths):
@@ -268,6 +272,43 @@ def test_generic_images_remain_separate(packed_runtime):
     assert output.last_hidden_state.shape == (392, 4)
 
 
+@pytest.mark.parametrize("packed_runtime", [16], indirect=True)
+@pytest.mark.parametrize("packed", [True, False])
+def test_source_position_shards_match_dense_and_refresh_grid(packed_runtime, packed):
+    tower, calls, graph = packed_runtime
+    tower._rpu_vision_source = True
+    tower._rpu_vision_packed_spatial = packed
+    for grid in (
+        torch.tensor([[1, 8, 14], [1, 10, 14], [1, 10, 14]]),
+        torch.tensor([[1, 10, 14], [1, 8, 14], [1, 10, 14]]),
+        torch.tensor([[1, 14, 14]] * 3),
+    ):
+        rows = int(grid.prod(-1).sum())
+        pixels = torch.randn((rows, 16), generator=torch.Generator().manual_seed(17)).half()
+        first = len(calls)
+        result = vision._rpu_vision_forward(tower, pixels, grid)
+        dense = tower.fast_pos_embed_interpolate(grid)
+        restored = []
+        for call in calls[first:]:
+            positions = call[5]
+            assert positions.shape == (8, call[4], 2)
+            assert positions.is_contiguous()
+            restored.append(positions.permute(1, 0, 2).reshape(call[4], 16))
+        assert torch.equal(torch.cat(restored), dense)
+        assert result.last_hidden_state.shape == (rows, 16)
+        assert result.pooler_output.shape == (rows // 4, 16)
+
+
+@pytest.mark.parametrize("rows", [112, 140, 196, 392, 588])
+def test_position_add_before_gather_is_fp16_exact(rows):
+    generator = torch.Generator().manual_seed(31)
+    patch = torch.randn((rows, 1024), generator=generator).half()
+    position = torch.randn((rows, 1024), generator=generator).half()
+    shards = vision._pack_temporal_step0_pos(patch) + vision._pack_temporal_step0_pos(position)
+    gathered = shards.permute(1, 0, 2).reshape(rows, 1024)
+    assert torch.equal(gathered, patch + position)
+
+
 def test_native_span_attention_and_merger_scatter_source_contract():
     root = Path(__file__).resolve().parents[1]
     source = (root / "src/fused/rpu_qwen3_5_vision_model.cpp").read_text()
@@ -313,16 +354,34 @@ def test_native_span_attention_and_merger_scatter_source_contract():
                         (2, 98, 0, 30), (2, 0, 30, 19)]
 
 
-@pytest.mark.parametrize("has_lengths", [False, True])
-def test_packed_native_schema_preflight(monkeypatch, has_lengths):
+@pytest.mark.parametrize(("selector", "native_source", "suffix", "compatible"), [
+    ("0", False, "", False),
+    ("0", False, ", int[] image_patch_counts=[]", True),
+    ("vision", True, ", int[] image_patch_counts=[]", False),
+    ("1", False, ", int[] image_patch_counts=[]", False),
+    ("0", True, ", int[] image_patch_counts=[]", False),
+    ("vision", True, ", int[] image_patch_counts=[], Tensor? embedding_vocab=None", False),
+    ("vision", True, ", int[] image_patch_counts=[], Tensor? embedding_ids=None", False),
+    ("vision", True, ", int[] image_patch_counts=[], Tensor? embedding_ids=None, "
+                     "Tensor? embedding_vocab=None", False),
+    ("vision", True, ", int[] image_patch_counts=[], int embedding_vocab=0, "
+                     "Tensor? embedding_ids=None", False),
+    ("vision", True, ", int[] image_patch_counts=[], Tensor? embedding_vocab=None, "
+                     "Tensor? embedding_ids=None", True),
+    ("0", False, ", int[] image_patch_counts=[], Tensor? embedding_vocab=None, "
+                 "Tensor? embedding_ids=None", True),
+])
+def test_packed_native_schema_preflight(monkeypatch, selector, native_source,
+                                       suffix, compatible):
+    monkeypatch.setenv("RPU_SOURCE_OPS", selector)
+    monkeypatch.setattr(vision.rpu_backend, "_cpp_ext", SimpleNamespace(
+        _source_vision_enabled=lambda: native_source))
     schema = torch._C.parse_schema(
-        "rpu::qwen3_5_vision_forward(Tensor input"
-        + (", int[] image_patch_counts=[]" if has_lengths else "")
-        + ") -> Tensor"
+        "rpu::qwen3_5_vision_forward(Tensor input" + suffix + ") -> Tensor"
     )
     monkeypatch.setattr(torch.ops.rpu, "qwen3_5_vision_forward",
                         SimpleNamespace(default=SimpleNamespace(_schema=schema)), raising=False)
-    if has_lengths:
+    if compatible:
         vision._require_packed_spatial_vision_native()
     else:
         with pytest.raises(RuntimeError, match="rebuilding"):
@@ -335,6 +394,31 @@ def test_packed_install_rejects_old_native_without_mutation(monkeypatch):
     monkeypatch.setattr(torch.ops.rpu, "qwen3_5_vision_forward", object(), raising=False)
     before = vars(tower).copy()
     with pytest.raises(RuntimeError, match="rebuilding"):
+        vision.install_qwen3_5_vision_for_rpu(tower)
+    assert vars(tower) == before
+
+
+@pytest.mark.parametrize("selector", ["vision", "1"])
+@pytest.mark.parametrize("packed", [False, True])
+def test_source_install_rejects_old_embedding_abi_before_mutation(monkeypatch,
+                                                                selector, packed):
+    cfg = SimpleNamespace(num_heads=16, hidden_size=1024, intermediate_size=4096,
+                          spatial_merge_size=2)
+    tower = SimpleNamespace(blocks=[object()] * 24, merger=object(),
+                            config=cfg, _wall_qwen35_packed_vision=packed)
+    monkeypatch.setenv("RPU_SOURCE_OPS", selector)
+    monkeypatch.setattr(vision.rpu_backend, "_cpp_ext", SimpleNamespace(
+        _source_vision_enabled=lambda: True))
+    schema = torch._C.parse_schema(
+        "rpu::qwen3_5_vision_forward(Tensor input, int[] image_patch_counts=[]) -> Tensor")
+    monkeypatch.setattr(torch.ops.rpu, "qwen3_5_vision_forward",
+                        SimpleNamespace(default=SimpleNamespace(_schema=schema)), raising=False)
+    monkeypatch.setattr(torch.ops.rpu, "qwen3_5_vision_create",
+                        lambda: pytest.fail("ABI admission must precede handle creation"), raising=False)
+    monkeypatch.setattr(vision, "_convert_vision_block_weights_for_rpu",
+                        lambda *_args: pytest.fail("ABI admission must precede weight conversion"))
+    before = vars(tower).copy()
+    with pytest.raises(RuntimeError, match="deferred embedding.*rebuilding"):
         vision.install_qwen3_5_vision_for_rpu(tower)
     assert vars(tower) == before
 

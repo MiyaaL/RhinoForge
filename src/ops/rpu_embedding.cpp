@@ -54,7 +54,7 @@ void rpu_launch_gather_embedding_kernel(
     const int last_blk = static_cast<int>(num_ids - static_cast<int64_t>(normal_blk) * (blk_cnt - 1));
     const int tp = num_cores;
 
-    Kernel_t *kernel = KernelCache::instance().get_kernel("llama_gather_embedding");
+    Kernel_t *kernel = GET_KERNEL(std::string("llama_gather_embedding"));
     TORCH_CHECK(kernel != nullptr, "Failed to get llama_gather_embedding kernel from .ref");
 
     kernel->set_regs(0, (uint16_t)(num_ids & 0xFFFF));          // param0 lo: ids_count
@@ -81,7 +81,7 @@ void rpu_launch_gather_embedding_kernel(
 }
 
 #ifdef RPU_HAS_SOURCE_EMBEDDING
-static void rpu_launch_source_gather_embedding_kernel(
+void rpu_launch_source_gather_embedding_kernel(
     c10::Half *vocab_ptr,
     int32_t *ids_ptr,
     uint32_t out_spm_addr,

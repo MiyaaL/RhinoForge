@@ -624,7 +624,11 @@ def _normalize_prefill_position_ids(position_ids, *, real_len, padded_len):
             f"Qwen3.5 position_ids length {supplied_len} is shorter than "
             f"the current input length {real_len}.")
 
-    table = pid[:, :padded_len].clone()
+    # Positions are read-only. Reuse an already canonical table supplied by
+    # Vision/preprocessing instead of cloning it again on the text path.
+    if supplied_len == padded_len and pid.is_contiguous():
+        return pid
+    table = pid[:, :padded_len]
 
     # Route-B pad rows are discarded and excluded from GDN carried state, but
     # the kernel still indexes them. Continue each lane to provide in-bounds,

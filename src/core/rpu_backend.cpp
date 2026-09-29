@@ -16,6 +16,7 @@
 
 #include "rpu_ops.h"
 #include "rpu_tensor_ops.h"
+#include "rpu_wall_qwen35_preprocess.h"
 #include "graph/execution_coordinator.h"
 
 #include "rpu_runtime_state.h"  // Shared runtime state and accessors.

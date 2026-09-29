@@ -54,6 +54,7 @@ set(RPU_GRAPH_SOURCES
 )
 
 set(RPU_OPS_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_wall_qwen35_preprocess.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_action_prefix.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_argmax.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_bmm.cpp"

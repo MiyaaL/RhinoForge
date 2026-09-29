@@ -9,6 +9,36 @@ import pytest
 import torch
 
 
+def test_source_packed_vision_abi_is_rejected_before_text_install(monkeypatch):
+    from rpu_backend.adapters import qwen3_5
+    from rpu_backend.adapters.qwen3_5 import vision
+
+    tower = SimpleNamespace(_wall_qwen35_packed_vision=True)
+    model = SimpleNamespace(model=SimpleNamespace(visual=tower))
+    adapter = qwen3_5.Qwen3_5Adapter.__new__(qwen3_5.Qwen3_5Adapter)
+    adapter.model = model
+    adapter._rpu_is_ready = False
+    monkeypatch.setattr(qwen3_5, "_admit_wall_cache_only_model", lambda _model: True)
+    monkeypatch.setattr(qwen3_5, "_qwen3_5_text_runtime_state", lambda _model: None)
+    monkeypatch.setenv("RPU_SOURCE_OPS", "vision")
+    monkeypatch.setattr(vision.rpu_backend, "_cpp_ext", SimpleNamespace(
+        _source_vision_enabled=lambda: True))
+    schema = torch._C.parse_schema(
+        "rpu::qwen3_5_vision_forward(Tensor input, int[] image_patch_counts=[]) -> Tensor")
+    monkeypatch.setattr(torch.ops.rpu, "qwen3_5_vision_forward",
+                        SimpleNamespace(default=SimpleNamespace(_schema=schema)), raising=False)
+    monkeypatch.setattr(qwen3_5, "_claim_live_instance",
+                        lambda *_args: pytest.fail("ABI admission must precede ownership claim"))
+    monkeypatch.setattr(qwen3_5, "install_qwen3_5_text_for_rpu",
+                        lambda *_args, **_kwargs: pytest.fail("ABI admission must precede text swizzle"))
+    before = vars(model).copy()
+    with pytest.raises(RuntimeError, match="deferred embedding.*rebuilding"):
+        adapter.to_rpu()
+    assert vars(model) == before
+    assert vars(tower) == {"_wall_qwen35_packed_vision": True}
+    assert not qwen3_5._SWIZZLE_LOCK.locked()
+
+
 def test_configure_padded_embedding_binds_original_vocab_and_one_staging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -136,6 +166,31 @@ def test_wall_embedding_rejects_oob_before_native_and_generic_state_is_ignored(
             qwen3_5._wall_qwen35_padded_embedding(
                 SimpleNamespace(_rpu_qwen3_5=state), ids
             )
+
+
+def test_deferred_embedding_refreshes_full_bucket_and_never_launches_immediate(monkeypatch):
+    from rpu_backend.adapters import qwen3_5
+
+    monkeypatch.setattr(qwen3_5, "_WALL_QWEN35_VOCAB_SIZE", 8)
+    monkeypatch.setattr(qwen3_5, "_WALL_QWEN35_HIDDEN_SIZE", 4)
+    state = SimpleNamespace(
+        wall_embedding_vocab=torch.zeros((8, 4), dtype=torch.float16),
+        wall_embedding_ids=torch.empty(384, dtype=torch.int32),
+        wall_embedding_buckets=(64, 128, 192, 256, 320, 384),
+    )
+    monkeypatch.setattr(torch.ops.rpu, "gather_embedding_padded",
+        lambda *_args: pytest.fail("deferred embedding must launch inside Vision"), raising=False)
+    owner = SimpleNamespace(_rpu_qwen3_5=state)
+    first, n = qwen3_5._wall_qwen35_padded_embedding(
+        owner, torch.tensor([[1, 7, 3]]), defer_to_vision=True)
+    assert n == 3 and tuple(first.shape) == (1, 64, 4)
+    assert state.wall_embedding_ids[:3].tolist() == [1, 7, 3]
+    assert state.wall_embedding_ids[3:64].eq(-1).all()
+    second, n = qwen3_5._wall_qwen35_padded_embedding(
+        owner, torch.tensor([[2]]), defer_to_vision=True)
+    assert n == 1 and second.data_ptr() != first.data_ptr()
+    assert state.wall_embedding_ids[0] == 2
+    assert state.wall_embedding_ids[1:64].eq(-1).all()
 
 
 def test_wall_top_forward_validates_cache_position_against_logical_length(

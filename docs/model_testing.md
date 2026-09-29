@@ -287,6 +287,15 @@ requests' events. The reference `generate_flow_action_batch` range and the
 `wall_qwen35_action_denoise_loop`, and `wall_qwen35_action_decoder` stage ranges
 remain visible.
 
+Image resize, normalization and patch packing remain on CPU for both Wall
+source selections; receipts record `preprocess_implementation="cpu"` and no
+preprocessing Graph cache. The separate RPU prototype has known numerical and
+device-hang failures and is restricted to explicit standalone diagnostics.
+Packed source embedding executes inside `rpu_wall_qwen35_vision`, while
+`wall_qwen35_embedding` measures ID admission/upload and output allocation.
+READY probes validate the live Vision, Prefill and Action caches; optional
+preprocessing-cache accounting is diagnostic infrastructure only.
+
 Wall host preparation should be measured from request entry until the base
 model forward, including image preparation, cache restart, and the CPU FP16
 pixel handoff. The runtime owns a bounded six-worker pool. Single-stage PIL BICUBIC

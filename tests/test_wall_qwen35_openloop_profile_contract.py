@@ -275,7 +275,8 @@ def test_unified_switch_accepts_current_package(openloop_namespace, monkeypatch,
 
 
 @pytest.mark.parametrize("opt", [True, False])
-def test_ready_requires_physical_three_or_sixteen_submissions(openloop_namespace, opt):
+@pytest.mark.parametrize("with_preprocess", [True, False])
+def test_ready_requires_physical_three_or_sixteen_submissions(openloop_namespace, opt, with_preprocess):
     torch = openloop_namespace["torch"]
     def retained(count, segments, signatures):
         entries = [{"signature": sig, "kernel_count": 4,
@@ -294,6 +295,9 @@ def test_ready_requires_physical_three_or_sixteen_submissions(openloop_namespace
         "base_prefill": retained([1], 1 if opt else 3, ["bucket320"]),
         "action": retained([1] if opt else [19], 1, ["prefix308"]),
     }
+    if with_preprocess:
+        before["preprocess"] = retained([0], 1, ["image-geometry"])
+        after["preprocess"] = retained([1], 1, ["image-geometry"])
     warm = SimpleNamespace(actions=torch.zeros(1, 32, 26), actions_norm=torch.zeros(1, 32, 26),
                            prefix_length=308)
     measured = SimpleNamespace(actions=warm.actions.clone(), actions_norm=warm.actions_norm.clone(),
@@ -306,7 +310,11 @@ def test_ready_requires_physical_three_or_sixteen_submissions(openloop_namespace
     classify = openloop_namespace["_ready_replay_admission"]
     result = classify(before, after, warm, measured)
     assert result["full_ready"]
-    assert sum(c["physical_segments"] for c in result["components"].values()) == (3 if opt else 16)
+    assert sum(c["physical_segments"] for c in result["components"].values()) == (3 if opt else 16) + int(with_preprocess)
+    if with_preprocess:
+        after["preprocess"]["replays"] = 0
+        assert not classify(before, after, warm, measured)["full_ready"]
+        after["preprocess"]["replays"] = 1
     after["base_prefill"]["entries"][0]["segment_count"] += 1
     assert not classify(before, after, warm, measured)["full_ready"]
 
@@ -563,11 +571,15 @@ def test_source_operator_selection_records_effective_vision_arm(
         "action_implementation": full_action_arm,
         "embedding_implementation": embedding_arm,
         **_language_receipt(normalized),
+        "preprocess_implementation": "cpu",
         "artifact_role": (
             "local-source-diagnostic" if normalized else "release-reference"
         ),
         "release_eligible": False,
     }
+    packed = openloop_namespace["_source_operator_selection"](packed_wall=True)
+    assert packed["embedding_implementation"] == (
+        "source" if embedding_enabled or vision_enabled else "reference")
 
 
 def test_source_operator_selection_rejects_environment_native_mismatch(
@@ -663,6 +675,7 @@ def test_source_operator_selection_accepts_legacy_reference_action_prefix(
         "action_implementation": "reference",
         "embedding_implementation": "reference",
         **_reference_language_receipt(),
+        "preprocess_implementation": "cpu",
         "artifact_role": "local-source-diagnostic",
         "release_eligible": False,
     }
@@ -807,6 +820,7 @@ def test_source_operator_selection_records_causal_cache_arm(
         "action_implementation": "reference",
         "embedding_implementation": "reference",
         **_reference_language_receipt(causal_cache_implementation="source"),
+        "preprocess_implementation": "cpu",
         "artifact_role": "local-source-diagnostic",
         "release_eligible": False,
     }

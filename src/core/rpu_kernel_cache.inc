@@ -140,6 +140,7 @@ static const std::vector<std::pair<std::string, std::string>> KERNEL_LIST = {
     {"llm_fp16_16b_prefill_flash_attn_by_mha_univ_vctxlen", RHINO_OP_LIB_PATH},
     // RoPE kernels
     {"llama_rope", RHINO_OP_LIB_PATH},
+    {"llama_gather_embedding", RHINO_OP_LIB_PATH},
     {"all_gather_multi_core", RHINO_OP_LIB_PATH},
     {"all_gather_multi_core_little_chunk", RHINO_OP_LIB_PATH},
     {"llm_all_reduce_residual", RHINO_OP_LIB_PATH},
@@ -389,8 +390,8 @@ void KernelCache::initialize() {
                 "RPU_SOURCE_OPS=action requires the Wall Action ABI 10 SDK and a rebuilt RhinoForge");
 #endif
 #ifndef RPU_HAS_SOURCE_EMBEDDING
-    TORCH_CHECK(!source.embedding,
-                "RPU_SOURCE_OPS=embedding requires the Embedding ABI 6 SDK and a rebuilt RhinoForge");
+    TORCH_CHECK(!source.embedding && !source.vision,
+                "Source embedding and Vision require an embedding-capable SDK and a rebuilt RhinoForge");
 #endif
 #ifndef RPU_HAS_SOURCE_CAUSAL_CACHE
     TORCH_CHECK(!source.causal_cache,
@@ -551,6 +552,10 @@ void KernelCache::initialize() {
                              std::make_pair("rope_f16", source.vision ||
                                  lang_selected(rpu_source_ops::LangOp::Rope)),
                              std::make_pair("vision_qkv", source.vision),
+                             std::make_pair("wall_preprocess_resize_h",
+                                source.vision && rpu_ops::has_kernel("wall_preprocess_resize_h")),
+                             std::make_pair("wall_preprocess_resize_v_pack",
+                                source.vision && rpu_ops::has_kernel("wall_preprocess_resize_v_pack")),
                              std::make_pair("vision_o", source.vision),
                              std::make_pair("vision_up", source.vision),
                              std::make_pair("vision_down", source.vision),
@@ -641,7 +646,7 @@ void KernelCache::initialize() {
                              std::make_pair("sdpa_masked_m32d256_f16",
                                             source.action),
                              std::make_pair("gather_embedding_f16",
-                                            source.embedding)}) {
+                                            source.embedding || source.vision)}) {
         if (!item.second) continue;
         TORCH_CHECK(!available.count(item.first),
                     "source/reference kernel name collision: ", item.first);

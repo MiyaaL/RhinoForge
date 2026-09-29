@@ -582,7 +582,7 @@ def _runtime_provenance(policy: Any) -> dict[str, Any]:
     }
 
 
-def _source_operator_selection() -> dict[str, Any]:
+def _source_operator_selection(*, packed_wall: bool = False) -> dict[str, Any]:
     """Return the immutable, machine-readable source implementation arms."""
 
     import rpu_backend
@@ -749,13 +749,17 @@ def _source_operator_selection() -> dict[str, Any]:
             "source" if action_prefix_enabled else "reference"
         ),
         "action_implementation": "source" if action_enabled else "reference",
-        "embedding_implementation": "source" if embedding_enabled else "reference",
+        "embedding_implementation": (
+            "source" if embedding_enabled or (packed_wall and vision_enabled) else "reference"
+        ),
         "causal_cache_implementation": (
             "source" if causal_cache_enabled else "reference"
         ),
         "language_implementation": "source" if lang_enabled else "reference",
         "language_operators": list(language_operators),
         "language_selection_mask": expected_language_mask,
+        # The source preprocess Graph is not wired into this runner.
+        "preprocess_implementation": "cpu",
         "artifact_role": (
             "local-source-diagnostic" if normalized else "release-reference"
         ),
@@ -1673,12 +1677,14 @@ def _policy_graph_stats(policy: Any) -> dict[str, Any]:
     return {
         "action": _graph_stats(getattr(action_state, "action_graph_cache", None)),
         "vision": _graph_stats(getattr(vision, "_rpu_vision_graph_cache", None)),
+        "preprocess": _graph_stats(getattr(
+            getattr(runtime, "_image_preprocessor", None), "cache", None)),
         "base_prefill": base_prefill,
     }
 
 
 def _policy_retained_graph_caches(policy: Any) -> dict[str, Any]:
-    """Resolve the three caches required by the exact-repeat READY probe."""
+    """Resolve every live component cache for the exact-repeat READY probe."""
 
     runtime = getattr(policy, "_runtime", None)
     action_state = getattr(
@@ -1700,6 +1706,9 @@ def _policy_retained_graph_caches(policy: Any) -> dict[str, Any]:
             "Wall Qwen3.5 READY probe is missing retained GraphCache owners: "
             + ", ".join(missing)
         )
+    preprocessor = getattr(runtime, "_image_preprocessor", None)
+    if preprocessor is not None:
+        caches["preprocess"] = preprocessor.cache
     return caches
 
 
@@ -1928,13 +1937,24 @@ def _ready_replay_admission(
             component["physical_segments"] = launches
             component["expected_physical_segments"] = expected
             component["accepted"] &= launches == expected
+    preprocess = None
+    if before.get("preprocess") is not None or after.get("preprocess") is not None:
+        preprocess = _retained_replay_admission(
+            before.get("preprocess"), after.get("preprocess"), expected_replays=1)
+        entries = (after.get("preprocess") or {}).get("entries", [])
+        preprocess["accepted"] &= bool(len(entries) == 1 and entries[0]["segment_count"] == 1)
+        preprocess["physical_segments"] = preprocess["replay_delta"] if len(entries) == 1 else 0
+        preprocess["expected_physical_segments"] = 1
     full_ready = bool(
         parity["accepted"]
         and action["accepted"]
         and vision["accepted"]
         and base_prefill["accepted"]
+        and (preprocess is None or preprocess["accepted"])
     )
     blockers = []
+    if preprocess is not None and not preprocess["accepted"]:
+        blockers.append("Image preprocessing did not replay its independent retained Graph")
     if not vision["accepted"]:
         blockers.append(
             "Vision did not replay all three calls from stable retained signatures"
@@ -1955,6 +1975,7 @@ def _ready_replay_admission(
             "vision": vision,
             "base_prefill": base_prefill,
             "action": action,
+            **({"preprocess": preprocess} if preprocess is not None else {}),
         },
         "blockers": blockers,
     }
@@ -2101,7 +2122,7 @@ def main() -> int:
         _require_packed_vision_runtime()
         _require_graph_budget_runtime()
         _require_action_execution_runtime()
-        source_operator_selection = _source_operator_selection()
+        source_operator_selection = _source_operator_selection(packed_wall=opt)
 
     # Exact checkpoint admission is intentionally completed before image decode
     # and before any irreversible model installation.
@@ -2386,6 +2407,16 @@ def main() -> int:
             frame_numbers = np.arange(start, start + eval_steps, dtype=np.int64)
             metrics = _absolute14_metrics(predicted_eval, target)
             graph = _policy_graph_stats(policy)
+            if graph["preprocess"] is not None:
+                preprocessing_graph = graph["preprocess"]
+                print(
+                    "[wall-qwen35-openloop] Preprocess Graph: "
+                    f"entries={preprocessing_graph['size']}, "
+                    f"replays={preprocessing_graph['replays']}, "
+                    f"recaptures={preprocessing_graph['recaptures']}, "
+                    f"invariant_ok={preprocessing_graph['invariant_ok']}",
+                    flush=True,
+                )
             action_graph = graph["action"]
             vision_graph = graph["vision"]
             completed_requests = request_index + 1

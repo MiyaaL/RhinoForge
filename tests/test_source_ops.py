@@ -812,6 +812,81 @@ def test_lang_source_feature_probe_and_kernel_inventory():
         assert "ABI 6 rpu_ops SDK" not in source
 
 
+@pytest.mark.parametrize("embedding_sdk", [False, True])
+def test_source_vision_embedding_never_falls_back_without_sdk(tmp_path, embedding_sdk):
+    """Compile the actual admission/dispatch fragments with both SDK capabilities.
+
+    Source IDs contain private -1 tail sentinels, so rejecting the call must
+    happen before any reference gather or output DMA can run.
+    """
+    cache = (ROOT / "src/core/rpu_kernel_cache.inc").read_text()
+    guard_start = cache.index("#ifndef RPU_HAS_SOURCE_EMBEDDING")
+    guard_end = cache.index("#endif", guard_start) + len("#endif")
+    admission = cache[guard_start:guard_end]
+    source = (ROOT / "src/fused/rpu_qwen3_5_vision_model.cpp").read_text()
+    dispatch = source.split("void Qwen3_5VisionModel::emit_step0() {", 1)[1]
+    dispatch = dispatch.split("    const int64_t N  = current_num_patches_;", 1)[0]
+    assert "rpu_launch_source_gather_embedding_kernel" in dispatch
+    assert "rpu_launch_gather_embedding_kernel" in dispatch
+    program = r'''
+#include "rpu_source_ops.h"
+#include <cassert>
+#include <cstdint>
+#include <stdexcept>
+#define TORCH_CHECK(condition, ...) do { if (!(condition)) throw std::runtime_error("rejected"); } while (0)
+namespace c10 { using Half = std::uint16_t; }
+bool source_enabled = false;
+namespace qwen35_vision_source { bool enabled() { return source_enabled; } }
+int source_calls = 0, reference_calls = 0, copies = 0;
+template<class... Args> void rpu_launch_source_gather_embedding_kernel(Args...) { ++source_calls; }
+template<class... Args> void rpu_launch_gather_embedding_kernel(Args...) { ++reference_calls; }
+template<class... Args> void rpu_launch_fill_spm_kernel(Args...) {}
+template<class... Args> void rpu_launch_spm_copy_ddr_dma_mutable(Args...) { ++copies; }
+struct Tensor { template<class T> T* data_ptr() { return nullptr; } };
+struct Qwen3_5VisionModel {
+    Tensor embedding_vocab_, embedding_ids_;
+    std::int64_t embedding_rows_ = 64, embedding_output_rows_ = 64;
+    std::uint64_t embedding_dst_base_ = 0;
+    std::uint32_t addr(int, const char*) { return 0x1000; }
+    void emit_step0();
+};
+void admit(const rpu_source_ops::Configuration& source) {
+''' + admission + r'''
+}
+void Qwen3_5VisionModel::emit_step0() {
+''' + dispatch + r'''
+}
+int main() {
+    for (const char* selector : {"0", "vision", "1", "embedding", "action", "lang"}) {
+        const auto source = rpu_source_ops::parse(selector);
+        const bool needs_embedding = std::string(selector) == "vision" ||
+            std::string(selector) == "1" || std::string(selector) == "embedding";
+        bool rejected = false;
+        try { admit(source); } catch (const std::runtime_error&) { rejected = true; }
+        assert(rejected == (needs_embedding && !EXPECTED_EMBEDDING_SDK));
+    }
+    for (const bool selected : {false, true}) {
+        source_enabled = selected;
+        source_calls = reference_calls = copies = 0;
+        Qwen3_5VisionModel model;
+        bool rejected = false;
+        try { model.emit_step0(); } catch (const std::runtime_error&) { rejected = true; }
+        if (selected && !EXPECTED_EMBEDDING_SDK) {
+            assert(rejected && source_calls == 0 && reference_calls == 0 && copies == 0);
+        } else {
+            assert(!rejected && copies == 1);
+            assert(source_calls == (selected ? 1 : 0));
+            assert(reference_calls == (selected ? 0 : 1));
+        }
+    }
+}
+'''
+    defines = (f"EXPECTED_EMBEDDING_SDK={int(embedding_sdk)}",)
+    if embedding_sdk:
+        defines += ("RPU_HAS_SOURCE_EMBEDDING=1",)
+    compile_and_run(tmp_path, program, defines=defines)
+
+
 def test_action_prefix_native_contract_is_gated_and_graph_safe():
     cmake = (ROOT / "src/CMakeLists.txt").read_text()
     source = (ROOT / "src/ops/rpu_action_prefix.cpp").read_text()

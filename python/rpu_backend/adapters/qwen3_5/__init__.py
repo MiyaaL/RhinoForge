@@ -48,6 +48,7 @@ from .text import (  # noqa: F401
 )
 # Vision tower (== HF Qwen3_5VisionModel).
 from .vision import (
+    _require_packed_spatial_vision_native,
     install_qwen3_5_vision_for_rpu,
     fuse_visual_embeds,
 )
@@ -144,13 +145,14 @@ def _is_admitted_wall_cache_only(model) -> bool:
     )
 
 
-def _wall_qwen35_padded_embedding(text_model, input_ids):
+def _wall_qwen35_padded_embedding(text_model, input_ids, *, defer_to_vision=False):
     """Gather one exact Wall prefix directly into its physical RPU bucket.
 
     Installation publishes the model-owned FP16 vocabulary and one stable
     384-element int32 staging allocation on the text runtime state.  Only the
-    valid prefix view is refreshed per request; the native op owns fresh output
-    allocation and writes positive-zero rows for the bucket tail.
+    valid prefix view is refreshed per request. Deferred Vision execution
+    uploads a complete bucket with -1 tail IDs, then gathers and zeroes the tail
+    inside its Graph into fresh output storage.
 
     Return ``None`` for ordinary Qwen3.5 state so the generic ``nn.Embedding``
     path remains byte-for-byte unchanged.
@@ -237,11 +239,23 @@ def _wall_qwen35_padded_embedding(text_model, input_ids):
             "Wall Qwen3.5 input_ids are outside the embedding vocabulary: "
             f"min={minimum}, max={maximum}, vocab={_WALL_QWEN35_VOCAB_SIZE}"
         )
-    ids = staging.narrow(0, 0, valid_rows)
-    ids.copy_(ids_cpu.to(dtype=torch.int32))
-    hidden = torch.ops.rpu.gather_embedding_padded(
-        vocab, ids, valid_rows, output_rows
-    )
+    if defer_to_vision:
+        # -1 is a private padding sentinel understood by the source gather.
+        # A fixed bucket keeps kernel geometry stable when logical length changes.
+        staged = torch.full((output_rows,), -1, dtype=torch.int32)
+        staged[:valid_rows].copy_(ids_cpu)
+        ids = staging.narrow(0, 0, output_rows)
+        ids.copy_(staged)
+    else:
+        ids = staging.narrow(0, 0, valid_rows)
+        ids.copy_(ids_cpu.to(dtype=torch.int32))
+    if defer_to_vision:
+        hidden = torch.empty((output_rows, _WALL_QWEN35_HIDDEN_SIZE),
+                             dtype=vocab.dtype, device=vocab.device)
+    else:
+        hidden = torch.ops.rpu.gather_embedding_padded(
+            vocab, ids, valid_rows, output_rows
+        )
     if (
         hidden.dtype != torch.float16
         or tuple(hidden.shape) != (output_rows, _WALL_QWEN35_HIDDEN_SIZE)
@@ -521,6 +535,14 @@ class Qwen3_5Adapter:
                 "Qwen3_5Adapter.to_rpu(): a prior install failed after mutation; "
                 "reload the model before retrying."
             )
+        vision_model = getattr(getattr(model, "model", None), "visual", None)
+        packed_vision = getattr(vision_model, "_wall_qwen35_packed_vision", False)
+        if type(packed_vision) is not bool:
+            raise ValueError("Wall packed vision mode must be a cold boolean setting")
+        if packed_vision:
+            # Vision installs lazily, but its ABI must be admitted before the
+            # text tower's irreversible transformation in this shared model.
+            _require_packed_spatial_vision_native()
         # Cold handle/environment settings must fail before live ownership is
         # claimed and before dtype conversion/weight swizzling can mutate the model.
         max_seq_len, _, _ = _validate_text_install_options(max_seq_len)
@@ -733,18 +755,29 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
 
     inner = getattr(self.model, "language_model", self.model)  # Qwen3_5TextModel
 
-    # 1. embed (CPU→RPU prep stays OUTSIDE any capture scope).
+    # 1. Stage IDs outside capture; source packed Vision owns the gather.
     caller_embeds = inputs_embeds is not None
     valid_input_len = None
+    vision_embedding = None
     if caller_embeds:
         hidden = inputs_embeds.to(device="rpu", dtype=torch.float16).contiguous()
     else:
         if cache_only:
-            # Covers CPU ID admission, the ~1.5 KiB staging upload, padded
-            # gather and its SPM→DDR handoff. Keep this outside Graph capture
-            # so the pre-Vision gain can be measured independently.
+            # This scope covers ID admission/upload. Source packed Vision
+            # defers its gather and output DMA until its own capture scope.
             with torch.profiler.record_function("wall_qwen35_embedding"):
-                wall_embedding = _wall_qwen35_padded_embedding(inner, input_ids)
+                from rpu_backend import _cpp_ext
+                defer_embedding = (pixel_values is not None and
+                    getattr(getattr(self.model, "visual", None),
+                            "_wall_qwen35_packed_vision", False) and
+                    getattr(_cpp_ext, "_source_vision_enabled", lambda: False)())
+                wall_embedding = (
+                    _wall_qwen35_padded_embedding(inner, input_ids, defer_to_vision=True)
+                    if defer_embedding else _wall_qwen35_padded_embedding(inner, input_ids))
+                if wall_embedding is not None and defer_embedding:
+                    st = inner._rpu_qwen3_5
+                    vision_embedding = (st.wall_embedding_vocab,
+                        st.wall_embedding_ids.narrow(0, 0, wall_embedding[0].shape[1]))
         else:
             wall_embedding = None
         if wall_embedding is None:
@@ -786,7 +819,7 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
             attention_mask=attention_mask,
             position_ids=position_ids,
             mm_token_type_ids=mm_token_type_ids,
-            past_key_values=cache)
+            past_key_values=cache, embedding=vision_embedding)
 
     # 3. text decoder (RPU): returns [B, real_len, hidden].
     out = run_qwen3_5_text(

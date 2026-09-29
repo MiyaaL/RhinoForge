@@ -35,7 +35,8 @@ kernel 名称。
 打包的 extension 会记录并在加载时校验 SDK 的 ABI、SONAME、文件哈希以及实际映射的
 动态库身份。`RPU_SOURCE_OPS=1` 同时选择 Wall Vision、Language Prefill 和 Action 源码实现，
 包括 Action Prefix copy；`0` 使用 reference。Wall open-loop shell runner 默认 `1`，
-只接受 `0/1`，embedding 保持 reference。直接模块诊断仍兼容空值及
+只接受 `0/1`；优化后的 packed source Vision 在 Graph 内完成 embedding，reference
+路径保留 immediate gather。直接模块诊断仍兼容空值及
 `gelu`、`layernorm`、`rmsnorm`、`vision`、`action`、`action_prefix`、`embedding`、
 `causal_cache`、`lang` selector。完整 reference 资产及 manifest 始终必需。源码 Program 使用独立缓存名称，
 并沿用框架原有 Graph 记录、持有、克隆和重放路径；库不拥有队列、张量或模型状态。
@@ -45,7 +46,8 @@ kernel 名称。
 
 `gelu`、`layernorm` 只替换符合约束的单核 FP16 SPM 调用；LayerNorm 不含 fused skip，
 且输入数值须符合算子库约定。`rmsnorm` 是仅供诊断的八核候选，不支持的调用直接报错，
-避免稳定性测试静默混用 reference。`vision`、`action_prefix`、`embedding` 也要求 ABI 6；
+避免稳定性测试静默混用 reference。`vision`、`action_prefix`、`embedding` 要求具备对应
+功能的 ABI 6 或 ABI 10 SDK；
 其中不支持的 source profile 会在 launch 前失败。所有这些 source 路径都不扩展模型
 支持范围；本地产物和 receipt 仍仅供诊断且不具备发布资格。
 
@@ -70,13 +72,19 @@ FP16 Euler 流程。该 source 路径不修改 combined `.ref/.kernels`，也不
 `RPU_SOURCE_OPS=1` 在同一进程启用 Vision、Language Prefill 和完整 Action（要求 ABI 10），
 包括 Action Prefix。联合开关不代表完整策略的数值、生命周期或任务质量已获准入。
 
-Wall 私有 prefill assembly 在 Graph capture 外调用
+关闭 source Vision 时，Wall 私有 prefill assembly 在 Graph capture 外调用
 `rpu::gather_embedding_padded(vocab, ids, valid_rows, output_rows)`。它只接受准确的
 FP16 `[256277,2048]` vocab、经 CPU 校验的 int32 ID，以及最多 384 行输出。默认路径用
 release `llama_gather_embedding` 搬运有效行并在 SPM 写 bitwise 正零尾部；
 `RPU_SOURCE_OPS=embedding` 则加载独立 ABI 6 `gather_embedding_f16`，在同一源码程序中
 完成 gather 和 padding。两条路径均在同步 kernel/DMA 前后重置 temporary SPM。
 源码程序和本地验证记录仅用于诊断，不能替代资产负责人准入并签名的合并 operator asset。
+
+优化后的 packed source Vision 在 retained Graph 内拥有 embedding launch 和临时
+SPM。ID 使用稳定的 bucket 存储和 `-1` padding 后缀；每次请求刷新 ID 和 mutable
+输出地址。Adapter 在 weight 变换前检查 native 是否支持新增 embedding 参数。
+图像预处理仍使用 CPU。独立 RPU 预处理原型已有数值错误和设备挂起记录，默认关闭；
+显式独立诊断开关不会把它接入 Wall policy。
 
 `RPU_SOURCE_OPS=1`（或诊断用 `lang` selector）同时建立进程启动时固定的 Wall Qwen3.5
 language 集合。`RPU_QWEN35_LANG_SOURCE_OPS` 仅作可选的、严格解析的诊断收窄；未设置时
