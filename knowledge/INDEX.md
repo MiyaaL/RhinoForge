@@ -6,6 +6,9 @@ and source remain authoritative; see [the schema](SCHEMA.md) and
 
 ## Canonical public documents
 
+- [Wall language conv/GDR fusion](../docs/qwen35_linear_fusion.md): two-program
+  prefill boundary, exact profile, cache/padding ownership and roofline limits.
+
 - [Architecture](../docs/architecture.md): runtime layers, FusedModelBase, SPM,
   Graph/batch execution, and DMA ownership.
 - [API reference](../docs/api_reference.md): supported Python and `torch.rpu`

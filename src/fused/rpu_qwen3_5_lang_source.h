@@ -15,6 +15,10 @@
 #include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/vision_aux_abi.hpp>
 #endif
+#ifdef RPU_HAS_SOURCE_LANG_FUSION
+#include <rpu_ops/lang_conv_silu_prefill_abi.hpp>
+#include <rpu_ops/lang_gdr_prefill_abi.hpp>
+#endif
 
 #include <array>
 #include <cstdint>
@@ -36,6 +40,44 @@ inline bool base_enabled(bool action_mode) {
 inline bool prefill_rows(int64_t rows) {
     return rows >= 64 && rows <= 384 && rows % 64 == 0;
 }
+
+inline bool fusion_enabled(bool action_mode) {
+    return !action_mode && rpu_source_ops::lang_fusion_enabled();
+}
+
+#ifdef RPU_HAS_SOURCE_LANG_FUSION
+inline std::uint64_t fusion_scratch_bytes() {
+    return rpu_ops::fusion::gdr_scratch_bytes;
+}
+template <class Kernel>
+inline void reset_fusion_counters(Kernel&,
+        const rpu_ops::fusion::ConvPrefillPlan&) {}
+template <class Kernel>
+inline void reset_fusion_counters(Kernel& kernel,
+        const rpu_ops::fusion::GdrPrefillPlan& plan) {
+    for (unsigned id : plan.zero_counters)
+        TORCH_CHECK(kernel.set_regs(128 + 2 * id, std::uint32_t{0}) == 0,
+                    "Fusion counter reset failed");
+}
+template <class Plan>
+inline void launch_fusion(const Plan& plan) {
+    auto* kernel = GET_KERNEL(plan.name);
+    TORCH_CHECK(kernel, "Missing Wall prefill fusion program: ", plan.name);
+    TORCH_CHECK(kernel->reset_regs() == 0, "Fusion reset_regs failed");
+    for (unsigned i = 0; i < plan.register_count; ++i)
+        TORCH_CHECK(kernel->set_regs(i, plan.regs[i]) == 0,
+                    "Fusion parameter binding failed: ", plan.name);
+    reset_fusion_counters(*kernel, plan);
+    auto* queue = GET_QUEUE(8);
+    // The release Launch queue fixes the documented default of eight active
+    // warps. GDR's grid has exactly eight resident blocks, including owners.
+    queue->set_broadcast_mode(true);
+    queue->enqueu_kernel(*kernel,
+        {plan.grid[0], plan.grid[1], plan.grid[2]}, {0, 1, 2, 3, 4, 5, 6, 7});
+}
+#else
+inline std::uint64_t fusion_scratch_bytes() { return 0; }
+#endif
 
 #ifdef RPU_HAS_SOURCE_LANG
 inline thread_local bool diagnostic_input_rmsnorm_allow = false;

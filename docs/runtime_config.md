@@ -13,6 +13,14 @@ allocator setting. No additional environment switch is required. The default
 embedding program remains the release implementation; the ABI 6 source
 `gather_embedding_f16` remains diagnostic and non-release-eligible.
 
+`RPU_QWEN35_LANG_FUSION=1` selects the experimental two-program conv/GDR
+prefill mixer with the complete language source set. `0` retains the unfused
+comparator. The setting is immutable for the process and requires a matching
+fusion-capable source SDK/native build. See the
+[exact profile and roofline boundary](qwen35_linear_fusion.md).
+The Wall open-loop runner defaults this setting to `RPU_SOURCE_OPS` (normally
+`1`); direct backend use defaults it to `0`.
+
 [简体中文](runtime_config.zh.md) | English
 
 RhinoForge has a small set of user-facing settings and a larger set of exact

@@ -10,6 +10,13 @@ copy），`0` 全部使用 reference kernel；embedding 保持 reference。
 embedding 路径且不改变分配器设置，无需新增环境变量。默认 kernel
 仍为 release；ABI 6 的 `gather_embedding_f16` source 仅供诊断，不具备发布资格。
 
+`RPU_QWEN35_LANG_FUSION=1` 在完整 Language source 路径中启用实验性的
+Conv/GDR 两算子 prefill 融合；`0` 保留未融合对照。Wall open-loop 脚本默认
+跟随 `RPU_SOURCE_OPS`（通常为 `1`），直接使用 backend 时默认关闭。
+该设置在进程启动时固定，需要匹配的 source SDK 与 native backend。
+具体输入范围、状态约束、验证命令和理论下界见
+[融合说明](qwen35_linear_fusion.md)。
+
 简体中文 | [English](runtime_config.md)
 
 > 英文版是机器校验和配置契约的事实源。中文版完整翻译用户说明；变量名、默认值、

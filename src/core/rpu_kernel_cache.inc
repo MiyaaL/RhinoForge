@@ -400,6 +400,11 @@ void KernelCache::initialize() {
     TORCH_CHECK(!source.lang,
                 "RPU_SOURCE_OPS=1 or lang requires a Wall Qwen3.5 language-capable rpu_ops SDK and a rebuilt RhinoForge");
 #endif
+#ifndef RPU_HAS_SOURCE_LANG_FUSION
+    TORCH_CHECK(!rpu_source_ops::lang_fusion_enabled(),
+                "RPU_QWEN35_LANG_FUSION=1 requires the conv/GDR fusion SDK "
+                "and a rebuilt RhinoForge");
+#endif
 #ifndef RPU_HAS_SOURCE_LANG_PLANAR
     TORCH_CHECK(!lang_selected(rpu_source_ops::LangOp::Qkv) &&
                     !lang_selected(rpu_source_ops::LangOp::QkvZba) &&
@@ -551,6 +556,10 @@ void KernelCache::initialize() {
                              std::make_pair("vision_down", source.vision),
                              std::make_pair("lang_qkv_zba",
                                  lang_selected(rpu_source_ops::LangOp::QkvZba)),
+                             std::make_pair("lang_conv_silu_prefill_f16",
+                                 rpu_source_ops::lang_fusion_enabled()),
+                             std::make_pair("lang_gdr_prefill_f16",
+                                 rpu_source_ops::lang_fusion_enabled()),
                              std::make_pair("lang_qkv",
                                  lang_selected(rpu_source_ops::LangOp::Qkv)),
                              std::make_pair("lang_o",

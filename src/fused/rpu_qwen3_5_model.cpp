@@ -1543,6 +1543,8 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     auto D = [&](const char* n) { return addr(0, n); };
     const bool initial_prefill_chunk =
         !decode && ctx().position == 0 && chunk.offset == 0;
+    const bool fused_prefill =
+        !decode && qwen35_lang_source::fusion_enabled(action_mode_);
 
     // Buffer selectors: decode writes its own gdn_* buffers; prefill writes the conv
     // xpad x-region (q/k at row qx, v at vx) so the halo sees [conv_state ; conv_in].
@@ -1566,14 +1568,14 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         rpu_launch_ddr_scatter_spm_dma(gdn_neg_exp_A_[layer_idx].data_ptr<c10::Half>(), 8, 16, D("gdn_Al"), nc);
     }
     rpu_launch_ddr_scatter_spm_dma(lw.gdn_dt_bias.data_ptr<c10::Half>(), 8, 16, D("gdn_dt"), nc);
-    if (initial_prefill_chunk) {
+    if (initial_prefill_chunk && !fused_prefill) {
         qwen35_lang_source::fill(
             D("gdn_state"), Hc * Dk * Dv, c10::Half(0.0f), nc,
             /*prefill=*/!decode, action_mode_);
         qwen35_lang_source::fill(
             D("gdn_cs"), Kc * lconv, c10::Half(0.0f), nc,
             /*prefill=*/!decode, action_mode_);
-    } else {
+    } else if (!initial_prefill_chunk) {
         rpu_launch_ddr_scatter_spm_dma_mutable(
             &gdn_state_live_addr_[layer_idx], 0, Hc * Dk * Dv,
             Hc * Dk * Dv * 2, D("gdn_state"), nc);
@@ -1581,7 +1583,7 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
             &conv_state_live_addr_[layer_idx], 0, Kc * lconv,
             Kc * lconv * 2, D("gdn_cs"), nc);
     }
-    if (!decode) {  // prefill-only M-gen chunk masks (tril/strict, same on every core)
+    if (!decode && !fused_prefill) {  // fused GDR constructs masks internally
         rpu_launch_ddr_broadcast_spm_dma(gdn_tril_.data_ptr<c10::Half>(),   64 * 64, D("gdn_c_tril"),   nc);
         rpu_launch_ddr_broadcast_spm_dma(gdn_strict_.data_ptr<c10::Half>(), 64 * 64, D("gdn_c_strict"), nc);
     }
@@ -1680,6 +1682,38 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         Lv = std::max<int64_t>(0, std::min<int64_t>(L, valid_prefill_len_ - chunk.offset));
     TORCH_CHECK(Lv >= 1, "build_gdn: prefill chunk has 0 real tokens (Lv=0, chunk.offset=",
                 chunk.offset, ", valid_prefill_len=", valid_prefill_len_, ") — bad chunk plan/padding");
+
+    if (fused_prefill) {
+        require_source_lang_prefill_profile("conv/GDR fusion", L, true);
+#ifdef RPU_HAS_SOURCE_LANG_FUSION
+        using namespace rpu_ops::fusion;
+        auto O = [&](const char* name) {
+            return qwen35_lang_source::offset(D(name));
+        };
+        qwen35_lang_source::launch_fusion(conv_silu_prefill({
+            {O("gdn_c_q_pad"), O("gdn_c_k_pad"), O("gdn_c_v_pad")},
+            O("gdn_cs"),
+            {O("gdn_c_query"), O("gdn_c_key"), O("gdn_c_value")},
+            O("gdn_c_fused_cs"),
+            {qwen35_lang_source::ddr(lw.gdn_conv_q_w, "conv fusion Q"),
+             qwen35_lang_source::ddr(lw.gdn_conv_k_w, "conv fusion K"),
+             qwen35_lang_source::ddr(lw.gdn_conv_v_w, "conv fusion V")},
+            static_cast<unsigned>(L), static_cast<unsigned>(Lv),
+            initial_prefill_chunk}));
+        qwen35_lang_source::launch_fusion(gdr_prefill({
+            O("gdn_c_query"), O("gdn_c_key"), O("gdn_c_value"),
+            O("gdn_c_z"), O("gdn_c_a"), O("gdn_c_b"),
+            O("gdn_dt"), O("gdn_Al"), O("gdn_normw"),
+            O("gdn_state"), O("gdn_c_gated"), O("gdn_c_fused_scratch"),
+            static_cast<unsigned>(L), static_cast<unsigned>(Lv),
+            initial_prefill_chunk,
+            get_debug_export() ? O("gdn_c_out_tok") : 0,
+            get_debug_export() ? O("gdn_c_fused_norm") : 0,
+            get_debug_export()}));
+#else
+        TORCH_CHECK(false, "conv/GDR fusion requires a rebuilt fusion-capable SDK");
+#endif
+    } else {
 
     // ── Phase 2: causal conv1d (prefill, per-path) + SiLU → gdn_c_query/key/value. ──
     //   pad rows [0:hist] = prev-chunk conv state (fresh prefill = 0); conv writes IN PLACE into
@@ -1983,6 +2017,7 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
                 input, output, Hc, C, Dv, {1, 0, 2}, nc);
         }
     }
+    }  // unfused prefill comparator
     }  // end prefill (chunked delta-rule)
 
     // ── Phase 6 tail (SHARED decode + prefill): RMSNormGated (norm-then-gate) + out_proj
@@ -1991,7 +2026,8 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     //    ([[qwen35-rmsnormgated-norm-then-gate]]): rms_norm the raw core_attn_out over Dv · norm_w,
     //    THEN · silu(z). core_attn_out is token-major [L,Hc,Dv] per core → M = L*Hc, N = Dv;
     //    decode's gdn_out [Hc,Dv] is already token-major (L=1). ──
-    const uint32_t out_buf   = decode ? D("gdn_out")   : D("gdn_c_out_tok");
+    const uint32_t out_buf   = decode ? D("gdn_out") :
+        (fused_prefill && !get_debug_export() ? 0 : D("gdn_c_out_tok"));
     const uint32_t gated_buf = decode ? D("gdn_gated") : D("gdn_c_gated");
     const uint32_t z_buf     = decode ? D("gdn_z")     : D("gdn_c_z");
     const uint32_t m_buf     = decode ? D("gdn_m")     : D("gdn_c_m");
@@ -2010,9 +2046,10 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
 #ifdef RPU_HAS_SOURCE_LANG
     qwen35_lang_source::diagnostic_input_rmsnorm_allow = true;
 #endif
-    qwen35_lang_source::gdn_rmsnorm(
-        out_buf, gated_buf, D("gdn_normw"), L * Hc, Dv, 1e-6,
-        action_mode_);
+    if (!fused_prefill)
+        qwen35_lang_source::gdn_rmsnorm(
+            out_buf, gated_buf, D("gdn_normw"), L * Hc, Dv, 1e-6,
+            action_mode_);
 #ifdef RPU_HAS_SOURCE_LANG
     qwen35_lang_source::diagnostic_input_rmsnorm_allow = false;
 #endif
@@ -2024,12 +2061,13 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
                 * per_layer_gdn_norm_output_debug_buf_.size(2) * lval
             + chunk.offset * lval;
         rpu_launch_spm_copy_ddr_dma_fenced(
-            gated_buf, stage, L * lval, nc);
+            fused_prefill ? D("gdn_c_fused_norm") : gated_buf,
+            stage, L * lval, nc);
     }
     // gate = silu(z) · normed as TWO SEPARATE ops (EltwiseUnary silu(z) in place
     // followed by EltwiseBinary mul). The fused llama_silu_mul operator applies
     // SILU to the other operand and therefore does not implement this contract.
-    if (!qwen35_lang_source::silu_mul(
+    if (!fused_prefill && !qwen35_lang_source::silu_mul(
             z_buf, gated_buf, gated_buf, L * lval, L, nc,
             action_mode_)) {
         rpu_launch_eltwise_unary_spm_kernel(
@@ -2045,7 +2083,9 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     // state in gdn_state and the new conv carry in gdn_cs (prefill's cso is written into gdn_cs at
     // the path offsets), so one pair of scatters carries BOTH states across chunks and into decode.
     rpu_launch_spm_scatter_ddr_dma_mutable(D("gdn_state"), &gdn_state_live_addr_[layer_idx], 0, Hc * Dk * Dv, Hc * Dk * Dv * 2, nc);
-    rpu_launch_spm_scatter_ddr_dma_mutable(D("gdn_cs"),    &conv_state_live_addr_[layer_idx], 0, Kc * lconv,    Kc * lconv * 2,    nc);
+    rpu_launch_spm_scatter_ddr_dma_mutable(
+        fused_prefill ? D("gdn_c_fused_cs") : D("gdn_cs"),
+        &conv_state_live_addr_[layer_idx], 0, Kc * lconv, Kc * lconv * 2, nc);
     // AllReduce the out_proj partials + h_in residual → post-mixer stream (== HF `mixer_out`).
     qwen35_lang_source::all_reduce(
         m_buf, addr(0, "residual1"),
@@ -2558,7 +2598,32 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
         //   1 proj | 2 conv+prep+tile | 3 transpose | 4 M-gen | 5 recurrent | 6 tail.
         //   WITHOUT phases the L=256 set sums ~10MB and OOMs; WITH them peak ~3.7MB. The
         //   build_gdn prefill branch MUST NOT read a buffer after its phase_end. ──
-        if (ctx.chunk_size >= 64) decls.insert(decls.end(), {
+        if (ctx.chunk_size >= 64 &&
+            qwen35_lang_source::fusion_enabled(action_mode_)) {
+            // These are allocation conflict intervals for whole launches,
+            // not internal device phases. Every GDR input and output overlaps
+            // phase 3: one head's owner may consume z/write output while the
+            // other head is still preparing chunks. Only completed conv pads
+            // and the subsequent output projection can alias GDR scratch.
+            decls.insert(decls.end(), {
+                BP("gdn_c_z", CS * lval, 1, 3),
+                BP("gdn_c_b", CS * n_bg, 1, 3), BP("gdn_c_a", CS * n_bg, 1, 3),
+                BP("gdn_c_q_pad", (hist + CS) * lkey, 1, 2),
+                BP("gdn_c_k_pad", (hist + CS) * lkey, 1, 2),
+                BP("gdn_c_v_pad", (hist + CS) * lval, 1, 2),
+                BP("gdn_c_query", CS * lkey, 2, 3), BP("gdn_c_key", CS * lkey, 2, 3),
+                BP("gdn_c_value", CS * lval, 2, 3),
+                BP("gdn_c_fused_cs", Kc * lconv, 2, 6),
+                BP("gdn_c_fused_scratch",
+                   qwen35_lang_source::fusion_scratch_bytes() / DWIDTH, 3, 5),
+                BP("gdn_c_gated", CS * lval, 3, 6),
+                BP("gdn_c_m", CS * hidden, 6, 6),
+            });
+            if (get_debug_export()) decls.insert(decls.end(), {
+                BP("gdn_c_out_tok", CS * lval, 3, 6),
+                BP("gdn_c_fused_norm", CS * lval, 3, 6),
+            });
+        } else if (ctx.chunk_size >= 64) decls.insert(decls.end(), {
             // ---- phase 1: proj ----  (z spans to the tail; h_in stays in residual1;
             // input_layernorm is at the layer level, reading shared "input_norm".)
             BP("gdn_c_z",      CS * lval,   1, 6),
@@ -2627,6 +2692,10 @@ int64_t Qwen3_5Model::subclass_layout_hash() const {
             hash,
             static_cast<int64_t>(
                 rpu_source_ops::configuration().lang_ops.mask));
+        if (rpu_source_ops::lang_fusion_enabled()) {
+            hash = detail::layout_mix(hash, 0x47445202);
+            hash = detail::layout_mix(hash, get_debug_export());
+        }
     }
     return hash;
 }

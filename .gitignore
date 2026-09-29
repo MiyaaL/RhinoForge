@@ -11,6 +11,7 @@ CMakeFiles/
 dist/
 wheelhouse/
 *.so
+python/rpu_backend/rpu_ops_identity.json
 *.a
 *.o
 compile_commands.json

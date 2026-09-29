@@ -23,6 +23,12 @@ release-matched operator asset is unavailable.
 
 ## Add or update knowledge
 
+For Wall language conv/GDR fusion, follow the
+[two-program contract](../docs/qwen35_linear_fusion.md). Preserve the original
+FP16 chain as a comparator and test state/carry as well as outputs. Distinguish
+SPM traffic from DDR when deriving a roofline; verify the native program census
+and changing logical lengths inside one Graph bucket before reporting a gain.
+
 For source-operator migration, keep the complete reference asset and its
 admission checks. Register source Programs under distinct names, use the
 framework's named-kernel Graph path, and freeze selection for the process.

@@ -575,7 +575,57 @@ def compile_and_run(tmp_path, source, sdk=False, defines=()):
     env = dict(os.environ)
     env.pop("RPU_SOURCE_OPS", None)
     env.pop("RPU_QWEN35_LANG_SOURCE_OPS", None)
+    env.pop("RPU_QWEN35_LANG_FUSION", None)
+    env.pop("RPU_WALL_OSS_FAST_REPLAY", None)
     subprocess.run([str(exe)], check=True, env=env, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize(("source", "subset", "fusion", "valid"), [
+    ("1", "all", "1", True),
+    ("lang", "all", "1", True),
+    ("0", "", "1", False),
+    ("1", "conv", "1", False),
+    ("1", "all", "true", False),
+])
+def test_language_fusion_requires_complete_source_set_and_freezes(
+    tmp_path, source, subset, fusion, valid,
+):
+    compile_and_run(tmp_path, r'''
+#include "rpu_source_ops.h"
+#include <cassert>
+int main() {
+  setenv("RPU_SOURCE_OPS", SOURCE_VALUE, 1);
+  setenv("RPU_QWEN35_LANG_SOURCE_OPS", SUBSET_VALUE, 1);
+  setenv("RPU_QWEN35_LANG_FUSION", FUSION_VALUE, 1);
+  bool rejected = false;
+  try {
+    assert(rpu_source_ops::lang_fusion_enabled());
+    setenv("RPU_QWEN35_LANG_FUSION", "0", 1);
+    assert(rpu_source_ops::lang_fusion_enabled());
+  } catch (const std::invalid_argument&) { rejected = true; }
+  assert(rejected == !EXPECTED_VALID);
+}
+''', defines=(f'SOURCE_VALUE="{source}"', f'SUBSET_VALUE="{subset}"',
+              f'FUSION_VALUE="{fusion}"', f'EXPECTED_VALID={int(valid)}'))
+
+
+@pytest.mark.parametrize(("fast", "valid"), [
+    ("1", False), ("true", False), ("0", True), ("false", True), ("", True),
+])
+def test_language_fusion_requires_logical_length_rebinding(tmp_path, fast, valid):
+    compile_and_run(tmp_path, r'''
+#include "rpu_source_ops.h"
+#include <cassert>
+int main() {
+  setenv("RPU_SOURCE_OPS", "1", 1);
+  setenv("RPU_QWEN35_LANG_FUSION", "1", 1);
+  setenv("RPU_WALL_OSS_FAST_REPLAY", FAST_VALUE, 1);
+  bool rejected = false;
+  try { assert(rpu_source_ops::lang_fusion_enabled()); }
+  catch (const std::invalid_argument&) { rejected = true; }
+  assert(rejected == !EXPECTED_VALID);
+}
+''', defines=(f'FAST_VALUE="{fast}"', f'EXPECTED_VALID={int(valid)}'))
 
 
 def test_source_configuration_and_process_freeze(tmp_path):
@@ -1058,7 +1108,7 @@ def test_lang_rope_and_resident_attention_abi7_plans(tmp_path):
 
 int main() {
   namespace abi = rpu_ops::abi;
-  static_assert(abi::version == 7);
+  static_assert(abi::version >= 7);
 
   const auto rope = abi::partial_rope_tp8({
       0x00000, 0x00000, 0x30000, 0x36000,

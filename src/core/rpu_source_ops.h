@@ -212,6 +212,29 @@ inline const Configuration& configuration() {
         std::getenv("RPU_QWEN35_LANG_SOURCE_OPS"));
     return config;
 }
+
+// Process-cold diagnostic switch: two device programs replace the complete
+// Wall prefill linear-attention mixer. Keep the unfused arm available for
+// independent numerical and timing comparisons.
+inline bool lang_fusion_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("RPU_QWEN35_LANG_FUSION");
+        if (!value || std::string_view(value) == "0") return false;
+        if (std::string_view(value) != "1")
+            throw std::invalid_argument("RPU_QWEN35_LANG_FUSION accepts only 0 or 1");
+        const auto& source = configuration();
+        if (!source.lang || source.lang_ops.mask != kLangDefaultAllMask)
+            throw std::invalid_argument(
+                "RPU_QWEN35_LANG_FUSION=1 requires the complete language source set");
+        const char* fast = std::getenv("RPU_WALL_OSS_FAST_REPLAY");
+        if (fast && fast[0] && fast[0] != '0' && fast[0] != 'f' && fast[0] != 'F')
+            throw std::invalid_argument(
+                "RPU_QWEN35_LANG_FUSION=1 requires RPU_WALL_OSS_FAST_REPLAY=0 "
+                "so every replay rebinds the logical token length");
+        return true;
+    }();
+    return enabled;
+}
 }  // namespace rpu_source_ops
 
 #ifdef RPU_HAS_SOURCE_OPS
