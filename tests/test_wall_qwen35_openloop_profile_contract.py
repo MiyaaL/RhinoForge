@@ -878,6 +878,7 @@ def test_openloop_receipt_records_both_source_selector_environments(
     cold_profile = source[source.index('"cold_runtime_profile"'):]
     assert '"RPU_SOURCE_OPS": os.environ.get("RPU_SOURCE_OPS")' in cold_profile
     assert '"RPU_QWEN35_LANG_SOURCE_OPS": os.environ.get(' in cold_profile
+    assert '"RPU_QWEN35_ACTION_FUSION": os.environ.get(' in cold_profile
 
 
 @pytest.mark.parametrize("value", [None, "", "0", "000", "false", "False"])

@@ -75,6 +75,11 @@ public:
         at::TensorList source_qkv_zba_list,
         at::TensorList source_gateup_list);
 
+    // Optional packed Wall Action q|k|v|gate weights, one per layer, for the
+    // fused q/k/v/gate program. Each must be the contiguous storage that the
+    // layer's q_w, k_w, v_w and attn_gate_w view (set_weights), in that order.
+    void set_action_fusion_weights(at::TensorList qkvg_list);
+
     // Per-forward entry. gdn_states / conv_states are parallel-indexed (full
     // slots empty). Stashed for the GDN seam, then run_all_layers.
     at::Tensor forward(
@@ -195,6 +200,19 @@ private:
         const at::Tensor& down_w, const ChunkInfo& chunk);
     void emit_action_input_projection();
     void emit_action_output_projection();
+    // Fused Wall Action program helpers (wall_action_fusion_ only).
+    uint32_t action_plane_addr(const char* name);
+    uint64_t action_mod_row_ddr(int64_t row) const;
+    unsigned action_fusion_counter(int layer_idx, int kind) const;
+    void refresh_action_mod_fixed(const at::Tensor& adaptive_mod);
+    // kind: 0 = attention o, 1 = MLP down. next2_row >= 0 selects the
+    // identity-next mode (W -> w_out).
+    void emit_wall_fused_down(
+        int layer_idx, int kind, uint32_t input, const at::Tensor& weight,
+        uint32_t partial, uint32_t residual, uint32_t stream, uint32_t norm_out,
+        int64_t gate_row, int64_t next_row, int64_t next2_row = -1,
+        uint32_t w_out = 0);
+    void emit_wall_fused_mlp(int layer_idx);
 
 public:
     // Unified Gated-DeltaNet token mixer. Shared setup/proj/tail with an if(decode) split
@@ -273,6 +291,17 @@ private:
     bool                       has_gdn_ = false;
     bool                       action_mode_ = false;
     bool                       wall_action_mode_ = false;
+    // Wall Action fused programs selected (process-cold, fixed at mode enable).
+    bool                       wall_action_fusion_ = false;
+    std::vector<at::Tensor>    action_qkvg_w_;
+    // Model-owned 256-byte aligned copy of the modulation table. Fused
+    // programs bake its row addresses at BUILD; it is refreshed outside
+    // capture whenever the caller's table changes.
+    at::Tensor                 action_mod_fixed_;
+    // Caller table last copied; holding it keeps its memory from being reused
+    // by a different table at the same address.
+    at::Tensor                 action_mod_source_;
+    uint32_t                   action_mod_copied_version_ = 0;
     std::vector<uint8_t>       wall_action_full_mask_;
     bool                       fast_replay_enabled_ = false;
     bool                       fast_replay_active_ = false;

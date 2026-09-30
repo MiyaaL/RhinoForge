@@ -267,6 +267,21 @@ void Qwen3_5Model::enable_wall_action_mode(at::IntArrayRef full_layers) {
 
     action_mode_ = true;
     wall_action_mode_ = true;
+    wall_action_fusion_ = qwen35_action_source::fusion_enabled();
+    if (wall_action_fusion_) {
+        bool packed = static_cast<int64_t>(action_qkvg_w_.size()) == num_layers();
+        for (int64_t i = 0; packed && i < num_layers(); ++i)
+            packed = !wall_action_full_mask_[i] || action_qkvg_w_[i].defined();
+        TORCH_CHECK(packed || !rpu_source_ops::action_fusion_explicit(),
+                    "RPU_QWEN35_ACTION_FUSION=1 requires packed q/k/v/gate "
+                    "weights (qwen3_5_set_action_fusion_weights) before "
+                    "enable_wall_action_mode");
+        if (!packed) {
+            TORCH_WARN("Wall Action fused programs disabled: this install did "
+                       "not provide packed q/k/v/gate weights");
+            wall_action_fusion_ = false;
+        }
+    }
     action_residual_eps_ = eps_ / 16.0;
     action_prefix_lens_.assign(num_layers(), 0);
     action_step_active_ = false;
@@ -442,6 +457,7 @@ at::Tensor Qwen3_5Model::forward_action(
     adaptive_mod_live_base_ =
         ::rhino_lkn::RpuGetDevAddr(adaptive_mod.data_ptr<c10::Half>());
     rpu_ddr_flush_force(adaptive_mod.data_ptr<c10::Half>());
+    if (wall_action_fusion_) refresh_action_mod_fixed(adaptive_mod);
     action_step_active_ = false;
     fast_replay_active_ = fast_replay_enabled_;
 
@@ -600,6 +616,7 @@ at::Tensor Qwen3_5Model::forward_action_step(
     adaptive_mod_live_base_ =
         ::rhino_lkn::RpuGetDevAddr(adaptive_mod.data_ptr<c10::Half>());
     rpu_ddr_flush_force(adaptive_mod.data_ptr<c10::Half>());
+    if (wall_action_fusion_) refresh_action_mod_fixed(adaptive_mod);
     action_input_ref_ = action;
     action_input_live_base_ =
         ::rhino_lkn::RpuGetDevAddr(action.data_ptr<c10::Half>());
@@ -829,9 +846,13 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
     // ② input_layernorm (HF: at the DecoderLayer, NOT inside the mixer). residual1 keeps
     //    h_in (the residual); "input_norm" gets the normed input the mixer reads.
     if (action_mode_) {
-        load_adaptive_mod_row(2 * layer_idx);
-        apply_adaptive_norm(
-            input_residual, addr(0, "input_norm"), chunk);
+        // With fused Action programs the previous layer's fused down already
+        // wrote this layer's normalized input.
+        if (!wall_action_fusion_ || layer_idx == 0) {
+            load_adaptive_mod_row(2 * layer_idx);
+            apply_adaptive_norm(
+                input_residual, addr(0, "input_norm"), chunk);
+        }
     } else {
         // These two exports are confined to the separate debug Graph. They
         // bracket the exact RMSNorm invocation and use stable staging across
@@ -874,9 +895,12 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
     if (wall_action_mode_ && !wall_action_full_mask_[layer_idx]) {
         // Wall disables source linear attention for the action decoder.  Its
         // token-mixer result is the adaptive-normalized stream itself:
-        // residual2 = residual1 + gate * input_norm.
-        apply_wall_residual_gate(
-            addr(0, "input_norm"), input_residual, chunk);
+        // residual2 = residual1 + gate * input_norm. A fused down in
+        // identity-next mode already produced it for every layer but 0.
+        if (!wall_action_fusion_ || layer_idx == 0) {
+            apply_wall_residual_gate(
+                addr(0, "input_norm"), input_residual, chunk);
+        }
     } else if (layer_is_full_[layer_idx]) {
         // full-attn's all_reduce leaves the stream in residual2 (== input_norm) directly.
         build_full_attention(layer_idx, chunk);
@@ -1066,6 +1090,51 @@ void Qwen3_5Model::emit_wall_mlp_pipeline(
     }
 }
 
+void Qwen3_5Model::emit_wall_fused_down(
+    int layer_idx, int kind, uint32_t input, const at::Tensor& weight,
+    uint32_t partial, uint32_t residual, uint32_t stream, uint32_t norm_out,
+    int64_t gate_row, int64_t next_row, int64_t next2_row, uint32_t w_out) {
+    qwen35_action_source::down_allreduce_rmsnorm(
+        input, weight, partial, residual, stream, norm_out,
+        action_mod_row_ddr(gate_row), action_mod_row_ddr(next_row),
+        static_cast<float>(action_residual_eps_),
+        action_fusion_counter(layer_idx, kind),
+        next2_row >= 0 ? action_mod_row_ddr(next2_row) : 0, w_out);
+}
+
+// gate/up + SiLU-mul, then down + TP8 reduce + residual gate (row 2L+1) fused
+// with whatever normalization the next consumer needs.
+void Qwen3_5Model::emit_wall_fused_mlp(int layer_idx) {
+    const auto& lw = layer_weights_[layer_idx];
+    qwen35_action_source::gate_up_silu(
+        addr(0, "residual1"), lw.gate_w, lw.up_w, addr(0, "gate"));
+    const int next = layer_idx + 1;
+    const int64_t gate_row = 2 * layer_idx + 1;
+    if (next == num_layers()) {
+        // Y = final AdaRMSNorm (row 2*layers) -> residual1, the output
+        // projection's input; X is not consumed.
+        emit_wall_fused_down(
+            layer_idx, /*kind=*/1, addr(0, "gate"), lw.down_w, addr(0, "down"),
+            addr(0, "residual2"), addr(0, "action_x_scratch"),
+            addr(0, "residual1"), gate_row, 2 * num_layers());
+    } else if (!wall_action_full_mask_[next]) {
+        // Identity next layer: its residual gate (Z -> residual2) and its
+        // post-norm (W -> residual1, its MLP input); X is not consumed.
+        emit_wall_fused_down(
+            layer_idx, /*kind=*/1, addr(0, "gate"), lw.down_w, addr(0, "down"),
+            addr(0, "residual2"), addr(0, "action_x_scratch"),
+            addr(0, "residual2"), gate_row, 2 * next, 2 * next + 1,
+            addr(0, "residual1"));
+    } else {
+        // Full next layer: X -> residual1 (its attention residual),
+        // Y -> input_norm (its attention input).
+        emit_wall_fused_down(
+            layer_idx, /*kind=*/1, addr(0, "gate"), lw.down_w, addr(0, "down"),
+            addr(0, "residual2"), addr(0, "residual1"), addr(0, "input_norm"),
+            gate_row, 2 * next);
+    }
+}
+
 void Qwen3_5Model::emit_action_input_projection() {
     TORCH_CHECK(action_step_active_,
                 "Qwen3.5 action input hook outside action-step forward");
@@ -1204,7 +1273,10 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         && !action_mode_ && seq_len > 1;
     TORCH_CHECK(!(source_qkv && source_compact_qkv),
                 "qkv and compact_qkv source paths are mutually exclusive");
-    if (source_compact_qkv) {
+    if (wall_action_fusion_) {
+        // q/k/v/gate projections run inside the fused QK-norm/M-RoPE program
+        // below, once the M-RoPE tables are resolved.
+    } else if (source_compact_qkv) {
         require_source_lang_prefill_profile("compact_qkv", seq_len,
                                             /*require_gdn=*/false);
         TORCH_CHECK(source_lang_weights_set_ && lw.source_qkv_w.defined(),
@@ -1324,7 +1396,17 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
                 buf, buf, cos_ptr, sin_ptr, cos_sin_start, seq_len, heads, hd, rotary_dim_, tp);
     };
 
-    if (has_qk_norm_) {
+    if (wall_action_fusion_) {
+        TORCH_CHECK(seq_len == action_len_ && has_qk_norm_ && has_mrope_
+                        && use_prefill_rope,
+                    "Wall Action fusion requires the M=32 action chunk, QK norm "
+                    "and prefill M-RoPE tables");
+        qwen35_action_source::qkv_rope(
+            addr(0, "input_norm"), action_qkvg_w_[layer_idx], addr(0, "qkvg"),
+            layer_addr(layer_idx, 0, "qk_norm_w"), rope_cos, rope_sin,
+            static_cast<std::uint32_t>(cos_sin_start),
+            static_cast<float>(eps_));
+    } else if (has_qk_norm_) {
         int64_t local_kv_heads = nkv / tp;
         // Q: norm + partial RoPE stay in-place because the partial kernels write
         // only the rotary span. The legacy full-RoPE path remains out-of-place.
@@ -1399,10 +1481,10 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         + chunk.offset;
     if (source_action) {
         qwen35_action_source::cache_insert(
-            addr(0, "k"), k_cache,
+            action_plane_addr("k"), k_cache,
             static_cast<std::uint32_t>(kv_insert_pos), /*value=*/false);
         qwen35_action_source::cache_insert(
-            addr(0, "v"), v_cache,
+            action_plane_addr("v"), v_cache,
             static_cast<std::uint32_t>(kv_insert_pos), /*value=*/true);
     } else {
         rpu_launch_insert_kcache_spm_unified(
@@ -1448,7 +1530,7 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
             TORCH_CHECK(mask_type == 4,
                         "Wall Action source SDPA requires the bucket mask");
             qwen35_action_source::masked_sdpa(
-                addr(0, "q"), addr(0, "output"),
+                action_plane_addr("q"), addr(0, "output"),
                 addr(0, "action_prefix_mask"), k_cache, v_cache,
                 static_cast<std::uint32_t>(kv_seq_len));
         } else {
@@ -1466,7 +1548,7 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         int64_t gate_elems = seq_len * (nq / tp) * hd;
         if (source_action) {
             qwen35_action_source::sigmoid_mul(
-                addr(0, "attn_gate"), addr(0, "output"),
+                action_plane_addr("attn_gate"), addr(0, "output"),
                 addr(0, "output"));
         } else {
             rpu_launch_eltwise_unary_spm_kernel(
@@ -1475,6 +1557,15 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
             rpu_launch_eltwise_mul_spm_kernel(
                 addr(0, "attn_gate"), addr(0, "output"), addr(0, "output"), gate_elems);
         }
+    }
+    if (wall_action_fusion_) {
+        // o-proj + TP8 reduce + residual gate (row 2L) + this layer's
+        // post-norm (row 2L+1): X -> residual2, Y -> residual1 (MLP input).
+        emit_wall_fused_down(
+            layer_idx, /*kind=*/0, addr(0, "output"), lw.o_w, addr(0, "oproj"),
+            addr(0, "residual1"), addr(0, "residual2"), addr(0, "residual1"),
+            2 * layer_idx, 2 * layer_idx + 1);
+        return;
     }
     // O-proj row-partition over tp cores; reduce back to NUM_CORES below.
     rpu_prepare_ring_all_reduce_input(
@@ -2162,9 +2253,13 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
     const bool is_last_layer = (layer_idx == num_layers() - 1);
     // post-attention RMSNorm: residual1 = post_norm(stream); input_norm keeps the stream.
     if (action_mode_) {
-        load_adaptive_mod_row(2 * layer_idx + 1);
-        apply_adaptive_norm(
-            addr(0, "input_norm"), addr(0, "residual1"), chunk);
+        // Fused: the o-proj program (full layers) or the previous layer's
+        // identity-next down (identity layers) already wrote residual1.
+        if (!wall_action_fusion_ || layer_idx == 0) {
+            load_adaptive_mod_row(2 * layer_idx + 1);
+            apply_adaptive_norm(
+                addr(0, "input_norm"), addr(0, "residual1"), chunk);
+        }
     } else {
         if (get_debug_export() && ctx().seq_len > 1
             && per_layer_post_norm_input_debug_buf_.defined()) {
@@ -2192,7 +2287,9 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
         }
     }
     // MLP (SwiGLU) + reduce + residual → residual1.
-    if (wall_action_mode_) {
+    if (wall_action_fusion_) {
+        emit_wall_fused_mlp(layer_idx);
+    } else if (wall_action_mode_) {
         emit_wall_mlp_pipeline(lw.gate_w, lw.up_w, lw.down_w, chunk);
     } else if (qwen35_lang_source::base_enabled(action_mode_) &&
                qwen35_lang_source::prefill_rows(seq_len)) {
@@ -2280,9 +2377,12 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
     // final_norm fuse at the last layer (Qwen3.5 last layer is full_attention).
     if (is_last_layer) {
         if (action_mode_) {
-            load_adaptive_mod_row(2 * num_layers());
-            apply_adaptive_norm(
-                addr(0, "residual1"), addr(0, "residual1"), chunk);
+            // The last fused down already applied the final AdaRMSNorm.
+            if (!wall_action_fusion_) {
+                load_adaptive_mod_row(2 * num_layers());
+                apply_adaptive_norm(
+                    addr(0, "residual1"), addr(0, "residual1"), chunk);
+            }
         } else {
             qwen35_lang_source::rmsnorm(
                 addr(0, "residual1"), addr(0, "residual1"),
@@ -2396,9 +2496,16 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
         decls.push_back(make_source_rope_table("source_rope_cos", true));
         decls.push_back(make_source_rope_table("source_rope_sin", false));
     }
-    decls.push_back({"q",          q,    2, 5, StorageClass::Temp, 0, nullptr});
-    decls.push_back({"k",          kv,   2, 4, StorageClass::Temp, 0, nullptr});
-    decls.push_back({"v",          kv,   2, 4, StorageClass::Temp, 0, nullptr});
+    if (wall_action_fusion_) {
+        // The fused q/k/v/gate program writes [q|k|v|gate] as four adjacent
+        // [action_len,256] planes; action_plane_addr() resolves each plane.
+        TORCH_CHECK(q == kv, "Wall Action fusion requires equal q/k/v/gate planes");
+        decls.push_back({"qkvg", 4 * q, 2, 5, StorageClass::Temp, 0, nullptr});
+    } else {
+        decls.push_back({"q",          q,    2, 5, StorageClass::Temp, 0, nullptr});
+        decls.push_back({"k",          kv,   2, 4, StorageClass::Temp, 0, nullptr});
+        decls.push_back({"v",          kv,   2, 4, StorageClass::Temp, 0, nullptr});
+    }
     decls.push_back({"output",     q,    3, 5, StorageClass::Temp, 0, nullptr});
     const bool source_resident_layout =
         !action_mode_ &&
@@ -2414,7 +2521,8 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
         decls.push_back({
             "resident_v", kv, 4, 5, StorageClass::Temp, 0, nullptr});
     }
-    decls.push_back({"attn_gate",  q,    2, 5, StorageClass::Temp, 0, nullptr});
+    if (!wall_action_fusion_)
+        decls.push_back({"attn_gate",  q,    2, 5, StorageClass::Temp, 0, nullptr});
     const bool compact_qkv =
         !action_mode_ && cs >= 64
         && qwen35_lang_packed_source::selected(
@@ -2441,6 +2549,12 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
     decls.push_back({"gate",       mlp,  mlp_begin, layer_end, StorageClass::Temp, 0, nullptr});
     decls.push_back({"up",         mlp,  mlp_begin, mlp_begin, StorageClass::Temp, 0, nullptr});
     decls.push_back({"down",       res,  mlp_begin, layer_end, StorageClass::Temp, 0, nullptr});
+    if (wall_action_fusion_) {
+        // X of a fused MLP down whose Y/Z/W leave the stream buffers: live
+        // alongside the MLP buffers so it never aliases them.
+        decls.push_back({"action_x_scratch", res, mlp_begin, layer_end,
+                         StorageClass::Temp, 0, nullptr});
+    }
     if (action_mode_) {
         decls.push_back({
             "adaptive_mod", A(3 * h * DWIDTH), 1, 8,
@@ -2538,6 +2652,23 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
                 rpu_launch_ddr_broadcast_spm_dma(
                     layer_weights_[L].k_norm_w.data_ptr<c10::Half>(),
                     head_dim(), core0_addr);
+            };
+            decls.push_back(d);
+        }
+        if (wall_action_fusion_) {
+            // The fused q/k/v/gate program reads [q_norm|k_norm] back to back.
+            BufferDecl d;
+            d.name = "qk_norm_w"; d.size = A(2 * hd * DWIDTH);
+            d.storage = StorageClass::PersistentPerLayer; d.per_layer = nl;
+            d.preload_callback = [this](FusedModelBase&, int L, uint32_t core0_addr) {
+                if (!layer_is_full_[L]) return;
+                rpu_launch_ddr_broadcast_spm_dma(
+                    layer_weights_[L].q_norm_w.data_ptr<c10::Half>(),
+                    head_dim(), core0_addr);
+                rpu_launch_ddr_broadcast_spm_dma(
+                    layer_weights_[L].k_norm_w.data_ptr<c10::Half>(),
+                    head_dim(),
+                    core0_addr + static_cast<uint32_t>(head_dim() * DWIDTH));
             };
             decls.push_back(d);
         }
@@ -2684,6 +2815,9 @@ int64_t Qwen3_5Model::subclass_layout_hash() const {
         : int64_t(wall_action_mode_);
     int64_t hash =
         io_hash ^ (action_prefix_mask_.defined() ? (int64_t(1) << 40) : 0);
+    // The fused Action programs use a packed q/k/v/gate plane block, packed
+    // QK norm weights and an X scratch buffer.
+    if (wall_action_fusion_) hash = detail::layout_mix(hash, 0x41465553);
     // Source selection changes the base Graph program and, for RoPE/resident
     // attention, its allocation layout. Action owns no language source route,
     // so preserve its established layout identity byte-for-byte.
@@ -2878,6 +3012,114 @@ void Qwen3_5Model::require_source_lang_prefill_profile(
                     operation,
                     " requires Wall GDN H16/Dk128/Dv128/conv6144/K4");
     }
+}
+
+void Qwen3_5Model::set_action_fusion_weights(at::TensorList qkvg_list) {
+    TORCH_CHECK(num_layers() > 0,
+                "Qwen3.5 action fusion weights require set_weights first");
+    TORCH_CHECK(static_cast<int64_t>(qkvg_list.size()) == num_layers(),
+                "Qwen3.5 action fusion weights must list every layer");
+    std::vector<at::Tensor> packed(num_layers());
+    for (int64_t i = 0; i < num_layers(); ++i) {
+        const auto& qkvg = qkvg_list[i];
+        if (!layer_is_full_[i] || !qkvg.defined() || qkvg.numel() == 0) continue;
+        const auto& lw = layer_weights_[i];
+        TORCH_CHECK(qkvg.device().type() == at::kPrivateUse1
+                        && qkvg.scalar_type() == at::kHalf && qkvg.is_contiguous(),
+                    "packed q/k/v/gate weight ", i,
+                    " must be a contiguous FP16 RPU tensor");
+        const int64_t plane = lw.q_w.numel();
+        TORCH_CHECK(plane > 0 && qkvg.numel() == 4 * plane
+                        && lw.k_w.numel() == plane && lw.v_w.numel() == plane
+                        && lw.attn_gate_w.numel() == plane,
+                    "packed q/k/v/gate weight ", i, " must hold four equal planes");
+        // One storage, no second transform: the unfused path reads the same
+        // bytes through q_w, k_w, v_w and attn_gate_w.
+        c10::Half* base = qkvg.data_ptr<c10::Half>();
+        TORCH_CHECK(lw.q_w.data_ptr<c10::Half>() == base
+                        && lw.k_w.data_ptr<c10::Half>() == base + plane
+                        && lw.v_w.data_ptr<c10::Half>() == base + 2 * plane
+                        && lw.attn_gate_w.data_ptr<c10::Half>() == base + 3 * plane,
+                    "packed q/k/v/gate weight ", i, " must be the storage viewed "
+                    "by q_w, k_w, v_w and attn_gate_w, in that order");
+        TORCH_CHECK((RpuGetDevAddr(base) & 0xFF) == 0,
+                    "packed q/k/v/gate weight ", i,
+                    " requires a 256-byte aligned DDR address");
+        packed[i] = qkvg;
+    }
+    action_qkvg_w_ = std::move(packed);
+    invalidate_model_state();
+}
+
+uint32_t Qwen3_5Model::action_plane_addr(const char* name) {
+    if (!wall_action_fusion_) return addr(0, name);
+    // [q|k|v|gate] planes of [action_len, 256] FP16 in one block.
+    static constexpr const char* kPlanes[] = {"q", "k", "v", "attn_gate"};
+    const uint32_t plane_bytes = static_cast<uint32_t>(
+        action_len_ * head_dim() * DWIDTH);
+    for (uint32_t i = 0; i < 4; ++i) {
+        if (std::string_view(name) == kPlanes[i])
+            return addr(0, "qkvg") + i * plane_bytes;
+    }
+    TORCH_CHECK(false, "unknown Wall Action plane ", name);
+}
+
+uint64_t Qwen3_5Model::action_mod_row_ddr(int64_t row) const {
+    TORCH_CHECK(action_mod_fixed_.defined(),
+                "Wall Action fused modulation copy is unavailable");
+    const int64_t width = 3 * hidden_size();
+    const int64_t rows = 2 * num_layers() + 1;
+    const int64_t step_row = action_loop_active_
+        ? ctx().body_iter * rows + row
+        : row;
+    TORCH_CHECK(row >= 0 && row < rows
+                    && (step_row + 1) * width <= action_mod_fixed_.numel(),
+                "Wall Action modulation row out of range");
+    return RpuGetDevAddr(action_mod_fixed_.data_ptr<c10::Half>())
+        + static_cast<uint64_t>(step_row * width) * sizeof(c10::Half);
+}
+
+// Global counter ids 3..49, a deterministic function of the occurrence within
+// the unrolled Graph body (kind 0 = attention o, 1 = MLP down), so consecutive
+// fused launches never share an id and id 50 stays with the unfused reduce.
+unsigned Qwen3_5Model::action_fusion_counter(int layer_idx, int kind) const {
+    const int64_t occurrence =
+        ctx().body_iter * 2 * num_layers() + 2 * layer_idx + kind;
+    return 3U + static_cast<unsigned>(occurrence % 47);
+}
+
+// Fused programs bake modulation row addresses at BUILD, so they read a
+// model-owned aligned copy. Copy only when the caller passes a different table
+// (or a modified one, where the version counter exists); the one-graph loop
+// keeps one cached table. Inference-mode tensors carry no version counter, so
+// an in-place rewrite of the same table between calls is not detected.
+void Qwen3_5Model::refresh_action_mod_fixed(const at::Tensor& adaptive_mod) {
+    if (!action_mod_fixed_.defined()) {
+        // Host-side allocation only (RPU->RPU copy_ is a flushed memcpy), so
+        // this is safe inside the caller's capture scope. A normal (not
+        // inference) tensor accepts later copies with or without InferenceMode.
+        c10::InferenceMode normal_tensor(false);
+        action_mod_fixed_ = keep_256b_aligned_rpu_copy(
+            at::empty({adaptive_mod.numel()}, adaptive_mod.options()),
+            "Wall Action fused modulation copy");
+        action_mod_source_ = at::Tensor();
+    }
+    TORCH_CHECK(adaptive_mod.numel() <= action_mod_fixed_.numel(),
+                "Wall Action fused modulation table grew after its first "
+                "Graph BUILD; use one step count per handle");
+    const uint32_t version =
+        adaptive_mod.is_inference() ? 0 : adaptive_mod._version();
+    if (action_mod_source_.defined()
+        && adaptive_mod.data_ptr() == action_mod_source_.data_ptr()
+        && adaptive_mod.sizes() == action_mod_source_.sizes()
+        && version == action_mod_copied_version_) {
+        return;
+    }
+    action_mod_fixed_.narrow(0, 0, adaptive_mod.numel())
+        .copy_(adaptive_mod.reshape({-1}));
+    rpu_ddr_flush_force(action_mod_fixed_.data_ptr<c10::Half>());
+    action_mod_source_ = adaptive_mod;
+    action_mod_copied_version_ = version;
 }
 
 void Qwen3_5Model::set_source_lang_weights(
@@ -3102,6 +3344,11 @@ void Qwen3_5Model::set_weights(
     action_mode_ = false;
     wall_action_mode_ = false;
     wall_action_full_mask_.clear();
+    wall_action_fusion_ = false;
+    action_qkvg_w_.clear();
+    action_mod_fixed_ = at::Tensor();
+    action_mod_source_ = at::Tensor();
+    action_mod_copied_version_ = 0;
     action_step_active_ = false;
     action_loop_active_ = false;
     action_num_steps_ = 1;
@@ -3324,6 +3571,12 @@ void rpu_qwen3_5_set_source_lang_weights(
     Qwen3_5Registry::get(handle, "rpu_qwen3_5_set_source_lang_weights")
         ->set_source_lang_weights(
             source_qkv, source_qkv_zba, source_gateup);
+}
+
+void rpu_qwen3_5_set_action_fusion_weights(
+    int64_t handle, at::TensorList qkvg_list) {
+    Qwen3_5Registry::get(handle, "rpu_qwen3_5_set_action_fusion_weights")
+        ->set_action_fusion_weights(qkvg_list);
 }
 
 void rpu_qwen3_5_set_prefill_rope(int64_t handle, const at::Tensor& cos, const at::Tensor& sin) {

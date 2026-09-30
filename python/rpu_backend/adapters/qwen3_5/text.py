@@ -1040,6 +1040,29 @@ def _install_qwen3_5_text_for_rpu_impl(
     cos, sin = _build_partial_mrope_cos_sin(
         head_dim, rotary_dim, rope_theta, max_seq=max_seq_len)
 
+    # Wall Action installs pack each layer's transformed q|k|v|gate into one
+    # RPU allocation and hand set_weights views of it: the fused q/k/v/gate
+    # program and the unfused projections then read the same bytes, with no
+    # extra DDR and no second transform.
+    action_qkvg = []
+    if is_adaptive and cpu_stage_weights:
+        for index in range(len(q)):
+            planes = (q[index], k[index], v[index], ag[index])
+            if any(plane.numel() == 0 for plane in planes) or len(
+                {plane.numel() for plane in planes}
+            ) != 1:
+                action_qkvg.append(empty)
+                continue
+            packed = torch.cat([
+                plane.detach().to(device="cpu", dtype=torch.float16).reshape(-1)
+                for plane in planes
+            ]).to("rpu")
+            views = packed.split(planes[0].numel())
+            q[index], k[index], v[index], ag[index] = (
+                view.view(plane.shape) for view, plane in zip(views, planes)
+            )
+            action_qkvg.append(packed)
+
     if cpu_stage_weights:
         # G0.5 installs Vision before text. Performing swizzle or scalar norm
         # arithmetic after moving the text modules to RPU can enqueue hundreds
@@ -1090,6 +1113,10 @@ def _install_qwen3_5_text_for_rpu_impl(
             g_z, g_out, g_alog, g_dt, g_nrm,
             gdn_nvh, gdn_dk, gdn_dv, gdn_conv_dim, gdn_conv_kernel,
             g_q, g_k, g_v, g_cq, g_ck, g_cv, g_b_bg, g_a_bg)
+        if action_qkvg and hasattr(
+            torch.ops.rpu, "qwen3_5_set_action_fusion_weights"
+        ):
+            torch.ops.rpu.qwen3_5_set_action_fusion_weights(handle, action_qkvg)
         if selected_planar_source:
             torch.ops.rpu.qwen3_5_set_source_lang_weights(
                 handle, source_qkv, source_qkv_zba, source_gateup)

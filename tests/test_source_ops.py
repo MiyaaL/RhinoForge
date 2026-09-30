@@ -576,6 +576,7 @@ def compile_and_run(tmp_path, source, sdk=False, defines=()):
     env.pop("RPU_SOURCE_OPS", None)
     env.pop("RPU_QWEN35_LANG_SOURCE_OPS", None)
     env.pop("RPU_QWEN35_LANG_FUSION", None)
+    env.pop("RPU_QWEN35_ACTION_FUSION", None)
     env.pop("RPU_WALL_OSS_FAST_REPLAY", None)
     subprocess.run([str(exe)], check=True, env=env, capture_output=True, text=True)
 
@@ -626,6 +627,44 @@ int main() {
   assert(rejected == !EXPECTED_VALID);
 }
 ''', defines=(f'FAST_VALUE="{fast}"', f'EXPECTED_VALID={int(valid)}'))
+
+
+@pytest.mark.parametrize(("source", "fusion", "support", "state"), [
+    ("1", "unset", True, 1),
+    ("action", "unset", True, 1),
+    ("1", "1", True, 1),
+    ("1", "0", True, 0),
+    ("0", "unset", True, 0),
+    ("vision", "unset", True, 0),
+    ("1", "unset", False, 0),
+    ("0", "1", True, 2),
+    ("1", "1", False, 2),
+    ("1", "true", True, 2),
+])
+def test_action_fusion_defaults_on_with_action_source_and_freezes(
+    tmp_path, source, fusion, support, state,
+):
+    # state: 0 = unfused chain, 1 = fused programs, 2 = rejected.
+    compile_and_run(tmp_path, r'''
+#include "rpu_source_ops.h"
+#include <cassert>
+#include <string>
+int main() {
+  setenv("RPU_SOURCE_OPS", SOURCE_VALUE, 1);
+  if (std::string(FUSION_VALUE) == "unset") unsetenv("RPU_QWEN35_ACTION_FUSION");
+  else setenv("RPU_QWEN35_ACTION_FUSION", FUSION_VALUE, 1);
+  int state = 0;
+  try {
+    state = rpu_source_ops::action_fusion_enabled() ? 1 : 0;
+    // Process-cold: a later environment change has no effect.
+    setenv("RPU_QWEN35_ACTION_FUSION", state ? "0" : "1", 1);
+    assert(rpu_source_ops::action_fusion_enabled() == (state == 1));
+  } catch (const std::invalid_argument&) { state = 2; }
+  assert(state == EXPECTED_STATE);
+}
+''', defines=(f'SOURCE_VALUE="{source}"', f'FUSION_VALUE="{fusion}"',
+              f'EXPECTED_STATE={state}',
+              *(("RPU_HAS_SOURCE_ACTION_FUSION=1",) if support else ())))
 
 
 def test_source_configuration_and_process_freeze(tmp_path):

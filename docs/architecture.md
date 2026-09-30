@@ -105,6 +105,17 @@ lifetime. Unsupported geometry fails at the source ABI instead of mixing a
 reference compute kernel into the selected Action graph. The explicit
 `action_prefix` selector remains available when only prefix copy is desired.
 
+With `RPU_QWEN35_ACTION_FUSION` unset or `1`, the same Action graph uses three
+fused programs from `rpu_ops/action_fusion_abi.hpp` instead of the matching
+unfused source chains, with bit-identical results. The model owns their
+inputs: one packed q|k|v|gate DDR weight per layer (the unfused projection
+weights are views of it), a packed q/k-norm SPM weight, contiguous q/k/v/gate
+SPM planes, an X scratch buffer, and a 256-byte aligned modulation copy whose
+row addresses are fixed at BUILD and refreshed outside capture when the
+caller's table changes. Each fused down/o launch owns one global counter id
+(3..49, fixed per unrolled occurrence) and resets its counters every launch.
+Layer 0's input norm, identity gate and post-norm stay unfused.
+
 
 `RPU_SOURCE_OPS=1` (or the diagnostic `lang` selector) also establishes the
 process-cold Wall Qwen3.5 language set. `RPU_QWEN35_LANG_SOURCE_OPS` is an

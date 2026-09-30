@@ -10,10 +10,17 @@
 #include <rpu_ops/causal_attention_abi.hpp>
 #include <rpu_ops/kernel_abi.hpp>
 #endif
+#ifdef RPU_HAS_SOURCE_ACTION_FUSION
+#include <rpu_ops/action_fusion_abi.hpp>
+#endif
 
 namespace qwen35_action_source {
 
 inline bool enabled() { return rpu_source_ops::configuration().action; }
+// The fused programs replace whole Action chains; see rpu_source_ops.h.
+inline bool fusion_enabled() {
+    return enabled() && rpu_source_ops::action_fusion_enabled();
+}
 
 #ifdef RPU_HAS_SOURCE_ACTION
 namespace abi = rpu_ops::abi;
@@ -152,7 +159,88 @@ inline void euler_update(std::uint32_t action, std::uint32_t velocity,
         {offset(action), offset(velocity), offset(keep_mask),
          offset(padding_velocity), delta_t}));
 }
+#endif
+
+#ifdef RPU_HAS_SOURCE_ACTION_FUSION
+namespace fusion = rpu_ops::action_fusion;
+
+// Bind a fused plan (named program, all registers, per-launch counter resets)
+// and enqueue it on all eight cores with eight resident warps.
+inline void launch_fusion(const fusion::Plan& plan) {
+    TORCH_CHECK(plan.cores == 8, "Wall Action fused program requires eight cores");
+    auto* kernel = GET_KERNEL(plan.name);
+    TORCH_CHECK(kernel != nullptr, "Wall Action fused program is unavailable: ",
+                plan.name);
+    const auto rc = fusion::apply(*kernel, plan);
+    TORCH_CHECK(rc == 0, "Wall Action fused parameter binding failed for ",
+                plan.name, ": rc=", rc);
+    auto* queue = GET_QUEUE(8);
+    queue->set_broadcast_mode(true);
+    queue->enqueu_kernel(*kernel, {plan.grid[0], plan.grid[1], plan.grid[2]},
+                        {0, 1, 2, 3, 4, 5, 6, 7});
+}
+
+// output = silu(input x gate_w^T) * (input x up_w^T).
+inline void gate_up_silu(std::uint32_t input, const at::Tensor& gate_w,
+                         const at::Tensor& up_w, std::uint32_t output) {
+    launch_fusion(fusion::gate_up_silu(
+        {offset(input), offset(output), ddr(gate_w, "Wall Action gate weight"),
+         ddr(up_w, "Wall Action up weight")}));
+}
+
+// planes = [q|k|v|gate] projections of input; q/k get QK RMSNorm + M-RoPE.
+inline void qkv_rope(std::uint32_t input, const at::Tensor& qkvg_w,
+                     std::uint32_t planes, std::uint32_t qk_norm_w,
+                     const at::Tensor& cosine, const at::Tensor& sine,
+                     std::uint32_t position, float epsilon) {
+    TORCH_CHECK(cosine.dim() == 2 && cosine.size(1) == 32 &&
+                    cosine.sizes() == sine.sizes(),
+                "Wall Action fused M-RoPE tables must match [rows,32]");
+    launch_fusion(fusion::qkv_rope(
+        {offset(input), offset(planes), offset(qk_norm_w),
+         ddr(qkvg_w, "Wall Action packed q/k/v/gate weight"),
+         ddr(cosine, "Wall Action M-RoPE cosine"),
+         ddr(sine, "Wall Action M-RoPE sine"),
+         static_cast<std::uint32_t>(cosine.size(0)), position, epsilon}));
+}
+
+// Row GEMM + TP8 all-reduce + residual gate (gate_row) + next adaptive
+// RMSNorm (next_row). With next2_row, also the following identity layer's
+// residual gate (Z -> norm_out) and adaptive RMSNorm (W -> w_out).
+// Modulation rows are 256-byte aligned DDR addresses.
+inline void down_allreduce_rmsnorm(
+    std::uint32_t input, const at::Tensor& weight, std::uint32_t partial,
+    std::uint32_t residual, std::uint32_t stream, std::uint32_t norm_out,
+    std::uint64_t gate_row, std::uint64_t next_row, float epsilon,
+    unsigned global_counter, std::uint64_t next2_row = 0,
+    std::uint32_t w_out = 0) {
+    fusion::DownAllReduceNormArgs args{
+        offset(input), offset(partial), offset(residual), offset(stream),
+        offset(norm_out), ddr(weight, "Wall Action row weight"), gate_row,
+        next_row, epsilon, global_counter};
+    if (next2_row != 0) {
+        args.next2_row = next2_row;
+        args.w_out = offset(w_out);
+    }
+    launch_fusion(fusion::down_allreduce_rmsnorm(args));
+}
 #else
+[[noreturn]] inline void fusion_unavailable() {
+    TORCH_CHECK(false, "Wall Action fused operators require an rpu_ops SDK "
+                       "with rpu_ops/action_fusion_abi.hpp");
+}
+inline void gate_up_silu(std::uint32_t, const at::Tensor&, const at::Tensor&,
+                         std::uint32_t) { fusion_unavailable(); }
+inline void qkv_rope(std::uint32_t, const at::Tensor&, std::uint32_t,
+                     std::uint32_t, const at::Tensor&, const at::Tensor&,
+                     std::uint32_t, float) { fusion_unavailable(); }
+inline void down_allreduce_rmsnorm(
+    std::uint32_t, const at::Tensor&, std::uint32_t, std::uint32_t,
+    std::uint32_t, std::uint32_t, std::uint64_t, std::uint64_t, float,
+    unsigned, std::uint64_t = 0, std::uint32_t = 0) { fusion_unavailable(); }
+#endif
+
+#ifndef RPU_HAS_SOURCE_ACTION
 [[noreturn]] inline void unavailable() {
     TORCH_CHECK(false,
                 "Wall Action source operators require the ABI 10 rpu_ops SDK");

@@ -38,7 +38,10 @@ model quality. [Source-library boundary](concepts/launch-runtime.md).
 For the Wall open-loop shell runner, use only `RPU_SOURCE_OPS=0/1` (default
 `1`): enable source kernels for Vision, Language Prefill and Action together,
 including Action Prefix, or use reference kernels throughout. Embedding stays
-reference.
+reference. Source Action runs the fused gate/up, q/k/v/gate and down/o
+programs by default; compare against `RPU_QWEN35_ACTION_FUSION=0` in a fresh
+process with the same inputs and noise, and require bit-identical actions plus
+one BUILD followed by stable REPLAY.
 Keep this selection independent of `WALL_QWEN35_OPT` and test both switches,
 caller precedence across environment activation, sudo forwarding, native
 process freezing, and receipt consistency. Generic imports default to reference;

@@ -170,6 +170,7 @@ if(TARGET rpu_ops::rpu_ops)
     unset(RPU_OPS_HAS_LANG_FEATURES CACHE)
     unset(RPU_OPS_HAS_LANG_PLANAR_GEMM CACHE)
     unset(RPU_OPS_HAS_LANG_COMPACT_QKV CACHE)
+    unset(RPU_OPS_HAS_ACTION_FUSION CACHE)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/attention_abi.hpp>
 #include <rpu_ops/vision_projection.hpp>
@@ -265,6 +266,14 @@ int main() {
   auto gdr = &rpu_ops::fusion::gdr_prefill;
   return conv && gdr ? 0 : 1;
 }" RPU_OPS_HAS_LANG_FUSION)
+    check_cxx_source_compiles("#include <rpu_ops/action_fusion_abi.hpp>
+int main() {
+  rpu_ops::action_fusion::DownAllReduceNormArgs down{};
+  down.next2_row = 0;
+  auto gate_up = &rpu_ops::action_fusion::gate_up_silu;
+  auto qkv = &rpu_ops::action_fusion::qkv_rope;
+  return gate_up && qkv && down.w_out == 0 ? 0 : 1;
+}" RPU_OPS_HAS_ACTION_FUSION)
     cmake_pop_check_state()
     if(RPU_OPS_HAS_VISION_ABI6)
         target_compile_definitions(rpu_backend PRIVATE RPU_HAS_SOURCE_VISION=1)
@@ -296,6 +305,10 @@ int main() {
     if(RPU_OPS_HAS_LANG_FUSION)
         target_compile_definitions(rpu_backend PRIVATE
             RPU_HAS_SOURCE_LANG_FUSION=1)
+    endif()
+    if(RPU_OPS_HAS_ACTION_ABI10 AND RPU_OPS_HAS_ACTION_FUSION)
+        target_compile_definitions(rpu_backend PRIVATE
+            RPU_HAS_SOURCE_ACTION_FUSION=1)
     endif()
 endif()
 option(RPU_BUILD_SOURCE_OPS_GRAPH_TEST "Include the board-only source-library Graph test hook" OFF)

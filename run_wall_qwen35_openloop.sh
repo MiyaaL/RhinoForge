@@ -31,6 +31,7 @@ LKN_RPU_FREQ_MHZ="${LKN_RPU_FREQ_MHZ:-800}"
 WALL_FUSED_SILU_MUL="${RPU_QWEN35_WALL_FUSED_SILU_MUL:-0}"
 WALL_PREREDUCE_RESIDUAL_GATE="${RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE:-0}"
 WALL_LANG_FUSION="${RPU_QWEN35_LANG_FUSION:-$RPU_SOURCE_OPS}"
+WALL_ACTION_FUSION="${RPU_QWEN35_ACTION_FUSION:-$RPU_SOURCE_OPS}"
 RUN_ID="${RUN_ID:-$(date +%Y%m%d_%H%M%S)_$$}"
 OUTPUT_DIR="${OUTPUT_DIR:-/mnt/nvme/miyaa/work/prof/wall_qwen35_openloop_${RUN_ID}}"
 
@@ -55,7 +56,9 @@ Action, including Action Prefix copy. RPU_SOURCE_OPS=0: reference kernels
 throughout. Source selection is independent of WALL_QWEN35_OPT.
 Image resize, normalization and patch packing remain on CPU in both arms.
 Source Language Prefill uses the conv/GDR fusion by default. Set
-RPU_QWEN35_LANG_FUSION=0 for the unfused comparison arm.
+RPU_QWEN35_LANG_FUSION=0 for the unfused comparison arm. Source Action uses
+the fused gate/up, q/k/v/gate and down/o programs by default; set
+RPU_QWEN35_ACTION_FUSION=0 for the unfused (bit-identical) comparison arm.
 Both arms use FP16 Action I/O/Euler with FP32 GEMM accumulation; time/Ada
 conditioning remains a one-time CPU FP32 precompute. Optimized Prefill executes
 its entire 64..384-row prefix bucket in one outer chunk; the internal 64-row
@@ -110,6 +113,8 @@ Environment overrides:
   RPU_QWEN35_WALL_FUSED_SILU_MUL, RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE,
   RPU_QWEN35_LANG_FUSION (default follows RPU_SOURCE_OPS; 0=unfused,
                         1=conv/GDR diagnostic fusion),
+  RPU_QWEN35_ACTION_FUSION (default follows RPU_SOURCE_OPS; 0=unfused,
+                        1=fused Action programs),
   RPU_OPS_ROOT (default: ../rpu_ops beside this script),
   RPU_KERNEL_LIB_PATH (default: RPU_OPS_ROOT/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref),
   RHINO_LAUNCH_LIB_DIR (default: RPU_OPS_ROOT/runtime/launch/lib),
@@ -386,6 +391,13 @@ esac
 if [[ "$WALL_LANG_FUSION" == 1 && "$RPU_SOURCE_OPS" != 1 ]]; then
     fatal "RPU_QWEN35_LANG_FUSION=1 requires RPU_SOURCE_OPS=1"
 fi
+case "$WALL_ACTION_FUSION" in
+    0|1) ;;
+    *) fatal "RPU_QWEN35_ACTION_FUSION accepts only 0 or 1" ;;
+esac
+if [[ "$WALL_ACTION_FUSION" == 1 && "$RPU_SOURCE_OPS" != 1 ]]; then
+    fatal "RPU_QWEN35_ACTION_FUSION=1 requires RPU_SOURCE_OPS=1"
+fi
 PYTHON_BIN="${PYTHON_BIN:-$CONDA_PREFIX/bin/python}"
 [[ -x "$PYTHON_BIN" ]] || fatal "python is not executable: $PYTHON_BIN"
 [[ -d "$DATASET_DIR" ]] || fatal "dataset directory is missing: $DATASET_DIR"
@@ -562,6 +574,7 @@ fi
 printf '  %-22s %s\n' 'fused silu_mul arm:' "$WALL_FUSED_SILU_MUL"
 printf '  %-22s %s\n' 'pre-reduce gate arm:' "$WALL_PREREDUCE_RESIDUAL_GATE"
 printf '  %-22s %s\n' 'prefill conv/GDR:' "$WALL_LANG_FUSION"
+printf '  %-22s %s\n' 'Action fusion:' "$WALL_ACTION_FUSION"
 printf '  %-22s %s\n' 'mode:' "$([[ $check_only == 1 ]] && printf check || printf controlled-RPU-evaluation)"
 printf '  %-22s %s\n' 'output:' "$([[ $check_only == 1 ]] && printf none || printf '%s' "$OUTPUT_DIR")"
 
@@ -573,6 +586,7 @@ ENV_ARGS=(
     "LD_LIBRARY_PATH=$RUNTIME_LD_LIBRARY_PATH"
     "RPU_KERNEL_LIB_PATH=$RPU_KERNEL_LIB_PATH"
     "RPU_QWEN35_LANG_FUSION=$WALL_LANG_FUSION"
+    "RPU_QWEN35_ACTION_FUSION=$WALL_ACTION_FUSION"
     "RHINO_LAUNCH_LIB_DIR=$RHINO_LAUNCH_LIB_DIR"
     "LKN_RPU_FREQ_MHZ=$LKN_RPU_FREQ_MHZ"
     "RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN=1"

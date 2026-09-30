@@ -645,6 +645,12 @@ void KernelCache::initialize() {
                                             source.action),
                              std::make_pair("sdpa_masked_m32d256_f16",
                                             source.action),
+                             std::make_pair("action_gate_up_silu_m32n256k1024_acc32",
+                                            rpu_source_ops::action_fusion_enabled()),
+                             std::make_pair("action_qkv_rope_m32k1024_acc32",
+                                            rpu_source_ops::action_fusion_enabled()),
+                             std::make_pair("action_down_allreduce_rmsnorm_m32n1024k256_acc32",
+                                            rpu_source_ops::action_fusion_enabled()),
                              std::make_pair("gather_embedding_f16",
                                             source.embedding || source.vision)}) {
         if (!item.second) continue;

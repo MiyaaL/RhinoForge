@@ -235,6 +235,43 @@ inline bool lang_fusion_enabled() {
     }();
     return enabled;
 }
+
+// Process-cold switch for the three fused Wall Action programs (gate/up+SiLU,
+// q/k/v/gate+QK norm/M-RoPE, down/o+all-reduce+gate+next AdaRMSNorm). They are
+// bit-identical to the unfused Action source chain, so they default on with
+// Action source selection; RPU_QWEN35_ACTION_FUSION=0 keeps the unfused chain
+// for comparisons and fallback.
+inline bool action_fusion_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("RPU_QWEN35_ACTION_FUSION");
+        const std::string_view text = value ? value : "";
+        if (text == "0") return false;
+        if (!text.empty() && text != "1")
+            throw std::invalid_argument("RPU_QWEN35_ACTION_FUSION accepts only 0 or 1");
+        const bool explicit_on = text == "1";
+        if (!configuration().action) {
+            if (explicit_on)
+                throw std::invalid_argument(
+                    "RPU_QWEN35_ACTION_FUSION=1 requires Wall Action source "
+                    "operators (RPU_SOURCE_OPS=1 or action)");
+            return false;
+        }
+#ifdef RPU_HAS_SOURCE_ACTION_FUSION
+        return true;
+#else
+        if (explicit_on)
+            throw std::invalid_argument(
+                "RPU_QWEN35_ACTION_FUSION=1 requires an rpu_ops SDK with "
+                "rpu_ops/action_fusion_abi.hpp and a rebuilt RhinoForge");
+        return false;
+#endif
+    }();
+    return enabled;
+}
+inline bool action_fusion_explicit() {
+    const char* value = std::getenv("RPU_QWEN35_ACTION_FUSION");
+    return value && std::string_view(value) == "1";
+}
 }  // namespace rpu_source_ops
 
 #ifdef RPU_HAS_SOURCE_OPS

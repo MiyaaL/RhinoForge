@@ -2281,6 +2281,10 @@ def main() -> int:
             "RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE": os.environ.get(
                 "RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE"
             ),
+            # Fused Action programs (unset follows Action source selection).
+            "RPU_QWEN35_ACTION_FUSION": os.environ.get(
+                "RPU_QWEN35_ACTION_FUSION"
+            ),
         },
         "torch_profile": torch_profile_meta,
         "hw_perf": hw_perf_meta,

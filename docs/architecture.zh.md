@@ -69,6 +69,15 @@ table 和独立 merger LayerNorm output。复现方法及 release 边界见
 内容和地址迁移都与消费者保持有序。Action denoise/decoder 仍由现有
 `qwen3_5_wall_action_loop`、`qwen3_5_action_forward` 路径管理 Graph、RoPE、cache 和
 FP16 Euler 流程。该 source 路径不修改 combined `.ref/.kernels`，也不具备发布资格。
+`RPU_QWEN35_ACTION_FUSION` 未设置或为 `1` 时，同一 Action Graph 用
+`rpu_ops/action_fusion_abi.hpp` 的三个融合程序替换对应的未融合 source 链，结果
+逐位一致。模型负责它们的输入：每层一份打包的 q|k|v|gate DDR 权重（未融合投影
+权重是它的视图）、打包的 q/k-norm SPM 权重、连续的 q/k/v/gate SPM plane、
+X 暂存区，以及 256 字节对齐的 modulation 副本（行地址在 BUILD 时固定，调用方
+表格变化时在 capture 之外刷新）。每个 down/o 融合 launch 独占一个 global counter
+id（3..49，按展开后的位置固定），并在每次 launch 时清零其计数器。第 0 层的
+input norm、identity gate 与 post-norm 仍走未融合路径。
+
 `RPU_SOURCE_OPS=1` 在同一进程启用 Vision、Language Prefill 和完整 Action（要求 ABI 10），
 包括 Action Prefix。联合开关不代表完整策略的数值、生命周期或任务质量已获准入。
 
