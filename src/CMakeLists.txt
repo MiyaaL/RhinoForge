@@ -282,7 +282,9 @@ int main() {
   auto up = &rpu_ops::abi::vision_up_gelu;
   auto attention = &rpu_ops::abi::vision_flash_attention_spm;
   auto reduce_norm = &rpu_ops::abi::vision_all_reduce_layernorm;
-  return qkv && up && attention && reduce_norm &&
+  auto merger = &rpu_ops::abi::merger_fc1_gelu;
+  auto embedding = &rpu_ops::abi::gather_embedding_tp8_f16;
+  return qkv && up && attention && reduce_norm && merger && embedding &&
          Entry::VisionFlashAttentionSpmFusion != Entry::VisionQkvRopeFusion ? 0 : 1;
 }" RPU_OPS_HAS_VISION_FUSION)
     cmake_pop_check_state()

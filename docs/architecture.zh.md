@@ -94,6 +94,13 @@ DDR 中一次性打包，因此 Vision preload 对八类槽位各用一次 DMA �
 bias 在 core 1..7 上直接携带 0，不再逐层 fill）。若布局与打包步长不连续，则回退到
 逐层 DMA。
 
+融合后的 Vision Graph 还把 merger fc1 与其 erf GELU 合为一个程序
+（`merger_fc1_gelu`）；prefix 目标行数为 64 的倍数时，token embedding 在八个 core 上
+gather（`gather_embedding_tp8_f16`，每个 core 把连续的行切片写入自己的 SPM），再用一次
+八通道 mutable SPM->DDR scatter 写入文本 hidden。直接 source fusion 时（给定 fusion
+target，只消费 merger 输出），tower 输出张量不会物化：最后一层跳过残差流到 DDR 的拷贝，
+调用方在该模式下不得读取返回的张量。
+
 `RPU_SOURCE_OPS=1` 在同一进程启用 Vision、Language Prefill 和完整 Action（要求 ABI 10），
 包括 Action Prefix。联合开关不代表完整策略的数值、生命周期或任务质量已获准入。
 

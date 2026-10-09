@@ -138,6 +138,15 @@ row-partition biases carry zeros for cores 1..7 instead of per-layer fills). A
 layout that is not contiguous at the packed stride falls back to per-layer
 DMAs.
 
+The fused Vision graph also runs merger fc1 with its erf GELU as one program
+(`merger_fc1_gelu`) and, when the prefix target has a multiple of 64 rows,
+gathers the token embedding on eight cores (`gather_embedding_tp8_f16`, each
+core a contiguous row slice in its own SPM) followed by one eight-channel
+mutable SPM->DDR scatter into the text hidden tensor. In direct source fusion
+(a fusion target is given, so only the merger output is consumed) the tower
+output tensor is not materialized: the last layer skips its residual-stream
+copy to DDR, and callers must not read the returned tensor in that mode.
+
 
 `RPU_SOURCE_OPS=1` (or the diagnostic `lang` selector) also establishes the
 process-cold Wall Qwen3.5 language set. `RPU_QWEN35_LANG_SOURCE_OPS` is an

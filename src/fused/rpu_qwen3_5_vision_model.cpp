@@ -695,6 +695,22 @@ void Qwen3_5VisionModel::emit_step0() {
         // Manifest-owned scratch, serialized before patch embedding. No reset
         // or immediate DMA: these nodes belong to the same retained Graph.
         const uint32_t output = addr(0, "wall_embedding");
+#ifdef RPU_HAS_SOURCE_VISION_FUSION
+        if (qwen35_vision_source::fusion() && embedding_output_rows_ % 64 == 0) {
+            // Eight cores gather contiguous row slices into their own SPM;
+            // one eight-channel scatter writes the whole padded prefix.
+            namespace source = qwen35_vision_source;
+            const auto rows_per_core = embedding_output_rows_ / NUM_CORES;
+            source::launch(source::abi::gather_embedding_tp8_f16({
+                RpuGetDevAddr(embedding_ids_.data_ptr<int32_t>()),
+                RpuGetDevAddr(embedding_vocab_.data_ptr<c10::Half>()), source::offset(output),
+                256277, static_cast<std::uint32_t>(embedding_rows_),
+                static_cast<std::uint32_t>(embedding_output_rows_)}));
+            rpu_launch_spm_scatter_ddr_dma_mutable(output, &embedding_dst_base_, 0,
+                rows_per_core * 2048, rows_per_core * 2048 * DWIDTH, NUM_CORES);
+        } else
+#endif
+        {
         if (qwen35_vision_source::enabled()) {
 #ifdef RPU_HAS_SOURCE_EMBEDDING
             rpu_launch_source_gather_embedding_kernel(embedding_vocab_.data_ptr<c10::Half>(),
@@ -712,6 +728,7 @@ void Qwen3_5VisionModel::emit_step0() {
         }
         rpu_launch_spm_copy_ddr_dma_mutable(output, &embedding_dst_base_, 0,
                                           embedding_output_rows_ * 2048);
+        }
     }
     const int64_t N  = current_num_patches_;
     const int64_t h  = hidden_size();
@@ -945,6 +962,18 @@ void Qwen3_5VisionModel::emit_merger() {
             // (3) reinterpret [len, hidden] → [m, hidden*4]（只改 M/K，字节等价）+ fc1
             //     COL 线性 (partition=1)。⚠️ fc1 必 col、fc2 必 row，两者维度对 col/row
             //     约束双满足、assert 拦不住，只能靠角色手工钉死。
+#ifdef RPU_HAS_SOURCE_VISION_FUSION
+            if (qwen35_vision_source::fusion()) {
+                // (3)+(4) in one program: fc1 with the erf GELU applied to
+                // each output tile before its only store (bit-identical).
+                namespace source = qwen35_vision_source;
+                source::launch(source::abi::merger_fc1_gelu(
+                    source::offset(addr(0, "m_fc1")), source::offset(addr(0, "m_norm")),
+                    source::offset(addr(0, "m_fc1_bias")), static_cast<unsigned>(m),
+                    source::ddr(merger_fc1_w_)));
+            } else
+#endif
+            {
             qwen35_vision_source::linear(
                 addr(0, qwen35_vision_source::enabled() ? "m_norm" : "m_in"), merger_fc1_w_, addr(0, "m_fc1"),
                 /*M=*/m, /*N=*/mh, /*K=*/mh, /*partition=*/1, NUM_CORES,
@@ -954,6 +983,7 @@ void Qwen3_5VisionModel::emit_merger() {
             qwen35_vision_source::gelu(
                 addr(0, "m_fc1"), addr(0, "m_fc1"),
                 m * local_mh, ValuOpType::ADD, GeluMode::ERF, NUM_CORES);
+            }
 
             // (5) fc2 ROW 线性 (partition=0)。输入是 fc1 的 col shard（正好 = 本核的
             //     K-slice），产每核部分和。fc2 bias core-0-only（行约定，reduce 后计一次）。
@@ -1673,7 +1703,7 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
     // Output DMA (SPM_RESIDENT skips it for non-last layers; the last layer writes the caller's
     // output_tensor_). Channel 0 shares the compute stream, so queue ordering already places this
     // after the all-reduce above; no synthetic compute/barrier is needed.
-    if (!ctx().output_to_spm) {
+    if (!ctx().output_to_spm && !skip_tower_output()) {
         emit_layer_output_dma(layer_idx, chunk, "residual1");
     }
 
@@ -2083,11 +2113,16 @@ bool Qwen3_5VisionModel::subclass_chunk_size_valid(int64_t cs, int64_t seq, int6
     return true;
 }
 
+bool Qwen3_5VisionModel::skip_tower_output() const {
+    return qwen35_vision_source::enabled() && merger_wrote_fusion_target_;
+}
+
 int64_t Qwen3_5VisionModel::subclass_layout_hash() const {
     int64_t hash = detail::layout_mix(0, current_step0_pos_sharded_);
     hash = detail::layout_mix(hash, embedding_rows_);
     hash = detail::layout_mix(hash, embedding_output_rows_);
     hash = detail::layout_mix(hash, qwen35_vision_source::fusion());
+    hash = detail::layout_mix(hash, skip_tower_output());
     for (const auto& span : spatial_image_spans_) {
         hash = detail::layout_mix(hash, span.len);
     }

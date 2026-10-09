@@ -22,6 +22,8 @@ PROGRAMS = (
     "vision_flash_attention_spm",
     "vision_up_gelu",
     "vision_all_reduce_layernorm",
+    "merger_fc1_gelu",
+    "gather_embedding_tp8_f16",
 )
 
 
@@ -125,3 +127,32 @@ def test_source_preload_is_one_dma_per_packed_run():
     # Row-partition biases: real values on core 0 only, zeros elsewhere.
     assert 'pack("o_bias", hidden_size, true, [&](int c, int64_t l, c10::Half* o) { if (c == 0)' in weights
     assert 'pack("fc2_bias", hidden_size, true, [&](int c, int64_t l, c10::Half* o) { if (c == 0)' in weights
+
+
+def test_merger_fc1_gelu_replaces_fc1_and_the_erf_gelu():
+    merger = _section("void Qwen3_5VisionModel::emit_merger(", "\n}\n")
+    fused = _section("if (qwen35_vision_source::fusion()) {", "} else", merger)
+    assert "abi::merger_fc1_gelu(" in fused
+    assert '"m_fc1"' in fused and '"m_norm"' in fused and '"m_fc1_bias"' in fused
+    assert "GeluMode::ERF" in merger[merger.index("} else"):]
+
+
+def test_tp8_embedding_gather_and_eight_channel_scatter():
+    step0 = _section("void Qwen3_5VisionModel::emit_step0() {", "const int64_t N  = current_num_patches_;")
+    fused = _section("if (qwen35_vision_source::fusion() && embedding_output_rows_ % 64 == 0) {", "} else", step0)
+    assert "abi::gather_embedding_tp8_f16(" in fused
+    assert "rpu_launch_spm_scatter_ddr_dma_mutable(output, &embedding_dst_base_, 0," in fused
+    assert "rows_per_core * 2048, rows_per_core * 2048 * DWIDTH, NUM_CORES)" in fused
+    # The single-core gather and its one-channel copy stay the fallback.
+    rest = step0[step0.index("} else"):]
+    assert "rpu_launch_source_gather_embedding_kernel(" in rest
+    assert "rpu_launch_spm_copy_ddr_dma_mutable(output, &embedding_dst_base_, 0," in rest
+
+
+def test_direct_fusion_skips_the_unread_tower_output():
+    assert "bool Qwen3_5VisionModel::skip_tower_output() const {" in CPP
+    skip = _section("bool Qwen3_5VisionModel::skip_tower_output() const {", "}")
+    assert "qwen35_vision_source::enabled() && merger_wrote_fusion_target_" in skip
+    compute = _section("void Qwen3_5VisionModel::build_layer_subgraph(", "// SPM LAYOUT")
+    assert "if (!ctx().output_to_spm && !skip_tower_output()) {" in compute
+    assert "skip_tower_output()" in _section("int64_t Qwen3_5VisionModel::subclass_layout_hash(", "// SETUP")

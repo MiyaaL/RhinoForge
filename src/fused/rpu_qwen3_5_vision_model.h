@@ -205,7 +205,9 @@ public:
     // [1, num_patches, patch_dim] with STEP0, or canonical G0.5 compact
     // [1,18,3,256,256]; without STEP0 it is [1,num_patches,hidden]. STEP0 adds
     // the supplied position tensor and the optional merger runs in the same
-    // graph; output is [1, num_patches, hidden].
+    // graph; output is [1, num_patches, hidden]. With Vision source operators
+    // and a fusion_target (direct fusion: the merger writes the text hidden
+    // rows), the tower output is not materialized and must not be read.
     at::Tensor forward(
         const at::Tensor& input,
         std::vector<at::Tensor>& k_caches,
@@ -360,6 +362,9 @@ private:
     at::Tensor merger_dst_ref_; // keeps a per-forward fusion target alive until sync completion
     std::array<uint64_t, 3> merger_dst_bases_{};
     bool merger_wrote_fusion_target_ = false;
+    // Direct source fusion consumes only the merger output; skip copying the
+    // last layer's residual stream into the unread tower output.
+    bool skip_tower_output() const;
 
     // Per-layer debug snapshots (get_debug_export() only). See dbg_hidden()/dbg_q().
     at::Tensor dbg_hidden_;  // [num_layers, N, hidden]
