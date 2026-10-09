@@ -41,7 +41,9 @@ including Action Prefix, or use reference kernels throughout. Embedding stays
 reference. Source Action runs the fused gate/up, q/k/v/gate and down/o
 programs by default; compare against `RPU_QWEN35_ACTION_FUSION=0` in a fresh
 process with the same inputs and noise, and require bit-identical actions plus
-one BUILD followed by stable REPLAY.
+one BUILD followed by stable REPLAY. Source Vision likewise runs its fused
+programs by default; compare against `RPU_QWEN35_VISION_FUSION=0` the same way
+(and inspect the Vision replay trace for the kernel census).
 Keep this selection independent of `WALL_QWEN35_OPT` and test both switches,
 caller precedence across environment activation, sudo forwarding, native
 process freezing, and receipt consistency. Generic imports default to reference;

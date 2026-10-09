@@ -373,6 +373,20 @@ private:
     int dbg_probe_cores_ = 0;
     int64_t dbg_probe_columns_ = 0;
 
+    // Source preload: every per-layer norm/bias slot packed in DDR in the
+    // order of its reverse_layer_alloc SPM run (slot stride = decl size), so
+    // emit_preload_weights fills all layers with one DMA per buffer. Norms
+    // are [layers, 1024]; biases are per core [8][layers][slot] (row-partition
+    // biases hold zeros on cores 1..7, replacing the per-layer fills).
+    struct SourcePreloadPack {
+        const char* name;
+        at::Tensor ddr;
+        int64_t slot_elems;   // per-layer SPM stride in elements
+        bool per_core;        // scatter [8][layers][slot] vs broadcast [layers][slot]
+    };
+    std::vector<SourcePreloadPack> source_preload_packs_;
+    bool emit_packed_source_preload();
+
     // Model config
     double eps_ = 1e-6;
     int64_t orig_head_dim_ = 0;

@@ -1,0 +1,127 @@
+"""Board-free source contract for the fused Wall Qwen3.5 Vision programs.
+
+The fused programs are bit-identical to the unfused Vision source chain; the
+board comparison lives in run_wall_qwen35_openloop.sh with
+RPU_QWEN35_VISION_FUSION=0/1. This file pins the host wiring that makes that
+equivalence hold: which unfused launches each program replaces, which buffers
+it reads and writes, and which buffers must stay live for it.
+"""
+
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CPP = (ROOT / "src/fused/rpu_qwen3_5_vision_model.cpp").read_text(encoding="utf-8")
+SOURCE = (ROOT / "src/fused/rpu_qwen3_5_vision_source.h").read_text(encoding="utf-8")
+SOURCE_OPS = (ROOT / "src/core/rpu_source_ops.h").read_text(encoding="utf-8")
+CACHE = (ROOT / "src/core/rpu_kernel_cache.inc").read_text(encoding="utf-8")
+CMAKE = (ROOT / "src/CMakeLists.txt").read_text(encoding="utf-8")
+RUNNER = (ROOT / "run_wall_qwen35_openloop.sh").read_text(encoding="utf-8")
+PROGRAMS = (
+    "vision_qkv_rope",
+    "vision_flash_attention_spm",
+    "vision_up_gelu",
+    "vision_all_reduce_layernorm",
+)
+
+
+def _section(start: str, end: str, text: str = CPP) -> str:
+    begin = text.index(start)
+    return text[begin : text.index(end, begin)]
+
+
+def test_programs_load_only_with_the_process_cold_switch():
+    switch = _section("inline bool vision_fusion_enabled()", "}  // namespace rpu_source_ops", SOURCE_OPS)
+    assert '"RPU_QWEN35_VISION_FUSION"' in switch
+    assert "configuration().vision" in switch
+    assert "RPU_HAS_SOURCE_VISION_FUSION" in switch
+    for name in PROGRAMS:
+        entry = CACHE[CACHE.index(f'"{name}"') :][:160]
+        assert "rpu_source_ops::vision_fusion_enabled()" in entry
+        assert f"rpu_ops::abi::{name}" in CMAKE
+    assert "#include <rpu_ops/vision_fusion_abi.hpp>" in SOURCE
+    assert "RPU_HAS_SOURCE_VISION_FUSION=1" in CMAKE
+
+
+def test_qkv_rope_replaces_the_projection_and_both_rope_launches():
+    body = _section("void Qwen3_5VisionModel::emit_kv_first_body(", "void Qwen3_5VisionModel::emit_packed_spatial_attention(")
+    fused = _section("if (qwen35_vision_source::fusion()) {", "} else", body)
+    assert "abi::vision_qkv_rope(" in fused
+    assert '"freq_cos_spm"' in fused and '"freq_sin_spm"' in fused
+    assert "cur_pos == 0" in fused
+    assert "abi::rope(" not in fused
+    # K/V are not staged into the per-image DDR caches when fused.
+    inserts = body[body.index("if (!qwen35_vision_source::fusion()) {") :]
+    assert inserts.index("cache_insert(") > 0
+
+
+def test_attention_reads_k_and_v_in_place_and_they_stay_live():
+    compute = _section("void Qwen3_5VisionModel::build_layer_subgraph(", "// SPM LAYOUT")
+    fused = _section("if (qwen35_vision_source::fusion()) {", "} else", compute)
+    assert "VisionFlashAttentionSpmArgs" in fused
+    assert 'addr_offset("k")' in fused and 'addr_offset("v")' in fused
+    assert "flash_attention(" not in fused.replace("vision_flash_attention_spm(", "")
+    decls = _section("std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(", "std::vector<BufferDecl> persistent")
+    assert '{"k", qkv, 2, fused ? 4 : 3, StorageClass::Temp, 0, nullptr, fused ? ALL : KVIN}' in decls
+    assert '{"v", qkv, 2, fused ? 4 : 3, StorageClass::Temp, 0, nullptr, fused ? ALL : KVIN}' in decls
+    assert "qwen35_vision_source::fusion()" in _section("int64_t Qwen3_5VisionModel::subclass_layout_hash(", "// SETUP")
+
+
+def test_reduce_layernorm_sites_and_buffer_roles():
+    assert "inline bool fused_reduce_norm(int64_t rows)" in SOURCE
+    envelope = _section("inline bool fused_reduce_norm(int64_t rows)", "}", SOURCE)
+    assert "rows >= 128 && rows <= 588 && rows % 4 == 0" in envelope
+    compute = _section("void Qwen3_5VisionModel::build_layer_subgraph(", "// SPM LAYOUT")
+    attention = compute[compute.index("Phase 5: LayerNorm2"):]
+    attention = attention[: attention.index("} else")]
+    # x = input_norm shard, partial = oproj, residual = residual1, norm = oproj (LN2).
+    assert 'source::offset(addr(0, "input_norm")), source::offset(addr(0, "oproj")),\n            source::offset(addr(0, "residual1")), source::offset(addr(0, "oproj")),' in attention
+    assert '"ln2_gamma"' in attention and '"ln2_beta"' in attention
+    mlp = compute[compute.index("layer_idx + 1 < num_layers() && qwen35_vision_source::fused_reduce_norm(seq_len)"):]
+    mlp = mlp[: mlp.index("} else")]
+    # x = residual1 shard, partial = oproj, residual = input_norm, norm = input_norm (next LN1).
+    assert 'source::offset(addr(0, "residual1")), source::offset(addr(0, "oproj")),\n            source::offset(addr(0, "input_norm")), source::offset(addr(0, "input_norm")),' in mlp
+    assert 'layer_addr(layer_idx + 1, 0, "ln1_gamma")' in mlp
+    # The next layer's LN1 is then not launched again; layer 0 keeps it.
+    body = _section("void Qwen3_5VisionModel::emit_kv_first_body(", "void Qwen3_5VisionModel::emit_packed_spatial_attention(")
+    assert "if (layer_idx == 0 || !qwen35_vision_source::fused_reduce_norm(seq_len)) {" in body
+
+
+def test_runner_forwards_the_switch():
+    assert 'WALL_VISION_FUSION="${RPU_QWEN35_VISION_FUSION:-$RPU_SOURCE_OPS}"' in RUNNER
+    assert '"RPU_QWEN35_VISION_FUSION=$WALL_VISION_FUSION"' in RUNNER
+    assert "RPU_QWEN35_VISION_FUSION accepts only 0 or 1" in RUNNER
+
+
+def test_fused_debug_export_rejects_before_forward_state_or_dma():
+    # Sharded residuals and omitted fc1/reduction intermediates cannot back
+    # the existing full-tensor debug exports, even on a retained graph.
+    forward = CPP.split("at::Tensor Qwen3_5VisionModel::forward(", 1)[1]
+    guard = forward.index(
+        "TORCH_CHECK(!get_debug_export() || !qwen35_vision_source::fusion(),"
+    )
+    assert guard < forward.index("dbg_step0_ready_ = false;")
+    assert guard < forward.index("dbg_hidden_ = at::empty(")
+    assert guard < forward.index("rpu_ddr_flush_force(")
+    message = forward[guard:guard + 500]
+    assert "start a fresh " in message
+    assert "RPU_QWEN35_VISION_FUSION=0" in message
+    assert "torch.rpu.set_debug_export(True)" in message
+
+
+def test_source_preload_is_one_dma_per_packed_run():
+    decls = _section("std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(", "if (has_temporal_) {")
+    for name in ("ln1_gamma", "ln1_beta", "ln2_gamma", "ln2_beta", "qkv_bias", "fc1_bias", "o_bias", "fc2_bias"):
+        assert f'name == "{name}"' in decls
+    assert "decl.reverse_layer_alloc = true;" in decls
+    packed = _section("bool Qwen3_5VisionModel::emit_packed_source_preload() {", "void Qwen3_5VisionModel::emit_preload_weights() {")
+    # Every run must sit at layer_addr(0) + L * slot before one DMA fills it.
+    assert "base + static_cast<uint32_t>(layer * pack.slot_elems * DWIDTH)" in packed
+    assert "return false;" in packed
+    assert "rpu_launch_ddr_scatter_spm_dma(" in packed and "rpu_launch_ddr_broadcast_spm_dma(" in packed
+    preload = _section("void Qwen3_5VisionModel::emit_preload_weights() {", "// ── set_weights")
+    assert preload.count("&& !packed; ++L)") == 2
+    weights = _section("void Qwen3_5VisionModel::set_weights(", "// ── set_rope_tables")
+    # Row-partition biases: real values on core 0 only, zeros elsewhere.
+    assert 'pack("o_bias", hidden_size, true, [&](int c, int64_t l, c10::Half* o) { if (c == 0)' in weights
+    assert 'pack("fc2_bias", hidden_size, true, [&](int c, int64_t l, c10::Half* o) { if (c == 0)' in weights

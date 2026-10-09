@@ -272,6 +272,39 @@ inline bool action_fusion_explicit() {
     const char* value = std::getenv("RPU_QWEN35_ACTION_FUSION");
     return value && std::string_view(value) == "1";
 }
+
+// Process-cold switch for the four fused Wall Vision programs (Q/K/V
+// projection + 2D RoPE, varlen attention reading K/V in place from SPM,
+// fc1 + tanh GELU, and reduce + LayerNorm). They are bit-identical to the unfused
+// Vision source chain, so they default on with Vision source selection;
+// RPU_QWEN35_VISION_FUSION=0 keeps the unfused chain for comparisons and fallback.
+inline bool vision_fusion_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("RPU_QWEN35_VISION_FUSION");
+        const std::string_view text = value ? value : "";
+        if (text == "0") return false;
+        if (!text.empty() && text != "1")
+            throw std::invalid_argument("RPU_QWEN35_VISION_FUSION accepts only 0 or 1");
+        const bool explicit_on = text == "1";
+        if (!configuration().vision) {
+            if (explicit_on)
+                throw std::invalid_argument(
+                    "RPU_QWEN35_VISION_FUSION=1 requires Wall Vision source "
+                    "operators (RPU_SOURCE_OPS=1 or vision)");
+            return false;
+        }
+#ifdef RPU_HAS_SOURCE_VISION_FUSION
+        return true;
+#else
+        if (explicit_on)
+            throw std::invalid_argument(
+                "RPU_QWEN35_VISION_FUSION=1 requires an rpu_ops SDK with "
+                "rpu_ops/vision_fusion_abi.hpp and a rebuilt RhinoForge");
+        return false;
+#endif
+    }();
+    return enabled;
+}
 }  // namespace rpu_source_ops
 
 #ifdef RPU_HAS_SOURCE_OPS

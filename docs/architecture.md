@@ -116,6 +116,28 @@ caller's table changes. Each fused down/o launch owns one global counter id
 (3..49, fixed per unrolled occurrence) and resets its counters every launch.
 Layer 0's input norm, identity gate and post-norm stay unfused.
 
+With `RPU_QWEN35_VISION_FUSION` unset or `1`, the Vision graph uses four
+programs from `rpu_ops/vision_fusion_abi.hpp`, with bit-identical results:
+q/k/v + Q/K RoPE (RoPE on the rounded rows in VLM before their only store);
+varlen attention reading the live `k`/`v` SPM planes, which therefore stay
+allocated through attention instead of being staged into the per-image DDR
+caches; fc1 + GELU; and a sequence-parallel reduce + LayerNorm. The latter
+leaves only each core's own shard of the residual stream valid (`input_norm`
+after attention, `residual1` after the MLP) and writes the replicated
+LayerNorm output in place over the consumed partials (`oproj`) or residual
+(`input_norm`, as the next layer's LN1, which is then not launched again).
+The last layer keeps the replicated reduce for the merger and output, and
+probes of the reduced stream are skipped while it is sharded. Every
+reduce + LayerNorm launch resets its counters and uses the Vision reduce's
+global counter id 50.
+
+In source mode the per-layer norm and bias slots are allocated with
+`reverse_layer_alloc` and packed once in DDR in the same order, so the Vision
+preload fills each of the eight slot kinds for all layers with one DMA (the
+row-partition biases carry zeros for cores 1..7 instead of per-layer fills). A
+layout that is not contiguous at the packed stride falls back to per-layer
+DMAs.
+
 
 `RPU_SOURCE_OPS=1` (or the diagnostic `lang` selector) also establishes the
 process-cold Wall Qwen3.5 language set. `RPU_QWEN35_LANG_SOURCE_OPS` is an

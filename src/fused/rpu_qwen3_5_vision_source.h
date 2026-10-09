@@ -11,9 +11,20 @@
 #include <rpu_ops/vision_aux_abi.hpp>
 #include <rpu_ops/vision_projection.hpp>
 #endif
+#ifdef RPU_HAS_SOURCE_VISION_FUSION
+#include <rpu_ops/vision_fusion_abi.hpp>
+#endif
 
 namespace qwen35_vision_source {
 inline bool enabled() { return rpu_source_ops::configuration().vision; }
+// Fused Q/K/V+RoPE, in-place SPM attention and fc1+GELU (bit-identical).
+inline bool fusion() { return enabled() && rpu_source_ops::vision_fusion_enabled(); }
+// all_reduce_residual + LayerNorm in one sequence-parallel program: each core
+// keeps only its own shard of the residual stream and receives the
+// replicated LayerNorm output. Its envelope is the packed Vision one.
+inline bool fused_reduce_norm(int64_t rows) {
+    return fusion() && rows >= 128 && rows <= 588 && rows % 4 == 0;
+}
 
 #ifdef RPU_HAS_SOURCE_VISION
 namespace abi = rpu_ops::abi;

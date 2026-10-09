@@ -183,6 +183,12 @@ at::Tensor Qwen3_5VisionModel::forward(
     const std::optional<at::Tensor>& embedding_vocab,
     const std::optional<at::Tensor>& embedding_ids)
 {
+    // Fused stages omit intermediates and shard non-final residuals; existing
+    // debug exports require the unfused, replicated representation.
+    TORCH_CHECK(!get_debug_export() || !qwen35_vision_source::fusion(),
+                "Fused Wall Vision debug export is unavailable; start a fresh "
+                "process with RPU_QWEN35_VISION_FUSION=0 before enabling "
+                "torch.rpu.set_debug_export(True)");
     // Do not expose a stale STEP0 prefix if this forward rejects before it has
     // established the current input contract.
     dbg_step0_ready_ = false;
@@ -1294,11 +1300,30 @@ void Qwen3_5VisionModel::emit_kv_first_body(int layer_idx, const ChunkInfo& chun
     if (!ctx().input_in_spm && !(qwen35_vision_source::enabled() && has_step0_)) {
         emit_layer_input_dma(layer_idx, chunk);
     }
-    qwen35_vision_source::layernorm(
-        addr(0, "residual1"), addr(0, "input_norm"),
-        layer_addr(layer_idx, 0, "ln1_gamma"), layer_addr(layer_idx, 0, "ln1_beta"),
-        seq_len, h, eps_, false, 0, NUM_CORES);
+    // With the fused reduce+norm, the previous layer's MLP reduction already
+    // wrote this layer's LN1 output into input_norm (residual1 holds only
+    // this core's shard of the residual stream).
+    if (layer_idx == 0 || !qwen35_vision_source::fused_reduce_norm(seq_len)) {
+        qwen35_vision_source::layernorm(
+            addr(0, "residual1"), addr(0, "input_norm"),
+            layer_addr(layer_idx, 0, "ln1_gamma"), layer_addr(layer_idx, 0, "ln1_beta"),
+            seq_len, h, eps_, false, 0, NUM_CORES);
+    }
 
+#ifdef RPU_HAS_SOURCE_VISION_FUSION
+    if (qwen35_vision_source::fusion()) {
+        // One program: Q/K/V projection with Q/K 2D RoPE applied in VLM before
+        // their only SPM store (bit-identical to vision_qkv + 2 x rope_f16).
+        namespace source = qwen35_vision_source;
+        TORCH_CHECK(cur_pos == 0, "fused Vision Q/K/V+RoPE requires one chunk at position 0");
+        source::launch(source::abi::vision_qkv_rope({addr_offset("q").value,
+            addr_offset("input_norm").value,
+            source::offset(layer_addr(layer_idx, 0, "qkv_bias")),
+            static_cast<unsigned>(seq_len), source::ddr(lw.source_qkv_w),
+            addr_offset("k").value, addr_offset("v").value,
+            addr_offset("freq_cos_spm").value, addr_offset("freq_sin_spm").value, 588}));
+    } else
+#endif
 #ifdef RPU_HAS_SOURCE_VISION
     if (qwen35_vision_source::enabled()) {
         namespace source = qwen35_vision_source;
@@ -1349,6 +1374,9 @@ void Qwen3_5VisionModel::emit_kv_first_body(int layer_idx, const ChunkInfo& chun
     // Phase 3a: KV cache insert at ABSOLUTE position (累积；单 chunk 时 cur_pos=0 等价旧行为)
     auto& k_cache = (*ctx().k_caches)[layer_idx];
     auto& v_cache = (*ctx().v_caches)[layer_idx];
+    // Fused attention reads K/V in place from the live "k"/"v" SPM planes;
+    // only the unfused chain stages them into the per-image DDR caches.
+    if (!qwen35_vision_source::fusion()) {
 #ifdef RPU_HAS_SOURCE_VISION
     if (qwen35_vision_source::enabled()) {
         namespace source = qwen35_vision_source;
@@ -1387,6 +1415,7 @@ void Qwen3_5VisionModel::emit_kv_first_body(int layer_idx, const ChunkInfo& chun
             rpu_launch_insert_vcache_spm_unified(
                 v_cache, cur_pos, addr_offset("v").value, seq_len, nq, hd, NUM_CORES);
         }
+    }
     }
 
     int64_t q_local_elems       = seq_len * local_q_dim;
@@ -1498,6 +1527,17 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
             addr(0, "q_comp"), NUM_CORES);
     }
 
+#ifdef RPU_HAS_SOURCE_VISION_FUSION
+    if (qwen35_vision_source::fusion()) {
+        namespace source = qwen35_vision_source;
+        source::abi::VisionFlashAttentionSpmArgs args{addr_offset("sdpa_out").value,
+            addr_offset("q_comp").value, addr_offset("k").value, addr_offset("v").value, {}};
+        if (spatial_image_spans_.empty()) args.lengths.push_back(static_cast<unsigned>(seq_len));
+        else for (const auto& span : spatial_image_spans_)
+            args.lengths.push_back(static_cast<unsigned>(span.len));
+        source::launch(source::abi::vision_flash_attention_spm(args));
+    } else
+#endif
 #ifdef RPU_HAS_SOURCE_VISION
     if (qwen35_vision_source::enabled()) {
         namespace source = qwen35_vision_source;
@@ -1545,19 +1585,46 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
         layer_addr(layer_idx, 0, "o_bias"));
     emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::OPartial,
                      addr(0, "oproj"), chunk, h, NUM_CORES);
+    // Phase 5: LayerNorm2 + fc1+bias + GELU (gelu_pytorch_tanh per Q3.5 config).
+#ifdef RPU_HAS_SOURCE_VISION_FUSION
+    if (qwen35_vision_source::fused_reduce_norm(seq_len)) {
+        // Reduce + residual into this core's input_norm shard and LN2 of the
+        // whole stream in place over the consumed oproj partials. Only the
+        // shard of input_norm is valid, so PostAttentionReduce is not probed.
+        namespace source = qwen35_vision_source;
+        source::launch(source::abi::vision_all_reduce_layernorm({
+            source::offset(addr(0, "input_norm")), source::offset(addr(0, "oproj")),
+            source::offset(addr(0, "residual1")), source::offset(addr(0, "oproj")),
+            source::offset(layer_addr(layer_idx, 0, "ln2_gamma")),
+            source::offset(layer_addr(layer_idx, 0, "ln2_beta")),
+            static_cast<unsigned>(seq_len), static_cast<float>(eps_)}));
+    } else
+#endif
+    {
     emit_spatial_residual_reduce(
         addr(0, "oproj"), addr(0, "residual1"), addr(0, "input_norm"),
         chunk);
     emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::PostAttentionReduce,
                      addr(0, "input_norm"), chunk, h, 1);
-
-    // Phase 5: LayerNorm2 + fc1+bias + GELU (gelu_pytorch_tanh per Q3.5 config).
     qwen35_vision_source::layernorm(
         addr(0, "input_norm"), addr(0, "oproj"),
         layer_addr(layer_idx, 0, "ln2_gamma"), layer_addr(layer_idx, 0, "ln2_beta"),
         seq_len, h, eps_, false, 0, NUM_CORES);
+    }
     emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::Ln2,
                      addr(0, "oproj"), chunk, h, 1);
+#ifdef RPU_HAS_SOURCE_VISION_FUSION
+    if (qwen35_vision_source::fusion()) {
+        // fc1 with tanh GELU applied before the only store; no pre-GELU
+        // intermediate exists, so the Fc1PreGelu probe has nothing to read.
+        namespace source = qwen35_vision_source;
+        source::launch(source::abi::vision_up_gelu(source::offset(addr(0, "fc1")),
+            source::offset(addr(0, "oproj")),
+            source::offset(layer_addr(layer_idx, 0, "fc1_bias")),
+            static_cast<unsigned>(seq_len), source::ddr(lw.fc1_w)));
+    } else
+#endif
+    {
     qwen35_vision_source::linear(
         addr(0, "oproj"), lw.fc1_w, addr(0, "fc1"),
         seq_len, is_, h, 1, NUM_CORES,
@@ -1568,6 +1635,7 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
         addr(0, "fc1"), addr(0, "fc1"),
         seq_len * local_inter, ValuOpType::ADD,
         GeluMode::TANH, NUM_CORES);
+    }
     emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::Fc1PostGelu,
                      addr(0, "fc1"), chunk, local_inter, NUM_CORES);
 
@@ -1579,11 +1647,28 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
         layer_addr(layer_idx, 0, "fc2_bias"));
     emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::Fc2Partial,
                      addr(0, "oproj"), chunk, h, NUM_CORES);
+#ifdef RPU_HAS_SOURCE_VISION_FUSION
+    if (layer_idx + 1 < num_layers() && qwen35_vision_source::fused_reduce_norm(seq_len)) {
+        // Reduce + residual into this core's residual1 shard and the next
+        // layer's LN1 in place over the consumed input_norm residual. Only
+        // the shard of residual1 is valid, so BlockOutput is not probed. The
+        // last layer keeps the replicated reduction for the merger/output.
+        namespace source = qwen35_vision_source;
+        source::launch(source::abi::vision_all_reduce_layernorm({
+            source::offset(addr(0, "residual1")), source::offset(addr(0, "oproj")),
+            source::offset(addr(0, "input_norm")), source::offset(addr(0, "input_norm")),
+            source::offset(layer_addr(layer_idx + 1, 0, "ln1_gamma")),
+            source::offset(layer_addr(layer_idx + 1, 0, "ln1_beta")),
+            static_cast<unsigned>(seq_len), static_cast<float>(eps_)}));
+    } else
+#endif
+    {
     emit_spatial_residual_reduce(
         addr(0, "oproj"), addr(0, "input_norm"), addr(0, "residual1"),
         chunk);
     emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::BlockOutput,
                      addr(0, "residual1"), chunk, h, 1);
+    }
 
     // Output DMA (SPM_RESIDENT skips it for non-last layers; the last layer writes the caller's
     // output_tensor_). Channel 0 shares the compute stream, so queue ordering already places this
@@ -1620,6 +1705,7 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
 //    ∪ COMP (Phase 2); KVIN/COMP alias the same SPM region. ─────────────────────
 std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(const LayoutContext& ctx) {
     const bool source = qwen35_vision_source::enabled();
+    const bool fused = qwen35_vision_source::fusion();
     int64_t cs = ctx.chunk_size;
     int64_t h  = hidden_size();
     int64_t nq = num_q_heads();
@@ -1824,8 +1910,9 @@ std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(const LayoutContext&
                 1, 6, source ? StorageClass::Persistent : StorageClass::Temp, 0, nullptr, ALL},
             {"input_norm", res,      1, 6, StorageClass::Temp, 0, nullptr, ALL},
             {"q", qkv, 2, source ? 4 : 3, StorageClass::Temp, 0, nullptr, source ? ALL : KVIN},
-            {"k",          qkv,      2, 3, StorageClass::Temp, 0, nullptr, KVIN},
-            {"v",          qkv,      2, 3, StorageClass::Temp, 0, nullptr, KVIN},
+            // Fused attention reads K/V in place, so they live through it.
+            {"k", qkv, 2, fused ? 4 : 3, StorageClass::Temp, 0, nullptr, fused ? ALL : KVIN},
+            {"v", qkv, 2, fused ? 4 : 3, StorageClass::Temp, 0, nullptr, fused ? ALL : KVIN},
             {"q_comp", source ? 0 : qkv, 4, 4, StorageClass::Temp, 0,
                 source ? "q" : nullptr, source ? ALL : COMP},
             {"oproj",      res,      4, 6, StorageClass::Temp, 0, nullptr, COMP},
@@ -1857,6 +1944,17 @@ std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(const LayoutContext&
     if (qwen35_vision_source::enabled())
         persistent.push_back({"qkv_bias", dma_safe(3 * local_q_dim), 0, 0,
                               StorageClass::PersistentPerLayer, nl, nullptr});
+    // Source preload fills each of these per-layer runs with one DMA: lay
+    // layer L at layer_addr(0) + L * size (see emit_packed_source_preload).
+    if (qwen35_vision_source::enabled()) {
+        for (auto& decl : persistent) {
+            const std::string name = decl.name;
+            if (name == "ln1_gamma" || name == "ln1_beta" || name == "ln2_gamma" ||
+                name == "ln2_beta" || name == "qkv_bias" || name == "fc1_bias" ||
+                name == "o_bias" || name == "fc2_bias")
+                decl.reverse_layer_alloc = true;
+        }
+    }
     if (has_temporal_) {
         persistent.push_back(
             {"temporal_pe", dma_safe(temporal_num_frames_ * h),
@@ -1989,6 +2087,7 @@ int64_t Qwen3_5VisionModel::subclass_layout_hash() const {
     int64_t hash = detail::layout_mix(0, current_step0_pos_sharded_);
     hash = detail::layout_mix(hash, embedding_rows_);
     hash = detail::layout_mix(hash, embedding_output_rows_);
+    hash = detail::layout_mix(hash, qwen35_vision_source::fusion());
     for (const auto& span : spatial_image_spans_) {
         hash = detail::layout_mix(hash, span.len);
     }
@@ -2002,13 +2101,39 @@ int64_t Qwen3_5VisionModel::subclass_layout_hash() const {
 // ── emit_preload_weights: per-layer norm + col/row-partition bias DMA into
 //    PersistentPerLayer SPM slots. BUILD records this preload prefix; retained
 //    graph REPLAY executes it again. ──────────────────────────────────────────
+// One DMA per packed per-layer run instead of 6 DMAs + 2 fills per layer
+// plus 2 single-core DMAs per layer. Returns false (nothing emitted) unless
+// every run is laid out contiguously at the packed stride.
+bool Qwen3_5VisionModel::emit_packed_source_preload() {
+    if (!qwen35_vision_source::enabled() || source_preload_packs_.empty()) return false;
+    const int64_t layers = num_layers();
+    for (const auto& pack : source_preload_packs_) {
+        const uint32_t base = layer_addr(0, 0, pack.name);
+        for (int64_t layer = 1; layer < layers; ++layer)
+            if (layer_addr(static_cast<int>(layer), 0, pack.name) !=
+                base + static_cast<uint32_t>(layer * pack.slot_elems * DWIDTH))
+                return false;
+    }
+    for (const auto& pack : source_preload_packs_) {
+        auto* src = pack.ddr.data_ptr<c10::Half>();
+        const int64_t elems = layers * pack.slot_elems;
+        if (pack.per_core)
+            rpu_launch_ddr_scatter_spm_dma(src, elems, elems * DWIDTH,
+                                           layer_addr(0, 0, pack.name), NUM_CORES);
+        else
+            rpu_launch_ddr_broadcast_spm_dma(src, elems, layer_addr(0, 0, pack.name));
+    }
+    return true;
+}
+
 void Qwen3_5VisionModel::emit_preload_weights() {
     int64_t h = hidden_size();
     int64_t local_q_dim = (num_q_heads() / NUM_CORES) * head_dim();
     int64_t local_inter = intermediate_size() / NUM_CORES;
 
+    const bool packed = emit_packed_source_preload();
     // Loop 1: 8-core DMAs for all layers (zero + norm + col-partition bias).
-    for (int64_t L = 0; L < num_layers(); ++L) {
+    for (int64_t L = 0; L < num_layers() && !packed; ++L) {
         auto& bn = layer_bias_norm_[L];
 
         // Zero the row-partition bias slots with the graph-aware `fill`, exactly
@@ -2058,7 +2183,7 @@ void Qwen3_5VisionModel::emit_preload_weights() {
     }
 
     // Loop 2: 1-core DMAs for all layers (row-partition biases).
-    for (int64_t L = 0; L < num_layers(); ++L) {
+    for (int64_t L = 0; L < num_layers() && !packed; ++L) {
         auto& bn = layer_bias_norm_[L];
         rpu_launch_ddr_broadcast_spm_dma(
             bn.o_b.data_ptr<c10::Half>(), h,
@@ -2256,6 +2381,35 @@ void Qwen3_5VisionModel::set_weights(
             rpu_ddr_flush_force_sized(dst, lw.source_qkv_w.nbytes());
             rpu_ddr_flush_force_sized(bias, bn.source_qkv_b.nbytes());
         }
+        // Slot sizes are declare_buffers' dma_safe() widths in elements.
+        source_preload_packs_.clear();
+        const auto options = layer_bias_norm_[0].ln1_w.options();
+        auto pack = [&](const char* name, int64_t slot, bool per_core,
+                        const std::function<void(int core, int64_t layer, c10::Half* out)>& fill) {
+            const int cores = per_core ? NUM_CORES : 1;
+            auto ddr = empty_256b_aligned_fp16_rpu({cores, N, slot}, options, name);
+            auto* out = ddr.data_ptr<c10::Half>();
+            std::memset(out, 0, ddr.nbytes());
+            for (int core = 0; core < cores; ++core)
+                for (int64_t layer = 0; layer < N; ++layer)
+                    fill(core, layer, out + (core * N + layer) * slot);
+            rpu_ddr_flush_force_sized(out, ddr.nbytes());
+            source_preload_packs_.push_back({name, ddr, slot, per_core});
+        };
+        auto copy = [](const at::Tensor& t, int64_t offset, int64_t count, c10::Half* out) {
+            TORCH_CHECK(t.scalar_type() == at::kHalf && t.is_contiguous() &&
+                        t.numel() >= offset + count, "invalid Vision source norm/bias");
+            std::memcpy(out, t.data_ptr<c10::Half>() + offset, count * sizeof(c10::Half));
+        };
+        const int64_t local_inter = intermediate_size / NUM_CORES;
+        pack("ln1_gamma", hidden_size, false, [&](int, int64_t l, c10::Half* o) { copy(layer_bias_norm_[l].ln1_w, 0, hidden_size, o); });
+        pack("ln1_beta", hidden_size, false, [&](int, int64_t l, c10::Half* o) { copy(layer_bias_norm_[l].ln1_b, 0, hidden_size, o); });
+        pack("ln2_gamma", hidden_size, false, [&](int, int64_t l, c10::Half* o) { copy(layer_bias_norm_[l].ln2_w, 0, hidden_size, o); });
+        pack("ln2_beta", hidden_size, false, [&](int, int64_t l, c10::Half* o) { copy(layer_bias_norm_[l].ln2_b, 0, hidden_size, o); });
+        pack("qkv_bias", 512, true, [&](int c, int64_t l, c10::Half* o) { copy(layer_bias_norm_[l].source_qkv_b, c * 384, 384, o); });
+        pack("fc1_bias", local_inter, true, [&](int c, int64_t l, c10::Half* o) { copy(layer_bias_norm_[l].fc1_b, c * local_inter, local_inter, o); });
+        pack("o_bias", hidden_size, true, [&](int c, int64_t l, c10::Half* o) { if (c == 0) copy(layer_bias_norm_[l].o_b, 0, hidden_size, o); });
+        pack("fc2_bias", hidden_size, true, [&](int c, int64_t l, c10::Half* o) { if (c == 0) copy(layer_bias_norm_[l].fc2_b, 0, hidden_size, o); });
     }
 
     invalidate_model_state();

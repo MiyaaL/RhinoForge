@@ -33,6 +33,22 @@ source 链逐位一致，只要选择了 Action source 算子（`RPU_SOURCE_OPS=
 （未设置时回退到未融合链并给出警告）。该设置在进程内固定；Wall open-loop
 脚本会转发它，默认跟随 `RPU_SOURCE_OPS`。
 
+`RPU_QWEN35_VISION_FUSION` 控制四个 Wall Vision 融合程序：带 Q/K 2D RoPE 的
+q/k/v 投影；直接从 SPM 读取 K/V 的 varlen attention（不再逐图写入 DDR cache）；
+带 tanh GELU 的 fc1；以及序列并行的 TP8 reduce + residual + LayerNorm，用来替换
+每个 `all_reduce_residual` 及其后的 LayerNorm（attention 之后为 LN2，MLP 之后为
+下一层的 LN1；最后一层保留复制式 reduce 供 merger 使用）。它们与未融合的 Vision
+source 链逐位一致，只要选择了 Vision source 算子（`RPU_SOURCE_OPS=1` 或
+`vision`）且 SDK 提供 `rpu_ops/vision_fusion_abi.hpp`，就默认开启。reduce +
+LayerNorm 程序覆盖行数为 4 的倍数且位于 [128, 588] 的 packed 输入，其余行数保留
+未融合的两步。`0` 保留未融合链；`1` 时缺少 SDK 或 Vision source 选择会直接报错。
+该设置在进程内固定；Wall open-loop 脚本会转发它，默认跟随 `RPU_SOURCE_OPS`。
+
+Vision 调试导出需要在新进程中设置 `RPU_QWEN35_VISION_FUSION=0`。融合阶段不会
+保留所有未融合中间结果，也不会在每个核上保留完整的逐层 residual；因此同时启用
+Vision 融合和 `torch.rpu.set_debug_export(True)` 会在 native forward 添加 Graph
+节点或启动设备工作之前被拒绝。
+
 简体中文 | [English](runtime_config.md)
 
 > 英文版是机器校验和配置契约的事实源。中文版完整翻译用户说明；变量名、默认值、
@@ -146,6 +162,7 @@ profiler 字段和所有适用的 `rpu_execution` stage。
 | `RPU_SOURCE_OPS` | `0` 使用 reference；`1` 启用 Vision、Wall Qwen3.5 Language Prefill 和 Action 源码 kernel，包括 Action Prefix。Wall shell runner 默认 `1`，只接受 `0/1`；通用导入时若缺失该变量则 source 关闭，与 `WALL_QWEN35_OPT` 无关。直接运行模块诊断仍兼容旧空值或逗号分隔的 `gelu`、`layernorm`、`rmsnorm`、`vision`、`action`、`action_prefix`、`embedding`、`causal_cache`、`lang` selector | backend 导入 / **IMPORT**，首次原生调用后冻结 | 要求构建时链接 `rpu_ops`（`rpu_ops_DIR`）。`action` 要求 ABI 10，覆盖精确 Wall horizon-32 Action Graph 内的全部计算 kernel，包括 ABI 6 的 prefix copy；DMA、barrier 和 Graph 编排仍由框架负责。`action_prefix` 只选择六层 K/V prefix copy 与 bucket gap 清零。GELU/LayerNorm 保留既有单核契约；`rmsnorm` 是八核诊断 selector。`vision`、`action_prefix` 与 `embedding` 要求 ABI 6。不支持的 source 形状会直接报错。`embedding` 选择精确 Wall `[256277,2048]`、不超过 384 行的 padded gather source。`lang`（包含在 `1` 中）要求 ABI 10，选择下文完整的已准入 language 集合；`causal_cache` 是独立的精确 D256 K/V insert 诊断 selector。配置在进程内固定，本地 source receipt 不属于 release 资产。 |
 | `RPU_QWEN35_LANG_SOURCE_OPS` | 可选的诊断收窄，仅当 `RPU_SOURCE_OPS` 为 `1` 或包含 `lang` 时有效；未设置或空值选择完整的已准入集合（等同 `all`）；否则为严格逗号分隔的 `rmsnorm`、`qkv`、`qkv_zba`、`compact_qkv`、`gateup`、`o`、`down`、`conv`、`scan`、`tril`、`bmm`、`allreduce`、`fill`、`rope`、`cache`、`resident_attention`、`silu`、`slice`、`transpose`、`binary`、`scalar`、`unary`、`bcast`、`l2norm`，或精确 `all` | 首次原生调用 / **NATIVE** | 不可变的 Wall Qwen3.5 language 算子集合。生产只使用 `RPU_SOURCE_OPS=1`，不设置本变量。未选择 language source 却设置本变量、未知/空/重复 token、同时选择 `qkv` 和 `compact_qkv`，或选择 `resident_attention` 却未选择 `cache`，都会在加载 kernel 前失败。`all` 选择 ordinary-QKV 集合并有意排除 `compact_qkv`；compact QKV 必须在独立进程中显式选择。`conv` 加载 prefill 与 step，`bmm` 加载通用及四个固定 shape。`slice` 接入两种精确 GDN 末轴切片；`transpose` 接入精确的 GDN `[64,2,1/128]` 与 `[2,64,128]` 布局。`binary` 在语言 Graph 构建期间接入本地 SPM FP16 的 ADD/SUB/MUL/MAX，要求 alpha=1 和 TP8，并以掩码处理 Decode 的短跨度。`scalar` 在 Prefill 和 Decode 中接入 GDN 的精确 -1 或 1/sqrt(128) FP16 常数乘法。`unary` 接入 TP8 FP16 的 SIGMOID/EXP/SILU/SOFTPLUS。`bcast` 在语言 Graph 中接入 alpha=1、TP8 的 Nx1、1xC 与 Bx1xC ADD/SUB/MUL 广播，列数为 2、16..256 或 4096 的整数倍。`l2norm` 接入 epsilon 为 1e-6 的 TP8 C128 L2 归一化。base handle 上，`rope` 将精确 initial TP8 D256/rotary64 的 M64..M384 physical bucket 接入固定 SPM 表，并在每次 Graph 执行前刷新；`cache` 接入精确 M64..M384/position=0 K/V insert；`resident_attention` 以 staged V 和同一 physical bucket 的 resident attention 替换该精确路径中的普通 V insert 与 SDPA，同时保留正常 DDR K/V cache。共享 Program 只预加载一次。其他 shape、decode 和 Action 保留 reference；精确选中路径若 Program 或 ABI 不可用会直接失败。 |
 | `RPU_QWEN35_ACTION_FUSION` | 未设置（选择了 Action source 算子且 SDK 提供 `rpu_ops/action_fusion_abi.hpp` 时开启）；`0` 或 `1` | 首次原生调用 / **NATIVE** | 选择三个 Wall Action 融合程序（gate/up + SiLU-mul；q/k/v/gate + Q/K RMSNorm + M-RoPE；down/o + TP8 reduce + residual gate + 下一次 adaptive RMSNorm，包括其后的 identity 层），与未融合的 Action source 链逐位一致。`0` 保留未融合链。`1` 要求选择 Action source、具备融合 SDK 和打包的 q/k/v/gate 权重；未设置时若缺少打包权重，则回退到未融合链并给出警告。其他取值直接报错。 |
+| `RPU_QWEN35_VISION_FUSION` | 未设置（选择了 Vision source 算子且 SDK 提供 `rpu_ops/vision_fusion_abi.hpp` 时开启）；`0` 或 `1` | 首次原生调用 / **NATIVE** | 选择四个 Wall Vision 融合程序（q/k/v + Q/K 2D RoPE；从 SPM 读取 K/V 的 varlen attention；fc1 + tanh GELU；对行数为 4 的倍数且位于 [128, 588] 的 packed 输入执行 TP8 reduce + residual + LayerNorm），与未融合的 Vision source 链逐位一致。`0` 保留未融合链。`1` 要求选择 Vision source 并具备融合 SDK。其他取值直接报错。 |
 | `RPU_QWEN35_DIAG_RMSNORM_GDN_ONLY` | 未设置；仅在选择 language `rmsnorm` 时可设任意值 | 首次原生调用 / **NATIVE** | 仅供诊断的 RMSNorm 站点消融：只有 18 个 GDN gated-norm 站点使用源码程序，其余 RMSNorm 站点保留 release 路径；language 验证器此时只要求 GDN 源码节点。不得用于生产或支持证据。 |
 | `RPU_MODEL_CACHE` | `~/.cache/rhinoforge/models`；目录路径 | 为 HF 默认值执行包 bootstrap / **IMPORT**，alias 解析 / **CALL** | RhinoForge 模型 alias 的根目录。显式值也会提供 HF cache 默认值；导入后修改会影响之后的 alias，但无法可靠地重新配置已导入的 HF 组件。 |
 | `RPU_LOG_LEVEL` | `3`；十进制整数 `0..5`；无效值会告警并回退到 `3` | 原生扩展加载 / **IMPORT** | 进程日志级别：`0` 静默，最高 `5` trace。较高级别会增加输出，并可能暴露路径或请求 metadata。 |

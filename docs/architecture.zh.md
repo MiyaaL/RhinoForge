@@ -78,6 +78,22 @@ X 暂存区，以及 256 字节对齐的 modulation 副本（行地址在 BUILD 
 id（3..49，按展开后的位置固定），并在每次 launch 时清零其计数器。第 0 层的
 input norm、identity gate 与 post-norm 仍走未融合路径。
 
+`RPU_QWEN35_VISION_FUSION` 未设置或为 `1` 时，Vision Graph 使用
+`rpu_ops/vision_fusion_abi.hpp` 的四个程序，结果逐位一致：q/k/v + Q/K RoPE（在 VLM
+中对舍入后的行施加 RoPE，再执行唯一一次写回）；直接读取 SPM 中 `k`/`v` plane 的
+varlen attention（因此 `k`/`v` 保持分配直到 attention 结束，不再写入逐图 DDR
+cache）；fc1 + GELU；以及序列并行的 reduce + LayerNorm。后者只保留各 core 自己
+那一份 residual 分片（attention 后为 `input_norm`，MLP 后为 `residual1`），并把
+复制式 LayerNorm 输出原位写在已消费的 partial（`oproj`）或 residual（`input_norm`，
+作为下一层 LN1，下一层不再单独启动 LN1）上。最后一层保留复制式 reduce 供 merger
+与输出使用；残差流分片期间跳过对它的 probe。每次 reduce + LayerNorm launch 都会
+清零计数器，并沿用 Vision reduce 的 global counter id 50。
+
+source 模式下，各层 norm 与 bias 槽位以 `reverse_layer_alloc` 分配，并按同样顺序在
+DDR 中一次性打包，因此 Vision preload 对八类槽位各用一次 DMA 填满所有层（行切分
+bias 在 core 1..7 上直接携带 0，不再逐层 fill）。若布局与打包步长不连续，则回退到
+逐层 DMA。
+
 `RPU_SOURCE_OPS=1` 在同一进程启用 Vision、Language Prefill 和完整 Action（要求 ABI 10），
 包括 Action Prefix。联合开关不代表完整策略的数值、生命周期或任务质量已获准入。
 
