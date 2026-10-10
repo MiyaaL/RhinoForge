@@ -33,6 +33,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+serving = [
+    "msgpack>=1,<2",
+    "websockets>=14,<17",
+]
 vision = [
     "pillow>=11",
     "torchvision==0.25.0",

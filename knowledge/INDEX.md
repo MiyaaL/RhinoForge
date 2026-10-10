@@ -6,6 +6,10 @@ and source remain authoritative; see [the schema](SCHEMA.md) and
 
 ## Canonical public documents
 
+- [Wall WRC server and RTC](../docs/wall_qwen35_server.md): legacy x2robot wire,
+  process ownership, Qwen3.5 alignment, training-time prefix semantics, and
+  pending device-validation gates.
+
 - [Wall language conv/GDR fusion](../docs/qwen35_linear_fusion.md): two-program
   prefill boundary, exact profile, cache/padding ownership and roofline limits.
 
