@@ -267,8 +267,8 @@ def build_prompt(
 ) -> tuple[str, str]:
     if tuple(camera_names) != DEFAULT_CAMERAS:
         raise ValueError(f"Wall Qwen3.5 requires camera order {DEFAULT_CAMERAS!r}")
-    if int(action_horizon) != ACTION_HORIZON:
-        raise ValueError("Wall Qwen3.5 action horizon must be 32")
+    if isinstance(action_horizon, bool) or action_horizon not in (16, 32):
+        raise ValueError("Wall Qwen3.5 action horizon must be 16 or 32")
     def _sanitize(value: Any) -> str:
         words = str(value or "").strip().split()
         if len(words) > 256:
@@ -319,7 +319,7 @@ def build_prompt(
         f"Proprioception: {state_string}\n<|im_end|>\n"
     )
     prefix = prologue + user + "<|im_start|>assistant\n"
-    return prefix, "<|action|>" * ACTION_HORIZON
+    return prefix, "<|action|>" * action_horizon
 
 
 def _mask26(value: Any | None, *, name: str) -> torch.Tensor:
@@ -701,6 +701,7 @@ def _tokenize_wall_prompt(
     postfix: str,
     grids: torch.Tensor,
     merge_length: int,
+    action_horizon: int = ACTION_HORIZON,
 ):
     """Tokenize the live prompt while preserving the admitted fast scaffold."""
 
@@ -743,11 +744,11 @@ def _tokenize_wall_prompt(
     if (
         tensor_type is None
         and atomic_id is not None
-        and full.input_ids[0][-ACTION_HORIZON:] == [atomic_id] * ACTION_HORIZON
+        and full.input_ids[0][-action_horizon:] == [atomic_id] * action_horizon
     ):
         # Cold admission proves the suffix tokens cannot consume prefix
         # whitespace or merge across the boundary. Check all 32 IDs live.
-        prefix_length = len(full.input_ids[0]) - ACTION_HORIZON
+        prefix_length = len(full.input_ids[0]) - action_horizon
     else:
         prefix_tokens = tokenizer(
             [expanded_prefix],
@@ -790,6 +791,10 @@ def prepare_wall_qwen35_input(
     image_executor: Executor | None = None,
     pixel_dtype: torch.dtype = torch.float32,
     image_preprocessor=None,
+    action_horizon: int = ACTION_HORIZON,
+    state_bins: int = STATE_BINS,
+    image_targets: tuple[int, int, int] = (224, 224, 224),
+    profile=None,
 ) -> WallQwen35PreparedInput:
     """Prepare one exact-profile request; policy image processing uses CPU.
 
@@ -802,14 +807,21 @@ def prepare_wall_qwen35_input(
             "initial Wall Qwen3.5 profile requires dataset_key='x2_normal'"
         )
 
+    if profile is not None:
+        action_horizon, state_bins, image_targets = (
+            profile.action_horizon, profile.state_bins, profile.image_targets
+        )
+    if tuple(image_targets) != (224, 224, 224):
+        raise ValueError("Wall image execution admits three 224-long-edge targets")
+
     with _profile_scope("wall_qwen35_preprocess_state_preparation"):
         apos_mask = _mask26(agent_pos_mask, name="agent_pos_mask")
         action_mask = _mask26(dof_mask, name="dof_mask")
         normalized = normalize_vector(state, state_min, state_delta, name="state")
-        state_string = digitize_state(normalized, apos_mask)
+        state_string = digitize_state(normalized, apos_mask, bins=state_bins)
         prefix, postfix = build_prompt(
             instruction, camera_names, state_string=state_string,
-            dataset_key=dataset_key, robot_id=robot_id,
+            dataset_key=dataset_key, robot_id=robot_id, action_horizon=action_horizon,
         )
 
     values = []
@@ -892,6 +904,7 @@ def prepare_wall_qwen35_input(
                 postfix=postfix,
                 grids=grids,
                 merge_length=merge_length,
+                action_horizon=action_horizon,
             )
         if prefix_length > MAX_ACTION_PREFIX_LENGTH:
             raise ValueError(
@@ -903,7 +916,7 @@ def prepare_wall_qwen35_input(
             raise ValueError(
                 f"inference input length {logical_len} exceeds profile {max_seq_length}"
             )
-        if int(full.input_ids.shape[1]) - prefix_length != ACTION_HORIZON:
+        if int(full.input_ids.shape[1]) - prefix_length != action_horizon:
             raise ValueError("tokenizer did not encode each <|action|> as one token")
 
         tokenizer = processor.tokenizer

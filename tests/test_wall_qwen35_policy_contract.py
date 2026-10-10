@@ -8,6 +8,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+from rpu_backend.adapters.wall_qwen35.profile import LEGACY_PROFILE
 from rpu_backend.adapters.wall_qwen35 import checkpoint as wall_checkpoint
 from rpu_backend.api import WallQwen35ActionOutput, WallQwen35Policy
 
@@ -35,7 +36,7 @@ def _bound_policy(
     )
     from rpu_backend.adapters.wall_qwen35 import action, execution
     monkeypatch.setenv("WALL_QWEN35_OPT", "1")
-    monkeypatch.setattr(action, "require_wall_fp16_loop_runtime", lambda: None)
+    monkeypatch.setattr(action, "require_wall_fp16_loop_runtime", lambda horizon=32: None)
     monkeypatch.setattr(execution, "configure_wall_qwen35_execution", lambda opt: None)
     policy = WallQwen35Policy.from_checkpoint(
         tmp_path,
@@ -262,6 +263,8 @@ def test_runtime_close_retires_vision_graphs_handles_then_live_owner(
     )
 
     runtime = WallQwen35Runtime.__new__(WallQwen35Runtime)
+    runtime.profile = LEGACY_PROFILE
+    runtime.action_horizon = LEGACY_PROFILE.action_horizon
     runtime._closed = False
     runtime._installed = True
     runtime._owned_vision_env = False
@@ -293,10 +296,13 @@ def _empty_runtime_for_install_test():
     from rpu_backend.adapters.wall_qwen35.runtime import WallQwen35Runtime
 
     runtime = WallQwen35Runtime.__new__(WallQwen35Runtime)
+    runtime.profile = LEGACY_PROFILE
+    runtime.action_horizon = LEGACY_PROFILE.action_horizon
     runtime._closed = False
     runtime._installed = False
     runtime.allow_numeric_blocked_vision = True
     runtime.wall_qwen35_opt = True
+    runtime.rtc_enabled = False
     runtime._owned_vision_env = False
     runtime._owned_coexist_persistent_env = False
     runtime.base_cache = None
@@ -361,6 +367,8 @@ def test_prefix_handoff_retires_previous_component_temps_outside_capture(
             arena["capturing"] = False
 
     runtime = WallQwen35Runtime.__new__(WallQwen35Runtime)
+    runtime.profile = LEGACY_PROFILE
+    runtime.action_horizon = LEGACY_PROFILE.action_horizon
     runtime.base_cache = cache
     runtime.base_model = forward
     if failure is not None:
@@ -405,7 +413,7 @@ def test_runtime_restores_owned_cold_environment_after_install_failure(
 
     monkeypatch.setattr(vision_adapter, "_require_packed_spatial_vision_native", lambda: None)
     from rpu_backend.adapters.wall_qwen35 import action
-    monkeypatch.setattr(action, "require_wall_fp16_loop_runtime", lambda: None)
+    monkeypatch.setattr(action, "require_wall_fp16_loop_runtime", lambda horizon=32: None)
 
     coexist = "RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN"
     allocator_calls = []
@@ -472,7 +480,7 @@ def test_runtime_graph_labels_pass_real_install_attribute_validation(monkeypatch
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(execution, "configure_wall_qwen35_execution", lambda opt: None)
     monkeypatch.setattr(vision, "_require_packed_spatial_vision_native", lambda: None)
-    monkeypatch.setattr(action, "require_wall_fp16_loop_runtime", lambda: None)
+    monkeypatch.setattr(action, "require_wall_fp16_loop_runtime", lambda horizon=32: None)
     allocator_calls = []
     monkeypatch.setattr(torch.rpu, "get_caching_allocator", lambda: False, raising=False)
     monkeypatch.setattr(torch.rpu, "set_caching_allocator", allocator_calls.append, raising=False)
@@ -533,7 +541,7 @@ def test_runtime_graph_labels_pass_real_install_attribute_validation(monkeypatch
         assert chunk_calls == ([
             ("qwen3_5_set_chunk_size_cap", (42, 0)),
             ("qwen3_5_set_chunk_envelope", (42, 384, 384)),
-            ("qwen3_5_set_prefill_chunk_size", (42, 384)),
+            ("qwen3_5_set_prefill_chunk_size", (42, 0)),
         ] if opt else [])
         tower = model.model.visual
         assert tower._wall_qwen35_packed_vision is opt
@@ -587,6 +595,7 @@ def _live_policy(runtime) -> WallQwen35Policy:
     )
     policy._max_seq_len = 780
     policy._allow_numeric_blocked_vision = True
+    policy._rtc_enabled = False
     policy._runtime = runtime
     policy._install_started = True
     policy._closed = False

@@ -20,6 +20,8 @@ from typing import Any
 
 import torch
 
+from .profile import LEGACY_PROFILE, MIDTRAIN_PROFILE, WallQwen35Profile, read_wall_qwen35_profile
+
 
 CHECKPOINT_VOCAB_SIZE = 256_277
 _BASE_TOKENIZER_SIZE = 248_077
@@ -86,6 +88,31 @@ _EXPECTED_BASE_TENSOR_COUNT = 593
 _EXPECTED_BASE_MANIFEST_SHA256 = (
     "1f1232048e4772a46023e7a0302489e581ebf3913d2e5c26b9b28433bbc2bba9"
 )
+_MIDTRAIN_FILE_SHA256 = {
+    **_EXPECTED_FILE_SHA256,
+    "model.safetensors": "aafc19b1dbd9e969c659d87dc1027a481c5d2a3bb9ab58e9cd187425855dadaa",
+    "config.yml": "748524518258117c35b19c39a76ec051400e75694fee2e67872e27e8152e0030",
+    "normalizer_action.pth": "2bc21dec0617215b9afeefe3f7713f5e9045f33756d7b9e651a572947ebbe967",
+    "normalizer_propri.pth": "1930950a3c9e2ca4356f6879d06adaeff732ff1d16d8da1c43d9233491f8254e",
+}
+
+
+def _expected_assets(profile):
+    if profile == MIDTRAIN_PROFILE:
+        return _MIDTRAIN_FILE_SHA256, (
+            785, "06106f99f876fefb38b6a3eef7161c4ed9bf8c75b9c788b9266d190833a1688e",
+            192, "0d211e9fd1c5306f2f13ae4bd110fdb20b2d92ea59d9fa453a0f8d43c6819db8",
+            _EXPECTED_BASE_TENSOR_COUNT, _EXPECTED_BASE_MANIFEST_SHA256,
+        )
+    if profile != LEGACY_PROFILE:
+        raise ValueError("unknown Wall checkpoint profile")
+    return _EXPECTED_FILE_SHA256, (
+        _EXPECTED_TENSOR_COUNT, _EXPECTED_TENSOR_MANIFEST_SHA256,
+        _EXPECTED_ACTION_TENSOR_COUNT, _EXPECTED_ACTION_MANIFEST_SHA256,
+        _EXPECTED_BASE_TENSOR_COUNT, _EXPECTED_BASE_MANIFEST_SHA256,
+    )
+
+
 _ADMISSION_TOKEN = object()
 
 
@@ -102,6 +129,7 @@ class WallQwen35CheckpointManifest:
     action_manifest_sha256: str
     base_tensor_count: int
     base_manifest_sha256: str
+    profile: WallQwen35Profile = LEGACY_PROFILE
     _admission_token: object = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -295,9 +323,11 @@ def preflight_wall_qwen35_checkpoint(
     """Verify the exact local checkpoint without materializing any tensor."""
 
     root = _local_checkpoint_root(checkpoint)
+    profile = read_wall_qwen35_profile(root)
+    expected_files, expected_values = _expected_assets(profile)
     file_hashes: list[tuple[str, str]] = []
     file_stats: list[tuple[str, int, int, int]] = []
-    for name, expected in _EXPECTED_FILE_SHA256.items():
+    for name, expected in expected_files.items():
         path = _local_regular_file(root, name)
         before = _file_identity(path)
         actual = _file_sha256(path)
@@ -351,14 +381,6 @@ def preflight_wall_qwen35_checkpoint(
         base_count,
         base_digest.hexdigest(),
     )
-    expected_values = (
-        _EXPECTED_TENSOR_COUNT,
-        _EXPECTED_TENSOR_MANIFEST_SHA256,
-        _EXPECTED_ACTION_TENSOR_COUNT,
-        _EXPECTED_ACTION_MANIFEST_SHA256,
-        _EXPECTED_BASE_TENSOR_COUNT,
-        _EXPECTED_BASE_MANIFEST_SHA256,
-    )
     if manifest_values != expected_values:
         raise _unsupported(
             "Wall Qwen3.5 safetensors key/dtype/shape manifest mismatch: "
@@ -372,6 +394,7 @@ def preflight_wall_qwen35_checkpoint(
 
     result = WallQwen35CheckpointManifest(
         root=root,
+        profile=profile,
         file_sha256=tuple(file_hashes),
         file_stats=tuple(file_stats),
         tensor_count=len(names),
@@ -414,25 +437,18 @@ def _admit_manifest(
         manifest.base_tensor_count,
         manifest.base_manifest_sha256,
     )
-    expected_profile = (
-        _EXPECTED_TENSOR_COUNT,
-        _EXPECTED_TENSOR_MANIFEST_SHA256,
-        _EXPECTED_ACTION_TENSOR_COUNT,
-        _EXPECTED_ACTION_MANIFEST_SHA256,
-        _EXPECTED_BASE_TENSOR_COUNT,
-        _EXPECTED_BASE_MANIFEST_SHA256,
-    )
+    expected_files, expected_profile = _expected_assets(manifest.profile)
     if manifest_profile != expected_profile:
         raise ValueError("manifest tensor profile does not match Wall Qwen3.5")
-    if manifest.file_sha256 != tuple(_EXPECTED_FILE_SHA256.items()):
+    if manifest.file_sha256 != tuple(expected_files.items()):
         raise ValueError("manifest file digest profile does not match Wall Qwen3.5")
-    for name in _EXPECTED_FILE_SHA256:
+    for name in expected_files:
         path = _local_regular_file(root, name)
         if _file_identity(path) != manifest.stat_for(name):
             raise RuntimeError(
                 f"Wall Qwen3.5 checkpoint file changed after preflight: {name}"
             )
-        if manifest.digest_for(name) != _EXPECTED_FILE_SHA256[name]:
+        if manifest.digest_for(name) != expected_files[name]:
             raise ValueError(f"manifest digest is invalid for {name}")
     return manifest
 

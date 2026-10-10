@@ -1,0 +1,181 @@
+{
+  "schema": "wall-qwen35-action-horizon-local-validation-v1",
+  "date": "2026-10-09",
+  "status": "local-implementation-and-openloop-validation-passed",
+  "support_status": "Source-only",
+  "release_eligible": false,
+  "profiles": {
+    "h32": {
+      "checkpoint": "qwen35_2B_0_200000",
+      "horizon": 32,
+      "action_dim": 26,
+      "state_bins": 256,
+      "inference_steps": 10,
+      "normalizer_shape": [
+        26
+      ],
+      "fp16_residual_scale": 4
+    },
+    "h16": {
+      "checkpoint": "2606mid-v0929-all-direction/1_76693",
+      "horizon": 16,
+      "action_dim": 26,
+      "state_bins": 512,
+      "inference_steps": 10,
+      "normalizer_shape": [
+        16,
+        26
+      ],
+      "fp16_residual_scale": 256
+    }
+  },
+  "input_envelope": {
+    "batch": 1,
+    "effective_camera_targets": [
+      224,
+      224,
+      224
+    ],
+    "episode_packed_vision_rows": 392,
+    "max_packed_vision_rows": 588,
+    "max_prefix_tokens": 384,
+    "rejected_prefix_tokens": 385,
+    "max_prefill_plan": [
+      192,
+      192
+    ],
+    "max_prefill_segments": 1
+  },
+  "changes": [
+    "Checkpoint-owned horizon, state bins, inference steps, image targets and normalizer/RTC semantics.",
+    "Native M16 Action dispatch without padding computation to M32; legacy M32 programs preserved.",
+    "H16 internal residual scaling and compensated normalization prevent FP16 overflow.",
+    "Co-resident SPM planning is resolved before bucketed Prefill Graph selection.",
+    "Merged with existing Vision fusion changes and installed matching SDK/native."
+  ],
+  "artifacts": {
+    "native_sha256": "38a4e9be612e7b3be5972079d187f4345be3f57d53da5da03129233bbe2d161e",
+    "sdk_sha256": "456354cfb876aac6e134a0020bd0c598ba00ffc71aa2516853b50995aa1bdca0",
+    "rhinoforge_head": "0a741cb7aba607c4d680d9f9463a2807c9a85d2d",
+    "rpu_ops_head": "5e6f03135028e84c88000bf2ed90d6a3793d25d5",
+    "source_snapshot_sha256": {
+      "RhinoForge": "955d5b73ed35fc3b6f51d6191db285d456538a03a60ab6dce9ee4fbaad3886fe",
+      "rpu_ops": "986ba3e4f3cc54ec674ee79275e693a1500c9631dffe1f7aa2739613797eb553"
+    },
+    "operator_count": 91,
+    "all_prior_87_device_assets_identical": true,
+    "legacy_reference_unchanged": true
+  },
+  "board_free": {
+    "rhinoforge_pytest_passed": 478,
+    "rpu_ops_ctest_passed": 37
+  },
+  "end_to_end": {
+    "h32": {
+      "requests": 8,
+      "consumed_steps": 247,
+      "bit_exact_to_prior_baseline": true,
+      "max_abs_difference": 0,
+      "graphs": {
+        "each_builds": 1,
+        "each_replays": 7,
+        "recaptures": 0,
+        "invariants": true
+      },
+      "latency": {
+        "status": "pass",
+        "count": 7,
+        "p50_ms": 93.91851397231221,
+        "p95_ms": 95.75436522718519
+      }
+    },
+    "h16": {
+      "requests": 31,
+      "consumed_steps": 468,
+      "all_outputs_finite": true,
+      "first8_bit_exact_to_prior_candidate": true,
+      "max_abs_difference": 0,
+      "graphs": {
+        "each_builds": 1,
+        "each_replays": 30,
+        "recaptures": 0,
+        "invariants": true
+      },
+      "latency": {
+        "status": "pass",
+        "count": 30,
+        "p50_ms": 92.117925058119,
+        "p95_ms": 92.98165336367674
+      }
+    }
+  },
+  "graph_lifecycle": {
+    "status": "passed",
+    "checks": [
+      "A/A bit exact with fresh input/output storage",
+      "A/B/A bit exact; B changes output; retained A/B unchanged",
+      "maximum-camera same-bucket prompt A/B/A and retained output bit exact",
+      "exact 384-token repeat; 385-token rejection before Graph; retained max output unchanged",
+      "588-patch camera envelope repeat and A/max/A bit exact"
+    ],
+    "normal_vision_kernel_count": 179,
+    "max_vision_kernel_count": 184
+  },
+  "operator_performance": {
+    "gate_up_silu": {
+      "m16_mean_process_p50_us": 104.49225,
+      "m32_mean_process_p50_us": 108.6075,
+      "m16_change_pct": -3.7891029625025885
+    },
+    "qkv_rope": {
+      "m16_mean_process_p50_us": 165.74349999999998,
+      "m32_mean_process_p50_us": 171.74349999999998,
+      "m16_change_pct": -3.4935819987364836
+    },
+    "down_allreduce_rmsnorm": {
+      "m16_mean_process_p50_us": 92.8185,
+      "m32_mean_process_p50_us": 103.31925000000001,
+      "m16_change_pct": -10.163401302274266
+    },
+    "down_identity": {
+      "m16_mean_process_p50_us": 106.771,
+      "m32_mean_process_p50_us": 113.82849999999999,
+      "m16_change_pct": -6.200116842442793
+    }
+  },
+  "operator_performance_boundary": "synchronous host replay including enqueue and synchronization; no profiler; no overlapping agent compilation/model load",
+  "operator_performance_limitations": [
+    "Two processes per horizon; local diagnostic, not a statistical release performance gate.",
+    "Different shapes and normalization factors represent the admitted checkpoint profiles.",
+    "Host replay latency is not hardware Compute-only latency."
+  ],
+  "hardware": {
+    "actual_device_occupancy_checked_before_each_run": true,
+    "other_processes_waited_for": true,
+    "board_tests_serialized": true,
+    "boot_id_unchanged": true,
+    "memory_reserve_gib": 6,
+    "minimum_available_bytes": 11860697088
+  },
+  "limitations": [
+    "No full-policy independent FP32/same-dtype accuracy certification or owner-approved representative task-quality threshold.",
+    "Only exact H16/H32 checkpoint profiles are admitted; this is not arbitrary-horizon support or H16 WRC-server certification.",
+    "The maximum Prefill split uses existing reference attention/M-RoPE where the source profile does not apply.",
+    "One strict CPU-RNE Euler case differed by one FP16 subnormal ULP; the unchanged released device vector chain has the same difference. Independent same-device parity and FP32-anchor gates passed.",
+    "Request timings compare distinct checkpoints and horizons, and are not a same-workload statistical speedup claim."
+  ],
+  "private_evidence": {
+    "root": "/tmp/wall-action-horizon-20261009",
+    "receipts": {
+      "/tmp/wall-action-horizon-20261009/combined/results.json": "172ed37a31edf8679b125f14a9a906437f600b0361dcabfd8b716afce9b8989f",
+      "/tmp/wall-action-horizon-20261009/combined/performance.json": "7ab48e748e81d04eb4cce33bcbf9779b61dd8487382f7ca6dc2f627beb4d8410",
+      "/tmp/wall-action-horizon-20261009/combined/asset-comparison.json": "4cb29708418842e99f16e0d6c0777f570ce714cd6769e88c608ab75388145990",
+      "/tmp/wall-action-horizon-20261009/combined/lifecycle-h16-result.json": "5c801d82481a42f083a7c42bbc27d69bf15b8238c64ccc6419fd2dc194bf1000",
+      "/tmp/wall-action-horizon-20261009/combined/installed.json": "c6ff8fc4f2982b173788476ff5c0767b50b7c477ff0091592280663274c028f5",
+      "/tmp/wall-action-horizon-20261009/combined/ops-build/generated/build.json": "59c5a578079080ecc0d0e7f277e0f55d6eb4a5353024c63d870b31da6846c9b4",
+      "/tmp/wall-action-horizon-20261009/combined/wall-tests.log": "12a1e474cc1c1fb170cad02152b107aa41d8ad7c8fa5a6eb1f6cfa56c336b8b6",
+      "/tmp/wall-action-horizon-20261009/combined/ops-tests.log": "1d3006be3b6fcdb0934116f416fb9f21e2428ac4d1a3373f2c00a91e76b23ff6"
+    },
+    "raw_tensors_or_hardware_traces_embedded": false
+  }
+}

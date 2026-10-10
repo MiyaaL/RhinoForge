@@ -21,7 +21,6 @@ from rpu_backend.adapters.qwen3_5 import Qwen3_5Adapter
 from rpu_backend.api.qwen3_5_cache import Qwen3_5Cache
 
 from .preprocessing import (
-    ACTION_HORIZON,
     CHECKPOINT_VOCAB_SIZE,
     DEFAULT_CAMERAS,
     DEFAULT_ROBOT_ID,
@@ -44,19 +43,19 @@ _TRUE_ENV_VALUES = frozenset({"1", "true", "True", "on"})
 
 
 def _configure_prefill_chunks(text_state, *, optimized: bool) -> None:
-    """Cold, Wall-only whole-bucket prefill; leave generic/legacy admission alone."""
+    """Cold Wall prefill envelope with automatic co-resident SPM admission."""
     if not optimized:
         return
     maximum = max(WALL_PREFIX_BUCKETS)
     handle = text_state.handle
     torch.ops.rpu.qwen3_5_set_chunk_size_cap(handle, 0)
     torch.ops.rpu.qwen3_5_set_chunk_envelope(handle, maximum, maximum)
-    # The native override clamps to the execution length (the 64-row bucket).
-    # Unlike auto selection it raises on insufficient SPM instead of silently
-    # splitting. Native kernel-validity and co-resident SPM checks stay intact.
-    # Do not set the public exact_chunk_size field: this is a bounded maximum,
-    # not a demand to pad every request to 384 rows.
-    torch.ops.rpu.qwen3_5_set_prefill_chunk_size(handle, maximum)
+    # Prefer the whole bucket when it fits. The largest bucket can require two
+    # chunks beside Vision/Action persistent storage; the native planner owns
+    # that choice and preserves its kernel-validity and SPM safety checks.
+    # The physical bucket remains fixed, and the resolved chunk size is part of
+    # the prefill Graph signature. This is not a public exact chunk request.
+    torch.ops.rpu.qwen3_5_set_prefill_chunk_size(handle, 0)
 
 
 def _configure_padded_embedding(text_owner, text_state) -> None:
@@ -179,7 +178,7 @@ def _load_processor(checkpoint: Path, checkpoint_module):
     return processor
 
 
-def _load_norm_vectors(checkpoint: Path, kind: str, dataset_key: str):
+def _load_norm_vectors(checkpoint: Path, kind: str, dataset_key: str, *, profile=None):
     if dataset_key != "x2_normal":
         raise ValueError(
             "initial Wall Qwen3.5 profile requires dataset_key='x2_normal'"
@@ -195,8 +194,11 @@ def _load_norm_vectors(checkpoint: Path, kind: str, dataset_key: str):
         raise KeyError(
             f"normalizer_{kind}.pth has no dataset key {dataset_key!r}"
         ) from error
-    if tuple(minimum.shape) != (STATE_DIM,) or tuple(delta.shape) != (STATE_DIM,):
-        raise ValueError(f"{kind} normalizer must contain 26 values")
+    expected = ((profile.action_horizon, STATE_DIM) if kind == "action" and profile is not None and profile.action_normalizer_per_step else (STATE_DIM,))
+    if tuple(minimum.shape) != expected or tuple(delta.shape) != expected:
+        raise ValueError(f"{kind} normalizer must have shape {expected}")
+    if not bool(torch.isfinite(minimum).all() and torch.isfinite(delta).all() and (delta > 0).all()):
+        raise ValueError(f"{kind} normalizer must be finite with positive delta")
     return minimum, delta
 
 
@@ -213,6 +215,7 @@ class WallQwen35Runtime:
         max_seq_len: int = MAX_SEQ_LENGTH,
         allow_numeric_blocked_vision: bool = False,
         wall_qwen35_opt: bool | None = None,
+        rtc_enabled: bool = False,
         profile: Any | None = None,
     ):
         self.checkpoint = Path(checkpoint).expanduser().resolve()
@@ -237,6 +240,11 @@ class WallQwen35Runtime:
         if type(wall_qwen35_opt) is not bool:
             raise ValueError("wall_qwen35_opt must be bool")
         self.wall_qwen35_opt = wall_qwen35_opt
+        if type(rtc_enabled) is not bool:
+            raise ValueError("rtc_enabled must be bool")
+        if rtc_enabled and not wall_qwen35_opt:
+            raise ValueError("RTC requires WALL_QWEN35_OPT=1")
+        self.rtc_enabled = rtc_enabled
         self._closed = False
         self._installed = False
         self._owned_vision_env = False
@@ -261,11 +269,15 @@ class WallQwen35Runtime:
             self._manifest = _required(
                 checkpoint_module, "_admit_manifest"
             )(self.checkpoint, self._manifest)
+        self.profile = self._manifest.profile
+        self.action_horizon = self.profile.action_horizon
+        if self.action_horizon == 16 and not self.wall_qwen35_opt:
+            raise ValueError("Wall horizon 16 requires WALL_QWEN35_OPT=1")
         self._state_min, self._state_delta = _load_norm_vectors(
-            self.checkpoint, "propri", self.dataset_key
+            self.checkpoint, "propri", self.dataset_key, profile=self.profile
         )
         self._action_min, self._action_delta = _load_norm_vectors(
-            self.checkpoint, "action", self.dataset_key
+            self.checkpoint, "action", self.dataset_key, profile=self.profile
         )
 
     @classmethod
@@ -288,7 +300,10 @@ class WallQwen35Runtime:
         checkpoint_module, action_module = _wall_modules()
         try:
             from .execution import configure_wall_qwen35_execution
-            configure_wall_qwen35_execution(self.wall_qwen35_opt)
+            configure_wall_qwen35_execution(
+                self.wall_qwen35_opt,
+                **({"rtc_enabled": True} if self.rtc_enabled else {}),
+            )
             # Wall alternates three live FusedModelBase handles (vision, base
             # text, and action).  The native switch is sampled once, so bind it
             # before the first handle is installed.  Without it, each handle's
@@ -333,7 +348,9 @@ class WallQwen35Runtime:
             )
 
             _require_packed_spatial_vision_native()
-            action_module.require_wall_fp16_loop_runtime()
+            action_module.require_wall_fp16_loop_runtime(self.action_horizon)
+            if self.rtc_enabled:
+                action_module.require_wall_rtc_runtime()
             # The source image-preprocess Graph stays out of the public runner:
             # its scalar DDR scatter kernels corrupted outputs and hung the RPU
             # during validation. CPU preprocessing remains the policy path.
@@ -418,6 +435,7 @@ class WallQwen35Runtime:
                 self.action_expert,
                 max_seq_len=self.max_seq_len,
                 one_graph=self.wall_qwen35_opt,
+                **({"rtc_enabled": True} if self.rtc_enabled else {}),
             )
             if patched is not None:
                 self.action_expert = patched
@@ -474,6 +492,9 @@ class WallQwen35Runtime:
                 image_executor=self._image_executor,
                 pixel_dtype=torch.float16,
                 image_preprocessor=self._image_preprocessor,
+                action_horizon=self.action_horizon,
+                state_bins=self.profile.state_bins,
+                image_targets=self.profile.image_targets,
             )
 
     def _build_prefix(self, prepared: WallQwen35PreparedInput):
@@ -551,6 +572,8 @@ class WallQwen35Runtime:
         dof_mask: Any | None = None,
         noise_seed: int | None = None,
         initial_noise: Any | None = None,
+        rtc_prefix_actions: Any | None = None,
+        inference_delay: int = 0,
     ) -> dict[str, Any]:
         if not self._installed:
             raise RuntimeError("call runtime.to('rpu') before inference")
@@ -567,6 +590,14 @@ class WallQwen35Runtime:
                 "provide exactly one of state or proprioception"
             )
         state_value = state if state is not None else proprioception
+        from .rtc import validate_rtc_prefix, normalize_rtc_prefix
+        rtc_prefix, delay = validate_rtc_prefix(
+            rtc_prefix_actions, inference_delay,
+            enabled=getattr(self, "rtc_enabled", False),
+            action_horizon=self.action_horizon, max_delay=self.profile.rtc_max_delay,
+        )
+        rtc_norm = (normalize_rtc_prefix(rtc_prefix, self._action_min, self._action_delta)
+                    if delay else None)
         prepared = self._prepare(
             images=images,
             instruction=instruction,
@@ -582,7 +613,7 @@ class WallQwen35Runtime:
                 resolved_noise_seed
             )
             action = torch.randn(
-                (1, ACTION_HORIZON, STATE_DIM),
+                (1, self.action_horizon, STATE_DIM),
                 generator=generator, dtype=torch.float32,
             )
             noise_source = "cpu_seed"
@@ -593,11 +624,11 @@ class WallQwen35Runtime:
                 raise ValueError("initial_noise must be tensor-like") from exc
             if action.device.type != "cpu":
                 raise ValueError("initial_noise must be on CPU")
-            if tuple(action.shape) == (ACTION_HORIZON, STATE_DIM):
+            if tuple(action.shape) == (self.action_horizon, STATE_DIM):
                 action = action.unsqueeze(0)
-            if tuple(action.shape) != (1, ACTION_HORIZON, STATE_DIM):
+            if tuple(action.shape) != (1, self.action_horizon, STATE_DIM):
                 raise ValueError(
-                    "initial_noise must have shape [32,26] or [1,32,26], "
+                    f"initial_noise must have shape [{self.action_horizon},26] or [1,{self.action_horizon},26], "
                     f"got {tuple(action.shape)}"
                 )
             if not bool(torch.isfinite(action).all()):
@@ -608,7 +639,7 @@ class WallQwen35Runtime:
         noise_snapshot = action.clone()
         padding_action = (
             ((-self._action_min) / self._action_delta) * 2.0 - 1.0
-        ).clamp(-1.0, 1.0).view(1, 1, STATE_DIM)
+        ).clamp(-1.0, 1.0).view(1, -1, STATE_DIM)
         padding_velocity = padding_action - noise_snapshot
         with torch.inference_mode(), _profile_scope(
             "wall_qwen35_action_denoise_loop"
@@ -618,13 +649,19 @@ class WallQwen35Runtime:
                 padding_velocity=padding_velocity,
                 position_ids=prepared.action_position_ids,
                 prefix_cache=prefix_cache, prefix_len=prepared.prefix_length,
+                **({"rtc_prefix_actions": rtc_norm, "inference_delay": delay} if delay else {}),
             )
         result = (action + 1.0) * 0.5
-        result = result * self._action_delta.view(1, 1, -1)
-        result = result + self._action_min.view(1, 1, -1)
+        result = result * self._action_delta.view(1, -1, STATE_DIM)
+        result = result + self._action_min.view(1, -1, STATE_DIM)
         actions = result.to(
             device="cpu", dtype=torch.float32
         ).contiguous().clone()
+        if delay:
+            # The RPU conditions on the FP16 prefix at every step. Preserve the
+            # client's exact FP32 physical prefix at the public boundary rather
+            # than accumulate normalize/half/de-normalize roundoff across calls.
+            actions[:, :delay] = rtc_prefix
         base_owner = getattr(
             getattr(self.base_model, "model", None), "language_model", None
         )
@@ -641,6 +678,8 @@ class WallQwen35Runtime:
             ).contiguous().clone(),
             "prefix_length": prepared.prefix_length,
             "extra": {
+                "action_horizon": self.action_horizon,
+                "checkpoint_profile": self.profile.name,
                 "noise_seed": resolved_noise_seed,
                 "noise_source": noise_source,
                 "wall_qwen35_opt": self.wall_qwen35_opt,
@@ -650,6 +689,9 @@ class WallQwen35Runtime:
                 "vision_graph_calls": 1 if self.wall_qwen35_opt else 3,
                 "prefix_bucket": plan_extra.pop("bucket_len", None),
                 "base_prefill": plan_extra,
+                "rtc_enabled": getattr(self, "rtc_enabled", False),
+                "inference_delay": delay,
+                "rtc_mode": "training_time" if delay else None,
             },
         }
 

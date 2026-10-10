@@ -2,6 +2,10 @@
 // Keeping the module body in an include fragment preserves the process-runtime
 // initialization and teardown ordering of the composition translation unit.
 
+#ifdef RPU_HAS_SOURCE_ACTION
+#include <rpu_ops/kernel_abi.hpp>
+#endif
+
 PYBIND11_MODULE(rpu_backend, m) {
   m.doc() = "RPU backend extension";
 
@@ -17,6 +21,20 @@ PYBIND11_MODULE(rpu_backend, m) {
   });
   m.def("_source_action_fusion_enabled", []() {
     return rpu_source_ops::action_fusion_enabled();
+  });
+  m.def("_source_action_rows_available", []() {
+#if defined(RPU_HAS_SOURCE_ACTION) && defined(RPU_OPS_HAS_ACTION_ROWS)
+    return true;
+#else
+    return false;
+#endif
+  });
+  m.def("_source_action_normalization_scale_available", []() {
+#if defined(RPU_HAS_SOURCE_ACTION) && defined(RPU_OPS_HAS_ACTION_NORMALIZATION_SCALE)
+    return true;
+#else
+    return false;
+#endif
   });
   m.def("_source_action_enabled", []() {
     return rpu_source_ops::configuration().action;

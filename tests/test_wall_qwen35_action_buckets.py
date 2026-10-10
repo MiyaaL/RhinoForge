@@ -70,14 +70,14 @@ def test_native_mask_shape_and_layout_are_stable_and_update_outside_capture():
     assert "sdpa_stable_mask_cache()" in setter
     assert "narrow(1, prefix_len, bucket_len - prefix_len)" in setter
     assert "-std::numeric_limits<float>::infinity()" in setter
-    assert 'A(32 * (384 + 32) * DWIDTH)' in src
+    assert 'A(action_len_ * (384 + action_len_) * DWIDTH)' in src
     assert 'sdpa_dma_mask_to_spm({action_prefix_mask_, 4}' in src
     py = inspect.getsource(action.run_wall_qwen35_action_loop)
     assert py.index("qwen3_5_set_wall_action_prefix_bucket") < py.index("with cache.capture")
-    assert 'shapes=[1, 32, 64, bucket_len]' in py
+    assert 'shapes=[1, expert.action_horizon, 64, bucket_len]' in py
     assert 'if not state.action_one_graph and cache.size()' in py
     patch = inspect.getsource(action.patch_wall_qwen35_action_for_rpu)
-    assert 'max_entries=6 if one_graph else 1' in patch
+    assert 'max_entries=(54 if rtc_enabled else 6) if one_graph else 1' in patch
 
 
 def test_old_native_without_bucket_abi_is_rejected(monkeypatch):
@@ -248,7 +248,7 @@ def test_source_prefix_is_first_node_of_one_graph_build_and_replay(monkeypatch):
         action_prefix_len=None,
         action_prefix_bucket=None,
     )
-    expert = SimpleNamespace(
+    expert = SimpleNamespace(action_horizon=32,
         _wall_qwen35_action_ready=True,
         training=False,
         _rpu_qwen3_5=state,
@@ -432,7 +432,7 @@ def test_all_buckets_retained_with_aba_and_frozen_replay(monkeypatch):
     cache = Cache()
     state = SimpleNamespace(action_one_graph=True, action_graph_cache=cache,
                             handle=1, action_k_caches=[], action_v_caches=[])
-    expert = SimpleNamespace(_wall_qwen35_action_ready=True, training=False,
+    expert = SimpleNamespace(action_horizon=32, _wall_qwen35_action_ready=True, training=False,
                              _rpu_qwen3_5=state)
     original_to = torch.Tensor.to
     monkeypatch.setattr(torch.Tensor, "to", lambda t, *a, **kw:

@@ -8,15 +8,17 @@ Qwen3.5 installer as all-full attention; Wall native mode then executes the six
 checkpoint attention layers and treats the remaining token mixers as identity
 branches while retaining every checkpoint MLP.
 
-Scale-4 has one owner at each physical boundary:
+The physical residual scale has one owner at each boundary:
 
-* ``w1`` is divided by four exactly once, after GEMM (FP16 loop) or immediately
-  before upload (decoder-only reference helper);
-* AdaLN rows are packed as ``[1 + scale, shift, gate / 4]`` in FP32 and the
+* ``w1`` output enters the x/S residual layout: the FP16 loop retains the
+  post-GEMM /4 and compensates H16 weights by 4/S; the decoder-only helper
+  divides raw FP32 hidden values by S immediately before upload;
+* AdaLN rows are packed as ``[1 + scale, shift, gate / S]`` in FP32 and the
   complete row is cast once to FP16;
-* the native Wall mode uses ``rms_norm_eps / 16`` for adaptive RMSNorm.
+* physical residual scale S is 4 for H32 and 256 for the admitted H16 weights;
+  native normalization preserves epsilon through a compensated mean scale.
 
-No other input, output, or Euler helper applies scale-4.
+No other input, output, or Euler helper scales the residual representation.
 """
 
 from __future__ import annotations
@@ -34,6 +36,8 @@ from typing import Mapping
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from .profile import LEGACY_PROFILE
 
 from .checkpoint import (
     WallQwen35CheckpointManifest,
@@ -94,7 +98,7 @@ class WallActionProcessor:
     time_mlp_in: WallHostLinear
     time_mlp_out: WallHostLinear
     action_proj_back: WallHostLinear
-    propri_proj: WallHostLinear
+    propri_proj: WallHostLinear | None
     normalizer_action: WallNormalizerBank
     normalizer_propri: WallNormalizerBank
 
@@ -185,8 +189,10 @@ class _WallLayer(nn.Module):
 class WallQwen35ActionModule(nn.Module):
     """Minimal Qwen3.5-shaped shell consumed by the shared RPU installer."""
 
-    def __init__(self) -> None:
+    def __init__(self, profile=LEGACY_PROFILE) -> None:
         super().__init__()
+        self.profile = profile
+        self.action_horizon = profile.action_horizon
         self.config = types.SimpleNamespace(
             hidden_size=ACTION_HIDDEN_SIZE,
             intermediate_size=ACTION_INTERMEDIATE_SIZE,
@@ -237,7 +243,7 @@ def _unsupported(message: str) -> BaseException:
         return ValueError(message)
 
 
-def _expected_structural_shapes() -> dict[str, tuple[int, ...]]:
+def _expected_structural_shapes(profile=LEGACY_PROFILE) -> dict[str, tuple[int, ...]]:
     expected: dict[str, tuple[int, ...]] = {}
     for index in range(ACTION_NUM_LAYERS):
         stem = f"model.language_model.layers.{index}"
@@ -305,12 +311,14 @@ def _expected_structural_shapes() -> dict[str, tuple[int, ...]]:
             "model.action_processor.propri_proj.weight": (2560, 52),
         }
     )
+    if not profile.has_propri_projection:
+        expected.pop("model.action_processor.propri_proj.weight")
     return expected
 
 
-def _validate_action_metadata(handle) -> tuple[set[str], tuple[str, ...]]:
+def _validate_action_metadata(handle, profile=LEGACY_PROFILE) -> tuple[set[str], tuple[str, ...]]:
     action_names = {name for name in handle.keys() if _is_action_tensor(name)}
-    expected = _expected_structural_shapes()
+    expected = _expected_structural_shapes(profile)
     missing = sorted(set(expected) - action_names)
     if missing:
         raise _unsupported(f"Wall action checkpoint is missing keys: {missing}")
@@ -335,20 +343,24 @@ def _validate_action_metadata(handle) -> tuple[set[str], tuple[str, ...]]:
         normalizer, statistic, dataset = match.groups()
         value = handle.get_slice(name)
         shape = tuple(int(dimension) for dimension in value.get_shape())
-        if str(value.get_dtype()) != "F32" or shape != (ACTION_DIM,):
-            bad.append(f"{name}: expected F32({ACTION_DIM},), got {value.get_dtype()}{shape}")
+        expected_shape = ((profile.action_horizon, ACTION_DIM) if normalizer == "action" and profile.action_normalizer_per_step else (ACTION_DIM,))
+        if str(value.get_dtype()) != "F32" or shape != expected_shape:
+            bad.append(f"{name}: expected F32{expected_shape}, got {value.get_dtype()}{shape}")
         groups[(normalizer, statistic)].add(dataset)
 
     dataset_sets = tuple(groups[key] for key in sorted(groups))
     if not dataset_sets or any(values != dataset_sets[0] for values in dataset_sets):
         bad.append("action/propri min/delta normalizer dataset keys differ")
     datasets = tuple(sorted(dataset_sets[0])) if dataset_sets else ()
-    if len(datasets) != 77 or not {"x2_normal", "ex_normal"}.issubset(datasets):
+    expected_datasets = 77 if profile == LEGACY_PROFILE else 1
+    expected_tensors = len(expected) + 4 * expected_datasets
+    required_datasets = {"x2_normal", "ex_normal"} if profile == LEGACY_PROFILE else {"x2_normal"}
+    if len(datasets) != expected_datasets or not required_datasets.issubset(datasets):
         bad.append(
-            "Wall checkpoint must contain the exact 77-dataset normalizer bank"
+            f"Wall checkpoint must contain the exact {expected_datasets}-dataset normalizer bank"
         )
-    if len(action_names) != 497:
-        bad.append(f"expected 497 action tensors, got {len(action_names)}")
+    if len(action_names) != expected_tensors:
+        bad.append(f"expected {expected_tensors} action tensors, got {len(action_names)}")
     if bad:
         raise _unsupported("Wall action key/dtype/shape profile mismatch: " + "; ".join(bad))
     return action_names, datasets
@@ -421,10 +433,9 @@ def _normalizer_bank(
         selected_delta = selected_delta.detach().to(
             device="cpu", dtype=torch.float32
         ).contiguous()
-        if tuple(selected_minimum.shape) != (ACTION_DIM,) or tuple(
-            selected_delta.shape
-        ) != (ACTION_DIM,):
-            raise ValueError("Wall selected normalizer tensors must have shape [26]")
+        expected_shape = minimum["x2_normal"].shape
+        if selected_minimum.shape != expected_shape or selected_delta.shape != expected_shape:
+            raise ValueError(f"Wall selected normalizer tensors must have shape {tuple(expected_shape)}")
         matches = [
             dataset
             for dataset in datasets
@@ -478,11 +489,11 @@ def load_wall_qwen35_action_module(
 
     weights_path = admitted.root / "model.safetensors"
     with safe_open(str(weights_path), framework="pt", device="cpu") as handle:
-        action_names, datasets = _validate_action_metadata(handle)
+        action_names, datasets = _validate_action_metadata(handle, admitted.profile)
 
         # No module or host tensor is mutated/materialized until the complete
         # action key/dtype/shape profile above has closed.
-        expert = WallQwen35ActionModule()
+        expert = WallQwen35ActionModule(admitted.profile)
         shared_zeros = {
             "q": torch.zeros(
                 _NUM_Q_HEADS * _HEAD_DIM * 2,
@@ -620,9 +631,9 @@ def load_wall_qwen35_action_module(
             action_proj_back=_host_linear(
                 handle, "model.action_processor.action_proj_back", bias=False
             ),
-            propri_proj=_host_linear(
+            propri_proj=(_host_linear(
                 handle, "model.action_processor.propri_proj", bias=False
-            ),
+            ) if admitted.profile.has_propri_projection else None),
             normalizer_action=action_bank,
             normalizer_propri=propri_bank,
         )
@@ -630,7 +641,7 @@ def load_wall_qwen35_action_module(
 
         # The admitted exact manifest plus the semantic profile above means all
         # 497 action keys are intentionally consumed by the shell/host banks.
-        consumed_count = len(_expected_structural_shapes()) + 4 * len(datasets)
+        consumed_count = len(_expected_structural_shapes(admitted.profile)) + 4 * len(datasets)
         if consumed_count != len(action_names):
             raise RuntimeError(
                 f"Wall action loader consumed {consumed_count} of {len(action_names)} keys"
@@ -705,6 +716,7 @@ def patch_wall_qwen35_action_for_rpu(
     *,
     max_seq_len: int = ACTION_MAX_SEQ_LEN,
     one_graph: bool = True,
+    rtc_enabled: bool = False,
 ) -> WallQwen35ActionModule:
     """Install the exact decoder shell and select native Wall action mode."""
 
@@ -712,13 +724,23 @@ def patch_wall_qwen35_action_for_rpu(
         raise TypeError("Wall action patch requires WallQwen35ActionModule")
     if type(one_graph) is not bool:
         raise ValueError("one_graph must be bool")
-    require_wall_fp16_loop_runtime()
+    require_wall_fp16_loop_runtime(expert.action_horizon)
+    if expert.action_horizon == 16 and not one_graph:
+        raise ValueError("Wall horizon 16 requires the optimized bucketed Action graph")
+    if type(rtc_enabled) is not bool:
+        raise ValueError("rtc_enabled must be bool")
+    if rtc_enabled:
+        if not one_graph:
+            raise ValueError("RTC requires one_graph=True")
+        require_wall_rtc_runtime()
     source_action_prefix = _source_action_prefix_selected()
     if getattr(expert, "_wall_qwen35_action_ready", False):
         state = getattr(expert, "_rpu_qwen3_5", None)
         if state is not None and getattr(state, "action_graph_cache", None) is not None:
             if state.action_one_graph != one_graph:
                 raise RuntimeError("Action execution cannot change after installation")
+            if state.action_rtc_enabled != rtc_enabled:
+                raise RuntimeError("RTC cannot change after installation")
             return expert
         raise RuntimeError("Wall action ready marker has incomplete runtime state")
     if getattr(expert, "_wall_qwen35_install_started", False):
@@ -765,7 +787,9 @@ def patch_wall_qwen35_action_for_rpu(
         import rpu_backend as rpu_backend
 
         state = expert._rpu_qwen3_5
+        state.action_horizon = expert.action_horizon
         state.action_one_graph = one_graph
+        state.action_rtc_enabled = rtc_enabled
         state.action_prefix_source = source_action_prefix
         from rpu_backend.runtime.weights import tp_col_swizzle_mc_weight
 
@@ -778,13 +802,20 @@ def patch_wall_qwen35_action_for_rpu(
         )
         torch.ops.rpu.qwen3_5_set_action_io_weights(
             handle, *state.action_io_keepalive,
-            ACTION_DIM, _ACTION_PACKED_DIM, ACTION_HORIZON,
+            ACTION_DIM, _ACTION_PACKED_DIM, expert.action_horizon,
         )
+        if expert.profile.fp16_residual_scale != 4:
+            torch.ops.rpu.qwen3_5_set_wall_action_residual_scale(
+                handle, expert.profile.fp16_residual_scale,
+            )
+        if rtc_enabled:
+            torch.ops.rpu.qwen3_5_enable_wall_action_rtc(handle)
         # Optimized Action fixes KV insertion/SDPA lengths per 64-row bucket.
         # Real prefix visibility and RoPE are refreshed before every capture.
         # Keep all six buckets: returning to an earlier bucket must REPLAY.
         state.action_graph_cache = rpu_backend.graph.GraphCache(
-            max_entries=6 if one_graph else 1, require_single_segment=True
+            max_entries=(54 if rtc_enabled else 6) if one_graph else 1,
+            require_single_segment=True,
         )
         state.action_cache = Qwen3_5Cache.from_config(
             expert.config,
@@ -805,6 +836,7 @@ def patch_wall_qwen35_action_for_rpu(
         state.action_rope_cache = None
         state.action_modulation_cache = {}
         state.action_loop_modulation = None
+        state.action_rtc_loop_modulation = None
         state.action_graph_signature = None
         _drop_installed_shell_weights(expert)
         expert._wall_qwen35_action_ready = True
@@ -870,10 +902,10 @@ def wall_qwen35_host_action_input(
     action: torch.Tensor,
     dof_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Return raw FP32 ``w1`` output; decoder upload owns the sole ``/4``."""
+    """Return raw FP32 ``w1`` output; decoder upload owns residual scaling."""
 
     action = _cpu_fp32(
-        action, "Wall normalized action", (1, ACTION_HORIZON, ACTION_DIM)
+        action, "Wall normalized action", (1, expert.action_horizon, ACTION_DIM)
     )
     mask = _dof_mask(dof_mask).expand_as(action)
     processor = _processor(expert)
@@ -916,7 +948,7 @@ def wall_qwen35_host_velocity(
     hidden = _cpu_fp32(
         hidden,
         "Wall action decoder hidden",
-        (ACTION_BATCH_SIZE, ACTION_HORIZON, ACTION_HIDDEN_SIZE),
+        (ACTION_BATCH_SIZE, expert.action_horizon, ACTION_HIDDEN_SIZE),
     )
     processor = _processor(expert)
     with torch.inference_mode(), torch.autocast("cpu", enabled=False):
@@ -934,10 +966,13 @@ def validate_wall_qwen35_euler_profile(
         raise ValueError("Wall Euler num_steps must be an integer")
     if int(num_steps) != ACTION_NUM_STEPS:
         raise ValueError("Wall Euler profile requires exactly 10 steps")
-    action = _cpu_fp32(action, "Wall Euler action", (1, 32, 26))
+    horizon = int(action.shape[1]) if isinstance(action, torch.Tensor) and action.ndim == 3 else 0
+    if horizon not in (16, 32):
+        raise ValueError("Wall Euler action horizon must be 16 or 32")
+    action = _cpu_fp32(action, "Wall Euler action", (1, horizon, ACTION_DIM))
     mask = _dof_mask(dof_mask)
     padding_velocity = _cpu_fp32(
-        padding_velocity, "Wall padding_velocity", (1, 32, 26)
+        padding_velocity, "Wall padding_velocity", tuple(action.shape)
     )
     return action, mask, padding_velocity
 
@@ -953,7 +988,7 @@ def wall_qwen35_host_euler_step(
     action, mask, padding_velocity = validate_wall_qwen35_euler_profile(
         action, dof_mask, padding_velocity
     )
-    velocity = _cpu_fp32(velocity, "Wall action velocity", (1, 32, 26))
+    velocity = _cpu_fp32(velocity, "Wall action velocity", tuple(action.shape))
     if not isinstance(delta_t, (float, int)) or not math.isfinite(float(delta_t)):
         raise ValueError("Wall Euler delta_t must be finite")
     if float(delta_t) <= 0.0:
@@ -977,7 +1012,8 @@ def _adaptive_modulation_cpu(
             scale, shift, gate = raw.chunk(3, dim=-1)
             # Pack the physical row completely in FP32.  There is exactly one
             # dtype boundary for the full [49, 3072] schedule below.
-            rows.append(torch.cat((scale + 1.0, shift, gate / 4.0), dim=-1))
+            rows.append(torch.cat((scale + 1.0, shift,
+                                   gate / expert.profile.fp16_residual_scale), dim=-1))
     packed = torch.stack(rows, dim=0)[:, 0].contiguous()
     if tuple(packed.shape) != (_MODULATION_ROWS, _MODULATION_WIDTH):
         raise RuntimeError(f"Wall modulation shape drift: {tuple(packed.shape)}")
@@ -1043,11 +1079,24 @@ def _source_action_prefix_selected() -> bool:
     return selected
 
 
-def require_wall_fp16_loop_runtime() -> None:
+def require_wall_fp16_loop_runtime(action_horizon: int = ACTION_HORIZON) -> None:
     """Reject stale native packages before loading/transforming model weights."""
     import rpu_backend
 
     source_action_prefix = _source_action_prefix_selected()
+    if action_horizon == 16:
+        native = getattr(rpu_backend, "_cpp_ext", None)
+        capable = getattr(native, "_source_action_rows_available", None)
+        selected = getattr(native, "_source_action_enabled", None)
+        if not callable(capable) or not capable() or not callable(selected) or not selected():
+            raise RuntimeError("Wall horizon 16 requires source Action with the rows-capable rpu_ops SDK")
+        range_capable = getattr(native, "_source_action_normalization_scale_available", None)
+        if (not callable(range_capable) or not range_capable()
+                or not hasattr(torch.ops.rpu, "qwen3_5_set_wall_action_residual_scale")):
+            raise RuntimeError("Wall horizon 16 requires a rebuilt RhinoForge and range-capable rpu_ops SDK")
+    elif action_horizon != 32:
+        raise ValueError("Wall action horizon must be 16 or 32")
+
     if (getattr(getattr(rpu_backend, "_cpp_ext", None), "graph_single_segment_abi", 0) != 1
             or not hasattr(torch.ops.rpu, "qwen3_5_wall_action_loop")
             or not hasattr(torch.ops.rpu, "qwen3_5_set_wall_action_prefix_bucket")):
@@ -1082,6 +1131,48 @@ def require_wall_fp16_loop_runtime() -> None:
             )
 
 
+def require_wall_rtc_runtime() -> None:
+    """Fail before weight loading on a stale extension or incompatible fusion."""
+    import rpu_backend
+    from .execution import resolve_wall_qwen35_opt
+
+    if not resolve_wall_qwen35_opt():
+        raise RuntimeError("RTC requires WALL_QWEN35_OPT=1")
+    required = ("qwen3_5_enable_wall_action_rtc",
+                "qwen3_5_set_wall_action_rtc_context",
+                "qwen3_5_wall_action_rtc_loop")
+    if (getattr(getattr(rpu_backend, "_cpp_ext", None), "wall_action_rtc_abi", 0) != 1
+            or any(not hasattr(torch.ops.rpu, name) for name in required)):
+        raise RuntimeError("Wall RTC requires a rebuilt RhinoForge native extension with wall_action_rtc_abi=1")
+    get_budget = getattr(rpu_backend._cpp_ext, "get_lkn_batch_config", None)
+    budget = tuple(get_budget()) if callable(get_budget) else ()
+    minimum = (131072, 32, 256)
+    if (len(budget) != 6
+            or any(loaded < needed or current < needed or current > loaded
+                   for loaded, current, needed in zip(budget[:3], budget[3:], minimum))):
+        raise RuntimeError(
+            "Wall RTC requires LKN_MAX_BATCH_ENTRIES=131072, LKN_KD_BUF_MB=32, "
+            "LKN_INSTR_BUF_MB=256 before importing rpu_backend; restart with the server wrapper"
+        )
+    # Kernel loading freezes this selector at native import. The current
+    # environment cannot prove that an already-loaded backend has fusion off.
+    native_fusion = getattr(rpu_backend._cpp_ext, "_source_action_fusion_enabled", None)
+    if not callable(native_fusion):
+        raise RuntimeError(
+            "Wall RTC requires a rebuilt RhinoForge native extension with "
+            "the frozen Action fusion preflight"
+        )
+    if native_fusion():
+        raise RuntimeError(
+            "Wall RTC requires cold RPU_QWEN35_ACTION_FUSION=0 before importing "
+            "rpu_backend; native Action fusion is already enabled, start a fresh process"
+        )
+    for name in ("RPU_QWEN35_ACTION_FUSION", "RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE"):
+        if os.environ.get(name, "0") != "0":
+            raise RuntimeError(f"Wall RTC requires cold {name}=0; start a fresh process")
+        os.environ.setdefault(name, "0")
+
+
 def _finite_half(value: torch.Tensor, name: str) -> torch.Tensor:
     result = value.detach().to(device="cpu", dtype=torch.float16).contiguous()
     if not bool(torch.isfinite(result).all()):
@@ -1095,7 +1186,13 @@ def _wall_fp16_io_weights(expert) -> tuple[torch.Tensor, torch.Tensor]:
     wo = _cpu_fp32(processor.action_proj_back.weight, "Wall projection", (26, 1024))
     if processor.w1.bias is not None or processor.action_proj_back.bias is not None:
         raise ValueError("Wall FP16 I/O profile requires bias-free projections")
-    # Preserve the /4 as a separate post-GEMM FP16 operation, not a weight fold.
+    # H32 keeps its original cast and separate post-GEMM /4 unchanged. H16
+    # folds only the extra power-of-two layout scale into W1 before that same
+    # /4 kernel boundary. The final AdaNorm restores unscaled hidden values,
+    # so the output projection needs no compensation.
+    scale = getattr(expert, "profile", LEGACY_PROFILE).fp16_residual_scale
+    if scale != 4:
+        wi = wi * (4.0 / scale)
     return (F.pad(_finite_half(wi, "Wall w1"), (0, 12)),
             F.pad(_finite_half(wo, "Wall projection"), (0, 0, 0, 38)))
 
@@ -1134,9 +1231,30 @@ def _wall_loop_modulation(expert):
     return state.action_loop_modulation
 
 
+def _wall_rtc_modulation_cpu(expert):
+    """Pair 0 is clean tau=1; pair 1 is the ordinary noisy suffix time."""
+    times, _ = _wall_fp16_times()
+    clean = _adaptive_modulation_cpu(
+        expert, wall_qwen35_host_time_condition(expert, torch.ones(1))
+    )
+    return _finite_half(torch.stack([
+        torch.stack((clean, _adaptive_modulation_cpu(
+            expert, wall_qwen35_host_time_condition(expert, times[i:i + 1])
+        )), dim=1) for i in range(ACTION_NUM_STEPS)
+    ]), "Wall RTC time/Ada modulation")
+
+
+def _wall_rtc_loop_modulation(expert):
+    state = expert._rpu_qwen3_5
+    if state.action_rtc_loop_modulation is None:
+        state.action_rtc_loop_modulation = _wall_rtc_modulation_cpu(expert).to("rpu")
+    return state.action_rtc_loop_modulation
+
+
 def run_wall_qwen35_action_loop(
     expert, *, action, dof_mask, padding_velocity, position_ids, prefix_cache,
     prefix_len: int,
+    rtc_prefix_actions=None, inference_delay: int = 0,
 ) -> torch.Tensor:
     """Ten FP16 steps in one Graph or ten one-step calls; fresh CPU FP32 result.
 
@@ -1147,19 +1265,40 @@ def run_wall_qwen35_action_loop(
     if not getattr(expert, "_wall_qwen35_action_ready", False) or expert.training:
         raise RuntimeError("install an inference-only Wall action module first")
     state = expert._rpu_qwen3_5
+    from .rtc import validate_rtc_prefix
+    rtc_prefix, delay = validate_rtc_prefix(
+        rtc_prefix_actions, inference_delay,
+        enabled=getattr(state, "action_rtc_enabled", False),
+        action_horizon=expert.action_horizon,
+    )
     steps_per_graph = ACTION_NUM_STEPS if state.action_one_graph else 1
     if (isinstance(prefix_len, bool) or not isinstance(prefix_len, Integral)
             or not 1 <= prefix_len <= ACTION_MAX_PREFIX_LEN):
         raise ValueError("Wall action prefix_len must be an integer in [1,384]")
-    positions = _canonical_action_positions(position_ids, prefix_len)
+    positions = _canonical_action_positions(position_ids, prefix_len, action_horizon=expert.action_horizon)
+    if delay and expert.profile.rtc_rope_gap:
+        # vla_mixin.adjust_ar_position_ids shifts only the free postfix after
+        # the clean RTC prefix. D0 and the clean prefix retain original RoPE.
+        positions = positions.clone()
+        positions[:, delay:] += expert.profile.rtc_rope_gap
     bucket_len = _action_prefix_bucket(prefix_len) if state.action_one_graph else int(prefix_len)
+    if tuple(action.shape) != (1, expert.action_horizon, ACTION_DIM):
+        raise ValueError("Wall action input horizon does not match its checkpoint")
     packed, keep, padding = _pack_wall_fp16_loop_inputs(action, dof_mask, padding_velocity)
+    if delay:
+        # Own the whole DMA source, including the fixed DoF mask lanes. Native
+        # pins only the first d rows before each network evaluation and after
+        # Euler; replay rebinds this tensor through mutable DMA.
+        rtc_packed = packed.clone()
+        rtc_packed[:, :delay, :26] = _finite_half(rtc_prefix, "RTC prefix")
     import rpu_backend
 
     signature = rpu_backend.graph.GraphSignature(
         op_id="rpu_wall_qwen35_action",
-        shapes=[1, 32, 64, bucket_len],
-        dyn_dims=[steps_per_graph, 24, *_FULL_LAYERS], dtypes=[torch.float16],
+        shapes=[1, expert.action_horizon, 64, bucket_len],
+        dyn_dims=[steps_per_graph, 24, *_FULL_LAYERS, *([delay] if delay else []),
+                  *([0x41444247] if torch.rpu.get_debug_export() else [])],
+        dtypes=[torch.float16],
     )
     cache = state.action_graph_cache
     cold = cache.lookup(signature) is None
@@ -1188,12 +1327,20 @@ def run_wall_qwen35_action_loop(
     if state.action_one_graph:
         # This setter uploads to a model-owned, per-bucket stable DDR slot.
         # It runs even on fast REPLAY (which skips the native layer builder).
-        torch.ops.rpu.qwen3_5_set_wall_action_prefix_bucket(
-            state.handle, int(prefix_len), bucket_len,
-        )
+        if delay:
+            torch.ops.rpu.qwen3_5_set_wall_action_rtc_context(
+                state.handle, int(prefix_len), bucket_len, delay,
+            )
+        else:
+            torch.ops.rpu.qwen3_5_set_wall_action_prefix_bucket(
+                state.handle, int(prefix_len), bucket_len,
+            )
     _ensure_action_rope(state, positions)
-    modulation = _wall_loop_modulation(expert)
+    modulation = (_wall_rtc_loop_modulation(expert) if delay
+                  else _wall_loop_modulation(expert))
     packed, keep, padding = (t.to("rpu") for t in (packed, keep, padding))
+    if delay:
+        rtc_packed = rtc_packed.to("rpu")
     _, dt = _wall_fp16_times()
     for step in range(0, ACTION_NUM_STEPS, steps_per_graph):
         # Keep the evolving x on RPU in both arms. The split arm refreshes the
@@ -1204,6 +1351,12 @@ def run_wall_qwen35_action_loop(
         def forward():
             if prefix_plan is not None:
                 _execute_physical_prefix(state, prefix_plan)
+            if delay:
+                return torch.ops.rpu.qwen3_5_wall_action_rtc_loop(
+                    state.handle, packed, keep, padding, output, dt, step_modulation,
+                    state.action_k_caches, state.action_v_caches, prefix_lens,
+                    steps_per_graph, rtc_packed, delay,
+                )
             return torch.ops.rpu.qwen3_5_wall_action_loop(
                 state.handle, packed, keep, padding, output, dt, step_modulation,
                 state.action_k_caches, state.action_v_caches, prefix_lens, steps_per_graph,
@@ -1230,6 +1383,7 @@ def run_wall_qwen35_action_loop(
 def _canonical_action_positions(
     position_ids: torch.Tensor | None,
     prefix_len: int,
+    *, action_horizon: int = ACTION_HORIZON,
 ) -> torch.Tensor:
     """Return the reference action RoPE lanes as CPU int64 ``[3, 32]``.
 
@@ -1254,8 +1408,8 @@ def _canonical_action_positions(
         value = value.unsqueeze(0)
     if value.ndim != 2 or value.shape[0] not in (1, 3, 4):
         raise ValueError("Wall action position_ids must have 1, 3, or 4 lanes")
-    if value.shape[1] != ACTION_HORIZON:
-        raise ValueError("Wall action position_ids must contain exactly 32 positions")
+    if value.shape[1] != action_horizon:
+        raise ValueError(f"Wall action position_ids must contain exactly {action_horizon} positions")
     if value.dtype not in {
         torch.uint8,
         torch.int8,
@@ -1305,7 +1459,7 @@ def _ensure_action_rope(state, position_ids: torch.Tensor) -> None:
     if cached is not None and cached[0] == key:
         return
     cos, sin = _build_action_rope_tables(position_ids)
-    if tuple(cos.shape) != (ACTION_HORIZON, _ROTARY_DIM // 2):
+    if tuple(cos.shape) != (getattr(state, "action_horizon", ACTION_HORIZON), _ROTARY_DIM // 2):
         raise RuntimeError("Wall compact action RoPE shape drift")
     # The native setter copies into address-stable DDR when the shape is
     # unchanged.  That is the documented mutable input path for retained
@@ -1401,7 +1555,7 @@ def _prepare_physical_prefix(
                 or source.shape[0] != 1
                 or destination.shape[0] != 1
                 or source.shape[1] < blocks
-                or destination.shape[1] * 16 < bucket_len + ACTION_HORIZON
+                or destination.shape[1] * 16 < bucket_len + getattr(state, "action_horizon", ACTION_HORIZON)
                 or source.data_ptr() == destination.data_ptr()
             ):
                 raise ValueError(
@@ -1489,7 +1643,7 @@ def run_wall_qwen35_action(
     """Run one Wall decoder step and return a fresh CPU FP32 hidden tensor.
 
     ``inputs_embeds``/``action_embeds`` is the *raw* host-FP32 ``w1`` output.
-    This function owns its sole ``/4`` and the FP16 upload.  The base cache is
+    This function owns its sole residual scaling and FP16 upload. The base cache is
     read-only; its six full-layer physical prefixes are copied on every call to
     independent, address-stable action storage.  Same prefix shape replays the
     single Graph entry while input and modulation addresses are refreshed by
@@ -1524,20 +1678,22 @@ def run_wall_qwen35_action(
     hidden_cpu = _cpu_fp32(
         inputs_embeds,
         "Wall raw w1 output",
-        (ACTION_BATCH_SIZE, ACTION_HORIZON, ACTION_HIDDEN_SIZE),
+        (ACTION_BATCH_SIZE, expert.action_horizon, ACTION_HIDDEN_SIZE),
     )
     time_cond = _cpu_fp32(
         time_cond, "Wall time_cond", (ACTION_BATCH_SIZE, ACTION_HIDDEN_SIZE)
     )
     _dof_mask(dof_mask)
-    action_position_ids = _canonical_action_positions(position_ids, prefix_len)
+    action_position_ids = _canonical_action_positions(
+        position_ids, prefix_len, action_horizon=expert.action_horizon
+    )
 
     import rpu_backend as rpu_backend
 
     state = expert._rpu_qwen3_5
     signature = rpu_backend.graph.GraphSignature(
         op_id="rpu_wall_qwen35_action_decoder",
-        shapes=[ACTION_BATCH_SIZE, ACTION_HORIZON, ACTION_HIDDEN_SIZE, prefix_len],
+        shapes=[ACTION_BATCH_SIZE, expert.action_horizon, ACTION_HIDDEN_SIZE, prefix_len],
         dyn_dims=[ACTION_NUM_LAYERS, *_FULL_LAYERS],
         dtypes=[torch.float16],
     )
@@ -1566,8 +1722,8 @@ def run_wall_qwen35_action(
     )
     _ensure_action_rope(state, action_position_ids)
     modulation = _adaptive_modulation(expert, time_cond)
-    # Sole action-input scale boundary: host FP32 division, then one cast/upload.
-    hidden_rpu = (hidden_cpu / 4.0).to(
+    # Raw host W1 output enters the checkpoint's physical residual layout.
+    hidden_rpu = (hidden_cpu / expert.profile.fp16_residual_scale).to(
         device="rpu", dtype=torch.float16
     ).contiguous()
 
@@ -1595,7 +1751,7 @@ def run_wall_qwen35_action(
     result = hidden.to(device="cpu", dtype=torch.float32).contiguous().clone()
     if tuple(result.shape) != (
         ACTION_BATCH_SIZE,
-        ACTION_HORIZON,
+        expert.action_horizon,
         ACTION_HIDDEN_SIZE,
     ):
         raise RuntimeError(f"Wall action decoder returned shape {tuple(result.shape)}")

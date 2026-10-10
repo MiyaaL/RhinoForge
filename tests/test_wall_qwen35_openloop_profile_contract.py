@@ -319,14 +319,18 @@ def test_ready_requires_physical_three_or_sixteen_submissions(openloop_namespace
     assert not classify(before, after, warm, measured)["full_ready"]
 
 
+@pytest.mark.parametrize("horizon", [16, 32])
 def test_flow_noise_schedule_round_trips_common_artifact(
     openloop_namespace,
     tmp_path: Path,
+    horizon: int,
 ) -> None:
     schedule = openloop_namespace["_flow_noise_schedule"]
-    generated, metadata = schedule(None, request_count=2, base_seed=3407)
+    generated, metadata = schedule(
+        None, request_count=2, base_seed=3407, action_horizon=horizon,
+    )
 
-    assert generated.shape == (2, 32, 26)
+    assert generated.shape == (2, horizon, 26)
     assert generated.dtype == np.float32
     assert metadata["kind"] == "generated_cpu_per_request"
     assert metadata["base_seed"] == 3407
@@ -337,13 +341,17 @@ def test_flow_noise_schedule_round_trips_common_artifact(
     artifact = tmp_path / "flow_noise.npy"
     np.save(artifact, generated[:, None])
     loaded, loaded_metadata = schedule(
-        artifact, request_count=2, base_seed=9999
+        artifact, request_count=2, base_seed=9999, action_horizon=horizon,
     )
 
     np.testing.assert_array_equal(loaded, generated)
     assert loaded_metadata["kind"] == "explicit_npy"
     assert loaded_metadata["source_path"] == str(artifact.resolve())
     assert loaded_metadata["value_sha256"] == metadata["value_sha256"]
+
+    with pytest.raises(ValueError, match="shape"):
+        schedule(artifact, request_count=2, base_seed=9999,
+                 action_horizon=32 if horizon == 16 else 16)
 
 
 def test_flow_noise_schedule_rejects_wrong_shape_and_nonfinite(

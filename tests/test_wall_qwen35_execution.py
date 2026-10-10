@@ -121,6 +121,7 @@ def test_fp16_loop_refreshes_steps_inputs_and_retained_outputs(monkeypatch, one_
     state = SimpleNamespace(action_one_graph=one_graph, action_graph_cache=cache,
                             handle=1, action_k_caches=[], action_v_caches=[])
     expert = SimpleNamespace(_wall_qwen35_action_ready=True, training=False,
+                             action_horizon=32,
                              _rpu_qwen3_5=state)
     original_to = torch.Tensor.to
 

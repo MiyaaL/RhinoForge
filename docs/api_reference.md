@@ -160,13 +160,32 @@ The following classes are exported from `rpu_backend.api`:
 physical-unit action field only means that the configured normalization was
 applied; it is not a robot-safety or coordinate-frame certification.
 
-`WallQwen35Policy` is a Source-only controlled-evaluation API bound to one
-exact locally admitted checkpoint. Its initial envelope is FP16 batch 1 with
+`WallQwen35Policy` is a Source-only controlled-evaluation API bound to two
+exact locally admitted checkpoints. Its initial envelope is FP16 batch 1 with
 exactly the three canonical cameras, an initial multimodal prefix no longer
 than 384 tokens, Dataset-V2 single-stage BICUBIC image preprocessing, robot ID
 `10070`, normalizer `x2_normal`, state/action masks `[1]*20+[0]*6`, an action
-shape of `[1,32,26]`, and 10 Euler steps. The controlled runtime maps base-text
-prefill into fixed 64-row execution buckets from 64 through 384. A retained
+shape of `[1,H,26]`, and 10 Euler steps. `policy.checkpoint_profile` reads the
+effective checkpoint configuration; `policy.action_horizon` exposes `H`.
+`qwen35_2B_0_200000` uses H32, 256 state bins and a shared `[26]` action
+normalizer. `2606mid-v0929-all-direction/1_76693` uses H16, 512 state bins and
+a `[16,26]` normalizer. Both select effective 224-pixel camera targets; actual
+resized shapes retain aspect ratio. Configuration reading does not replace
+exact weight and asset admission. H16 requires `WALL_QWEN35_OPT=1` and a
+matching source SDK with `RPU_OPS_HAS_ACTION_ROWS` and
+`RPU_OPS_HAS_ACTION_NORMALIZATION_SCALE`; native Action dispatch
+executes 16 rows without padding computation to 32. Other horizons are rejected.
+H16 stores the FP16 Action residual at 1/256 of its logical magnitude; H32
+retains 1/4. This internal layout choice prevents residual overflow with the
+new checkpoint. Input projection, residual gates and normalization compensate
+for the scale, including the RMSNorm epsilon; returned action units do not
+change. This is a backend layout property, not a checkpoint configuration key.
+The controlled runtime maps base-text
+prefill into fixed 64-row execution buckets from 64 through 384. Native planning
+prefers a whole bucket and safely splits it when co-resident SPM is insufficient,
+while retaining one Graph. A split uses existing reference attention where the
+source attention profile does not apply; RMSNorm and GDR retain their source routes.
+Bucket plans are revalidated against available SPM before Graph selection. A retained
 Prefill signature also distinguishes the native final-chunk topology classes
 (one row, 2--31 rows, or at least 32 rows); valid prefix length and M-RoPE
 values remain per-call mutable state within a class. Native pad-zeroing emits a
@@ -193,11 +212,12 @@ policy API.
 See [the source integration boundary](vision_source_integration.md#wall-host-and-graph-boundary).
 The single cold environment switch `WALL_QWEN35_OPT` is sampled by
 `from_checkpoint()`: unset/`1` enables Vision1 + Prefill1 + Action1;
-`0` restores per-image Vision and per-step Action (3+3+10 on the recorded
-open-loop episode). There is no separate `action_execution` argument.
+`0` restores per-image Vision and per-step Action for H32 (3+3+10 on the recorded
+open-loop episode); H16 rejects this setting. There is no separate
+`action_execution` argument.
 The open-loop runner sets `RPU_SOURCE_OPS=1` before backend import by
 default, selecting the bounded Vision, Language Prefill and Action source
-paths. `RPU_SOURCE_OPS=0` selects reference paths. A direct import with the
+paths. `RPU_SOURCE_OPS=0` selects reference paths for H32. A direct import with the
 variable absent leaves source kernels off; caller selection remains authoritative.
 Both modes use half I/O weights, half GEMM outputs with ACC32, and half positive
 Euler updates. Time/Ada stays a one-time CPU FP32 precompute uploaded in FP16;
@@ -211,6 +231,37 @@ Python/native build is required. Optimized Vision/Prefill and both Action arms
 require one physical segment per Graph invocation, failing rather than silently
 splitting.
 
+For the source-only WRC server, `from_checkpoint(..., rtc_enabled=True)`
+additionally admits **training-time hard-prefix RTC** in the optimized arm.
+`predict_action_chunk(..., rtc_prefix_actions=prefix, inference_delay=d)` takes
+finite CPU physical relative actions `[N,26]` or `[1,N,26]`, with `d <= N <= H`
+and integer `d` in `0..8`. A positive delay requires a prefix and cold RTC
+admission. The API rejects larger delays; the x2robot server explicitly clamps
+the requested delay and reports the effective value. Normalization is
+unclamped. Native sampling pins the prefix at every step, uses exact clean
+time `tau=1` for those tokens at all adaptive norm/gate sites, zeros their
+velocity, and masks prefix queries from suffix action keys. Logical RoPE uses
+the checkpoint gap (H32: zero; H16: ten) only before the free suffix when
+delay is positive. Public physical prefix rows preserve the supplied FP32 values;
+`actions_norm` records the actual FP16 loop output before that boundary copy.
+Delay zero selects the original loop and signature. RTC admission retains up
+to 54 lazy Action entries (six buckets times delays 0..8), includes positive
+delay in the Graph signature, and refreshes prefix data through mutable DMA.
+The cold controls `RPU_QWEN35_ACTION_FUSION=0` and
+`RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=0` are required. This changes the
+selected implementation for D0 requests in an RTC-enabled process as well;
+compare numerical parity against the same cold controls. A native extension
+with `wall_action_rtc_abi=1` is mandatory and checked before weight loading.
+The RTC launcher sets SDK budgets 131072 entries / 32 MiB KD / 256 MiB
+instructions **before Python starts**. The single-segment path admits half
+those capacities (65536 / 16 / 128), independently of the unchanged soft
+Graph segmentation settings. These are conservative budgets, not measured
+maximum-envelope admission results.
+This source implementation has board-free tests; RTC numerical parity,
+maximum-envelope SPM admission, Graph replay stability, and robot-task quality
+remain pending board validation. The WRC wire adapter requires H32 and rejects
+H16 before loading weights. See [WRC serving](wall_qwen35_server.md).
+
 Wall packs its three single-frame images into one retained Vision Graph call;
 each even patch grid is bounded by 14x14 (588 total patches maximum). Dense
 operations share the packed rows, while each layer still calls the existing
@@ -220,13 +271,15 @@ preserve the per-image reference's accumulation boundaries. Rebuild
 the native extension when updating this adapter. This source implementation
 does not change the numeric-blocked status or certify a speedup.
 `predict_action_chunk(..., initial_noise=...)` accepts a finite CPU FP32-
-convertible tensor with shape `[32,26]` or `[1,32,26]` for exact cross-device
+convertible tensor with shape `[H,26]` or `[1,H,26]` for exact cross-device
 flow-input parity. It is mutually exclusive with `noise_seed`; omitting both
 preserves the deterministic seed-0 behavior.
 `from_checkpoint(..., allow_numeric_blocked_vision=True)` is the required
 explicit opt-in before `.to("rpu")`, because its Qwen3.5 vision path remains
 numeric-blocked. `WallQwen35ActionOutput.actions` is a fresh contiguous CPU
-FP32 tensor in physical units with shape `[1,32,26]`. The runtime owns the cold
+FP32 tensor in physical units with shape `[1,H,26]`. The same
+`run_wall_qwen35_openloop.sh --checkpoint PATH` entry point derives segment
+length, noise shape and default Euler steps from that profile. The runtime owns the cold
 multi-handle setting `RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN=1`; an explicitly
 false value is rejected before weight loading and execution must start in a
 fresh process. On-board numerical parity, independent Graph-lifecycle, and

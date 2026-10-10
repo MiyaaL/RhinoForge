@@ -1276,6 +1276,7 @@ void rpu_qwen3_5_set_fast_replay(int64_t handle, bool enabled);
 void rpu_qwen3_5_enable_action_mode(int64_t handle);
 void rpu_qwen3_5_enable_wall_action_mode(
     int64_t handle, at::IntArrayRef full_layers);
+void rpu_qwen3_5_set_wall_action_residual_scale(int64_t handle, double scale);
 void rpu_qwen3_5_set_action_io_weights(
     int64_t handle,
     const at::Tensor& input_w,
@@ -1291,6 +1292,16 @@ at::Tensor rpu_qwen3_5_wall_action_loop(
     at::Tensor action_out, double delta_t, const at::Tensor& adaptive_mod,
     at::TensorList k_caches, at::TensorList v_caches,
     at::IntArrayRef prefix_lens, int64_t num_steps);
+void rpu_qwen3_5_enable_wall_action_rtc(int64_t handle);
+void rpu_qwen3_5_set_wall_action_rtc_context(
+    int64_t handle, int64_t prefix_len, int64_t bucket_len, int64_t delay);
+at::Tensor rpu_qwen3_5_wall_action_rtc_loop(
+    int64_t handle, const at::Tensor& action,
+    const at::Tensor& keep_mask, const at::Tensor& padding_velocity,
+    at::Tensor action_out, double delta_t, const at::Tensor& adaptive_mod,
+    at::TensorList k_caches, at::TensorList v_caches,
+    at::IntArrayRef prefix_lens, int64_t num_steps,
+    const at::Tensor& rtc_prefix, int64_t rtc_delay);
 int64_t rpu_qwen3_5_resolve_prefill_chunk_size(
     int64_t handle, int64_t execution_len);
 at::Tensor rpu_qwen3_5_forward(

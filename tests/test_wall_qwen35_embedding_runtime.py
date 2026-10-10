@@ -246,8 +246,20 @@ def test_wall_top_forward_validates_cache_position_against_logical_length(
         )
 
 
+@pytest.mark.parametrize(
+    ("bucket", "logical_lengths", "resolved_chunks"),
+    [
+        (320, (299, 300, 299), (320, 320, 320)),
+        # Same input geometry, less available SPM after another subsystem has
+        # allocated persistent storage: capture must see the new physical plan.
+        (384, (360, 360, 360), (384, 192, 192)),
+    ],
+)
 def test_prepadded_text_uses_logical_length_without_python_padding(
     monkeypatch: pytest.MonkeyPatch,
+    bucket: int,
+    logical_lengths: tuple[int, ...],
+    resolved_chunks: tuple[int, ...],
 ) -> None:
     import rpu_backend
     from rpu_backend.adapters.qwen3_5 import text
@@ -317,9 +329,15 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
 
     cache = Cache()
     valid_updates = []
-    stable_output = torch.empty((1, 320, 4), dtype=torch.float16)
+    stable_output = torch.empty((1, bucket, 4), dtype=torch.float16)
     clone_events = []
+    resolve_calls = []
     original_clone = torch.Tensor.clone
+
+    def resolve(_handle, execution_len):
+        assert not graph_cache.capture_active
+        resolve_calls.append(execution_len)
+        return resolved_chunks[len(resolve_calls) - 1]
 
     def stable_forward(_handle, hidden, *_args):
         stable_output.copy_(hidden)
@@ -336,7 +354,7 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
     monkeypatch.setattr(
         torch.ops.rpu,
         "qwen3_5_resolve_prefill_chunk_size",
-        lambda _handle, execution_len: execution_len,
+        resolve,
         raising=False,
     )
     monkeypatch.setattr(
@@ -354,7 +372,7 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
     monkeypatch.setattr(
         torch.ops.rpu,
         "qwen3_5_get_resolved_chunk_size",
-        lambda _handle: 320,
+        lambda _handle: resolved_chunks[len(resolve_calls) - 1],
         raising=False,
     )
     monkeypatch.setattr(
@@ -367,9 +385,11 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
     monkeypatch.setattr(torch.Tensor, "clone", tracked_clone)
 
     outputs = []
-    for valid_rows, fill in ((299, 1.0), (300, 2.0), (299, 1.0)):
+    for valid_rows, chunk_size, fill in zip(
+        logical_lengths, resolved_chunks, (1.0, 2.0, 1.0)
+    ):
         cache.position = 0
-        hidden = torch.full((1, 320, 4), fill, dtype=torch.float16)
+        hidden = torch.full((1, bucket, 4), fill, dtype=torch.float16)
         outputs.append(
             text.run_qwen3_5_text(
                 model, hidden, cache, valid_input_len=valid_rows
@@ -380,25 +400,40 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
         assert model._rpu_last_execution_plan == {
             "stage": "prefill",
             "logical_len": valid_rows,
-            "execution_len": 320,
-            "bucket_len": 320,
-            "chunk_size": 320,
-            "padding_rows": 320 - valid_rows,
+            "execution_len": bucket,
+            "bucket_len": bucket,
+            "chunk_size": chunk_size,
+            "padding_rows": bucket - valid_rows,
             "position": 0,
         }
 
-    assert valid_updates == [299, 300, 299]
-    assert graph_cache.signatures[0] == graph_cache.signatures[1]
+    assert resolve_calls == [bucket] * 3
+    assert valid_updates == list(logical_lengths)
+    assert (graph_cache.signatures[0] == graph_cache.signatures[1]) == (
+        resolved_chunks[0] == resolved_chunks[1]
+    )
     assert graph_cache.signatures[1] == graph_cache.signatures[2]
     assert clone_events == [
-        (False, (1, 299, 4)),
-        (False, (1, 300, 4)),
-        (False, (1, 299, 4)),
+        (False, (1, length, 4)) for length in logical_lengths
     ]
     assert len({value.data_ptr() for value in outputs}) == 3
     assert torch.equal(outputs[0], torch.ones_like(outputs[0]))
     assert torch.equal(outputs[1], torch.full_like(outputs[1], 2.0))
     assert torch.equal(outputs[2], torch.ones_like(outputs[2]))
+
+    # A later capacity rejection must fail before entering an old Graph even
+    # when its logical length and bucket still match the preceding request.
+    def reject(_handle, _execution_len):
+        raise RuntimeError("no chunk satisfies SPM budget")
+
+    monkeypatch.setattr(torch.ops.rpu, "qwen3_5_resolve_prefill_chunk_size", reject)
+    cache.position = 0
+    with pytest.raises(RuntimeError, match="SPM budget"):
+        text.run_qwen3_5_text(
+            model, hidden, cache, valid_input_len=logical_lengths[-1]
+        )
+    assert len(graph_cache.signatures) == 3
+    assert cache.position == 0
 
 
 def test_bucketed_embedding_vision_prefill_build_then_replay_contract(

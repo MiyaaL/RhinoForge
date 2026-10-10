@@ -69,7 +69,7 @@ def test_prompt_rejects_out_of_profile_inputs() -> None:
             tuple(reversed(wall_preprocessing.DEFAULT_CAMERAS)),
             state_string="0",
         )
-    with pytest.raises(ValueError, match="horizon must be 32"):
+    with pytest.raises(ValueError, match="horizon must be 16 or 32"):
         wall_preprocessing.build_prompt(
             "task", state_string="0", action_horizon=31
         )

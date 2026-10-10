@@ -111,7 +111,8 @@ def test_wall_fp16_io_is_exact_and_set_weights_clears_mode():
         "void Qwen3_5Model::set_action_io_weights(",
         "int64_t Qwen3_5Model::resolve_prefill_chunk_size(",
     )
-    assert "action_dim == 26 && action_dim_pad == 64 && action_len == 32" in io_setter
+    assert "action_dim == 26 && action_dim_pad == 64 && (action_len == 16 || action_len == 32)" in io_setter
+    assert "Wall H16 requires a rows-capable source Action SDK" in io_setter
 
     action_step = _section(
         "at::Tensor Qwen3_5Model::forward_action_step(",
@@ -187,3 +188,50 @@ def test_wall_can_prereduce_gate_into_existing_ring_residual_epilogue():
     assert "else if (action_mode_ && !wall_action_mode_)" in attention
     assert 'addr(0, "residual2"), addr(0, "residual1")' in wall_mlp
     assert 'addr(0, "zero_resid"), addr(0, "residual1")' in wall_mlp
+
+
+def test_action_debug_taps_skip_uncaptured_cold_priming():
+    # The first action forward is an eager prime. Fenced debug DMA is legal
+    # only in the subsequent Graph, whose body writes all step/layer slots.
+    for stage in (
+        "action_input_debug_buf_",
+        "action_layer_debug_buf_",
+        "action_final_norm_debug_buf_",
+        "action_velocity_debug_buf_",
+        "action_state_debug_buf_",
+    ):
+        destination = f"{stage}.data_ptr<c10::Half>()"
+        assert CPP.count(destination) == 1
+        site = CPP.index(destination)
+        guard_start = CPP.rfind("if (", 0, site)
+        body_start = CPP.index("{", guard_start)
+        guard = CPP[guard_start:body_start]
+        body_prefix = CPP[body_start:site]
+        assert "get_debug_export()" in guard
+        assert "graph_dma::active()" in guard
+        assert "}" not in body_prefix
+        assert "rpu_launch_spm_copy_ddr_dma_fenced(" in body_prefix
+
+    # Keep the shared helper fail-closed for other accidental eager callers.
+    memcpy = (ROOT / "src/ops/rpu_memcpy.cpp").read_text(encoding="utf-8")
+    fenced = memcpy.split("void rpu_launch_spm_copy_ddr_dma_fenced(", 1)[1]
+    fenced = fenced.split("void rpu_launch_spm_copy_ddr_dma_mutable(", 1)[0]
+    assert "TORCH_CHECK(graph_dma::active()" in fenced
+
+
+def test_residual_scale_is_fixed_before_graphs_and_part_of_layout_identity():
+    setter = _section(
+        "void Qwen3_5Model::set_wall_action_residual_scale(",
+        "int64_t Qwen3_5Model::resolve_prefill_chunk_size(",
+    )
+    assert "get_last_resolved_chunk_size() == 0" in setter
+    assert "action_len_ == 32 && scale == 4.0" in setter
+    assert "action_len_ == 16 && scale == 256.0" in setter
+    assert "RPU_OPS_HAS_ACTION_NORMALIZATION_SCALE" in setter
+    assert "invalidate_model_state()" in setter
+    layout = _section(
+        "int64_t Qwen3_5Model::subclass_layout_hash() const",
+        "ModelStaticConfig Qwen3_5Model::static_config(",
+    )
+    assert "action_residual_scale_ != 4.0" in layout
+    assert "detail::layout_mix(hash, static_cast<int64_t>(action_residual_scale_))" in layout

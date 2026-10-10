@@ -104,6 +104,9 @@ public:
     void set_prefill_rope(const at::Tensor& cos, const at::Tensor& sin);
     // Called OUTSIDE capture; mask DDR slots remain alive across all six buckets.
     void set_wall_action_prefix_bucket(int64_t prefix_len, int64_t bucket_len);
+    void enable_wall_action_rtc();
+    void set_wall_action_rtc_context(
+        int64_t prefix_len, int64_t bucket_len, int64_t delay);
 
     // Route B: the REAL (pre-pad) prefill length. The adapter pads input_ids up to a multiple of
     // 64 so every chunk.len is 64-aligned (full-attn SDPA + GDN chunk core both need that), then
@@ -127,6 +130,7 @@ public:
     // installs an all-full/no-GDN weight shell; full_layers is therefore an
     // explicit, deny-by-default execution contract rather than layer metadata.
     void enable_wall_action_mode(at::IntArrayRef full_layers);
+    void set_wall_action_residual_scale(double scale);
     void set_action_io_weights(
         const at::Tensor& input_w, const at::Tensor& input_b,
         const at::Tensor& output_w, const at::Tensor& output_b,
@@ -147,7 +151,8 @@ public:
         std::vector<at::Tensor>& v_caches,
         at::IntArrayRef prefix_lens,
         int64_t num_steps,
-        const at::Tensor& padding_velocity = at::Tensor());
+        const at::Tensor& padding_velocity = at::Tensor(),
+        const at::Tensor& rtc_prefix = at::Tensor(), int64_t rtc_delay = 0);
     int64_t resolve_prefill_chunk_size(int64_t execution_len);
 
 protected:
@@ -200,6 +205,7 @@ private:
         const at::Tensor& down_w, const ChunkInfo& chunk);
     void emit_action_input_projection();
     void emit_action_output_projection();
+    void pin_wall_rtc_prefix();
     // Fused Wall Action program helpers (wall_action_fusion_ only).
     uint32_t action_plane_addr(const char* name);
     uint64_t action_mod_row_ddr(int64_t row) const;
@@ -293,6 +299,11 @@ private:
     bool                       wall_action_mode_ = false;
     // Wall Action fused programs selected (process-cold, fixed at mode enable).
     bool                       wall_action_fusion_ = false;
+    bool                       wall_action_rtc_enabled_ = false;
+    int64_t                    wall_action_rtc_delay_ = 0;
+    at::Tensor                 wall_action_rtc_prefix_ref_;
+    at::Tensor                 wall_action_rtc_zero_;
+    uint64_t                   wall_action_rtc_prefix_live_base_ = 0;
     std::vector<at::Tensor>    action_qkvg_w_;
     // Model-owned 256-byte aligned copy of the modulation table. Fused
     // programs bake its row addresses at BUILD; it is refreshed outside
@@ -313,6 +324,12 @@ private:
     at::Tensor                 action_input_w_, action_input_b_;
     at::Tensor                 action_output_w_, action_output_b_;
     at::Tensor                 action_hidden_stage_, action_velocity_stage_;
+    // Opt-in Action diagnostics. Every step owns fixed DDR destinations so
+    // the separate debug Graph can replay without exporting an overwritten
+    // SPM view. Undefined on the ordinary inference path.
+    at::Tensor                 action_input_debug_buf_, action_layer_debug_buf_;
+    at::Tensor                 action_final_norm_debug_buf_;
+    at::Tensor                 action_velocity_debug_buf_, action_state_debug_buf_;
     at::Tensor                 action_input_ref_, action_keep_mask_ref_;
     at::Tensor                 action_output_ref_;
     at::Tensor                 action_padding_velocity_ref_;
@@ -329,9 +346,11 @@ private:
     bool                       action_loop_active_ = false;
     int64_t                    action_num_steps_ = 1;
     double                     eps_         = 1e-6;
-    // Wall stores the residual stream as x/4.  Ada/final RMSNorm therefore
-    // uses eps/16; Q/K RMSNorm deliberately continues to use eps_.
+    // Wall stores the residual stream as x/S (H32 S=4; H16 S=256). Ada/final
+    // RMSNorm keeps representable eps/16 and compensates mean/numerator by
+    // f=S/4. Q/K RMSNorm deliberately continues to use eps_.
     double                     action_residual_eps_ = 1e-6;
+    double                     action_residual_scale_ = 4.0;
     bool                       has_qk_norm_ = false;
     bool                       use_silu_    = true;
     SdpaKernelType             sdpa_kernel_ = SdpaKernelType::FLASH_ATTN_SPM;

@@ -23,6 +23,36 @@ release-matched operator asset is unavailable.
 
 ## Add or update knowledge
 
+For Wall checkpoint changes, read the effective pipeline configuration through
+`WallQwen35Profile` and retain exact hash/manifest admission. The admitted H32
+and H16 profiles differ in state bins, normalizer shape and RTC RoPE gap as well
+as horizon. Keep request segmentation, noise, positions, output normalization,
+native buffers and Graph signatures consistent with that horizon. H16 requires
+the rows- and normalization-scale-capable source SDK and optimized execution; reject missing capability
+before weight loading. Validate the public open-loop launcher with both
+checkpoints, and report per-chunk latency separately from actions per second.
+The new H16 checkpoint needs a 1/256 FP16 residual layout (legacy H32: 1/4).
+Keep its input projection, residual gates, RMSNorm scale and epsilon algebra
+consistent; preserve the legacy device programs when adding M16 dispatch.
+Before every board test, hold the cooperative lease and wait until no other
+process has `/dev/rpu` or `/dev/mem` open or mapped. Never terminate other
+users' processes. Keep device-program implementation and tuning rules in the
+separate operator source repository.
+Use the [local H16/H32 integration receipt](../docs/validation/wall_qwen35_h16_20261009.json)
+as bounded implementation evidence. Preserve its distinction between source
+parity, Graph lifecycle, request timing, and still-pending task-quality gates.
+
+For the [Wall WRC service](../docs/wall_qwen35_server.md), preserve the legacy
+observation anchor and current-sensor relative geometry while keeping H32,
+ten flow steps, x2_normal, and RTC delay <=8. Reject H16 before loading weights
+because its action horizon does not match the H32 wire response. RTC changes time conditions,
+attention visibility, every-step pinning, and velocity together. Include delay
+in Graph identity and refresh prefix contents through mutable DMA; D0 keeps
+the original loop. Require matching native RTC ABI and cold fusion controls
+before weight loading. Process readiness means installation, not Graph warmup
+or task-quality approval. Validate numerical parity and BUILD/REPLAY on the
+board before changing the checkpoint's model-support status.
+
 For Wall language conv/GDR fusion, follow the
 [two-program contract](../docs/qwen35_linear_fusion.md). Preserve the original
 FP16 chain as a comparator and test state/carry as well as outputs. Distinguish
@@ -37,8 +67,9 @@ record standalone Launch-batch results separately from Graph BUILD/REPLAY and
 model quality. [Source-library boundary](concepts/launch-runtime.md).
 For the Wall open-loop shell runner, use only `RPU_SOURCE_OPS=0/1` (default
 `1`): enable source kernels for Vision, Language Prefill and Action together,
-including Action Prefix, or use reference kernels throughout. Embedding stays
-reference. Source Action runs the fused gate/up, q/k/v/gate and down/o
+including Action Prefix, or use reference kernels throughout. Packed source
+Vision gathers embeddings in its Graph; Vision fusion uses eight cores for
+64-row prefix buckets. Source Action runs the fused gate/up, q/k/v/gate and down/o
 programs by default; compare against `RPU_QWEN35_ACTION_FUSION=0` in a fresh
 process with the same inputs and noise, and require bit-identical actions plus
 one BUILD followed by stable REPLAY. Source Vision likewise runs its fused
@@ -184,12 +215,16 @@ Wall's three Graph labels use the common `rpu_wall_qwen35_` prefix with
 `vision`, `prefill` and `action` suffixes in both OPT modes. Labels are assigned
 before capture; generic Qwen3.5 naming and historical trace artifacts remain
 unchanged. Keep precision/step mode in execution metadata, not stage labels.
-Optimized Wall Prefill uses one outer chunk per64..384-row prefix bucket, not
-just one Graph segment. Its native cold override must retain kernel/SPM guards;
-the internal GDN64-row recurrence is unchanged. Validate maximum384-row SPM
+Optimized Wall Prefill prefers one outer chunk per 64..384-row prefix bucket.
+Keep the cold 384-row envelope with automatic native planning: co-resident
+Vision/Action storage can make 384 rows require two 192-row chunks in one Graph.
+Resolve bucket plans against the current SPM budget before selecting a Graph;
+include resolved chunk size and tail topology in its identity. Split chunks use
+existing reference M-RoPE/attention and, where required, reference KV insertion;
+source RMSNorm/GDR and the internal 64-row recurrence remain active. Validate maximum 384-row SPM
 with Vision/Action co-resident, consumed KV/recurrent/conv state parity and
 cross-bucket A/B/A before citing speedups. Generic and split-mode envelopes stay
-at128. Compare profiler-off warm Prefill and end-to-end timing separately from
+at 128. Compare profiler-off warm Prefill and end-to-end timing separately from
 BUILD/install, because one chunk also selects SPM-resident inter-layer I/O.
 
 For GDN padding fills, keep the grid equal to `ceil(actual_elements/2048)`;

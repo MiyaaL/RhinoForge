@@ -44,6 +44,7 @@ def test_action_helper_signatures_are_exact_and_have_no_kwargs_escape_hatch() ->
         ("expert", positional),
         ("max_seq_len", keyword),
         ("one_graph", keyword),
+        ("rtc_enabled", keyword),
     ]
     assert _parameter_contract(wall_action.run_wall_qwen35_action) == [
         ("expert", positional),
@@ -73,17 +74,17 @@ def test_runtime_does_not_silently_drop_exact_action_helper_arguments() -> None:
     assert compatibility_calls.isdisjoint({"load_action", "patch_action", "run"})
 
 
-def test_scale4_has_exactly_two_python_owners() -> None:
+def test_host_residual_scale_has_exactly_two_python_owners() -> None:
     modulation = inspect.getsource(wall_action._adaptive_modulation_cpu)
     decoder = inspect.getsource(wall_action.run_wall_qwen35_action)
     host_input = inspect.getsource(wall_action.wall_qwen35_host_action_input)
     host_velocity = inspect.getsource(wall_action.wall_qwen35_host_velocity)
     host_euler = inspect.getsource(wall_action.wall_qwen35_host_euler_step)
 
-    assert "gate / 4.0" in modulation
-    assert "hidden_cpu / 4.0" in decoder
-    assert ACTION_SOURCE.count("gate / 4.0") == 1
-    assert ACTION_SOURCE.count("hidden_cpu / 4.0") == 1
+    assert "gate / expert.profile.fp16_residual_scale" in modulation
+    assert "hidden_cpu / expert.profile.fp16_residual_scale" in decoder
+    assert ACTION_SOURCE.count("gate / expert.profile.fp16_residual_scale") == 1
+    assert ACTION_SOURCE.count("hidden_cpu / expert.profile.fp16_residual_scale") == 1
     for unscaled in (host_input, host_velocity, host_euler):
         assert "/ 4.0" not in unscaled
     assert "qwen3_5_enable_wall_action_mode(handle, list(_FULL_LAYERS))" in ACTION_SOURCE
@@ -94,7 +95,8 @@ def test_action_fast_replay_signature_keeps_exact_real_prefix() -> None:
     install = inspect.getsource(wall_action.patch_wall_qwen35_action_for_rpu)
     decoder = inspect.getsource(wall_action.run_wall_qwen35_action)
 
-    assert 'max_entries=6 if one_graph else 1, require_single_segment=True' in install
+    assert 'max_entries=(54 if rtc_enabled else 6) if one_graph else 1' in install
+    assert 'require_single_segment=True' in install
     assert "ACTION_HIDDEN_SIZE, prefix_len" in decoder
     assert "_select_prefill_bucket" not in decoder
     assert "state.action_graph_cache.clear()" in decoder
@@ -132,7 +134,7 @@ def _processor_with_w1(weight: torch.Tensor) -> wall_action.WallActionProcessor:
 def test_host_action_input_is_raw_fp32_before_decoder_scale() -> None:
     weight = torch.zeros((1024, 52), dtype=torch.float32)
     weight[0].fill_(1.0)
-    expert = SimpleNamespace(action_processor=_processor_with_w1(weight))
+    expert = SimpleNamespace(action_processor=_processor_with_w1(weight), action_horizon=32)
     action = torch.ones((1, 32, 26), dtype=torch.float32)
     dof_mask = torch.tensor([1] * 20 + [0] * 6, dtype=torch.float32)
 
@@ -161,7 +163,8 @@ def test_adaptive_rows_pack_scale_shift_and_gate_over_four_once(
         bias=bias,
     )
     expert = SimpleNamespace(
-        _wall_ada_rows=(projection,) * wall_action._MODULATION_ROWS
+        _wall_ada_rows=(projection,) * wall_action._MODULATION_ROWS,
+        profile=wall_action.LEGACY_PROFILE,
     )
 
     def fake_linear(value, _weight, projected_bias):

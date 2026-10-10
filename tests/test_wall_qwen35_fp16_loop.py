@@ -135,6 +135,6 @@ def test_sdk_budget_guard_rejects_before_install(monkeypatch):
 def test_direct_runtime_checks_native_before_processor_or_model_loading():
     from rpu_backend.adapters.wall_qwen35.runtime import WallQwen35Runtime
     source = inspect.getsource(WallQwen35Runtime.install)
-    assert source.index("require_wall_fp16_loop_runtime()") < source.index("_load_processor(")
+    assert source.index("require_wall_fp16_loop_runtime(self.action_horizon)") < source.index("_load_processor(")
     patch = inspect.getsource(wall.patch_wall_qwen35_action_for_rpu)
     assert patch.index("io_weights = _wall_fp16_io_weights") < patch.index("install_qwen3_5_text_for_rpu(")

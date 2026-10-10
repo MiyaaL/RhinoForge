@@ -412,6 +412,9 @@ def load_cpp_extension(
             if not name.startswith("_") or name in {
                 "_source_vision_enabled",
                 "_source_action_enabled",
+                "_source_action_fusion_enabled",
+                "_source_action_rows_available",
+                "_source_action_normalization_scale_available",
                 "_source_action_prefix_enabled",
                 "_source_embedding_enabled",
                 "_source_causal_cache_enabled",

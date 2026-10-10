@@ -53,7 +53,7 @@ def _finite_vector(value: Any, *, name: str, binary: bool = False) -> torch.Tens
     return tensor
 
 
-def _finite_initial_noise(value: Any) -> torch.Tensor:
+def _finite_initial_noise(value: Any, action_horizon: int = _ACTION_HORIZON) -> torch.Tensor:
     try:
         tensor = (value if isinstance(value, torch.Tensor) and value.dtype == torch.float32
                   else torch.as_tensor(value, dtype=torch.float32))
@@ -63,12 +63,12 @@ def _finite_initial_noise(value: Any) -> torch.Tensor:
         ) from exc
     if tensor.device.type != "cpu":
         raise ValueError("WallQwen35Policy initial_noise must be on CPU")
-    if tuple(tensor.shape) == (_ACTION_HORIZON, _ACTION_DIM):
+    if tuple(tensor.shape) == (action_horizon, _ACTION_DIM):
         tensor = tensor.unsqueeze(0)
-    if tuple(tensor.shape) != (1, _ACTION_HORIZON, _ACTION_DIM):
+    if tuple(tensor.shape) != (1, action_horizon, _ACTION_DIM):
         raise ValueError(
-            "WallQwen35Policy initial_noise must have shape [32,26] or "
-            f"[1,32,26], got {tuple(tensor.shape)}"
+            f"WallQwen35Policy initial_noise must have shape [{action_horizon},26] or "
+            f"[1,{action_horizon},26], got {tuple(tensor.shape)}"
         )
     array = (tensor.detach().resolve_neg().numpy() if tensor.requires_grad or tensor.is_neg() else tensor.numpy())
     if not bool(np.isfinite(array).all()):
@@ -99,7 +99,7 @@ def _camera_mapping(images: Mapping[str, Any]) -> dict[str, Any]:
 class WallQwen35ActionOutput:
     """One physical-unit action chunk returned on CPU.
 
-    ``actions`` is contiguous FP32 with shape ``[1, 32, 26]``.  It has already
+    ``actions`` is contiguous FP32 with shape ``[1, action_horizon, 26]``.  It has already
     been de-normalized with the checkpoint's selected dataset statistics.
     """
 
@@ -128,8 +128,9 @@ class WallQwen35Policy:
         camera_names: Sequence[str] = _CAMERA_NAMES,
         max_seq_len: int = _MAX_SEQ_LEN,
         allow_numeric_blocked_vision: bool = False,
+        rtc_enabled: bool = False,
     ) -> "WallQwen35Policy":
-        """Validate and bind the one admitted checkpoint without loading weights."""
+        """Validate and bind an admitted checkpoint without loading weights."""
         if not isinstance(dataset_key, str) or dataset_key not in _DATASET_KEYS:
             raise ValueError(
                 "WallQwen35Policy initial profile requires dataset_key='x2_normal'"
@@ -160,6 +161,10 @@ class WallQwen35Policy:
             )
         from rpu_backend.adapters.wall_qwen35.execution import resolve_wall_qwen35_opt
         opt = resolve_wall_qwen35_opt()
+        if type(rtc_enabled) is not bool:
+            raise ValueError("rtc_enabled must be bool")
+        if rtc_enabled and not opt:
+            raise ValueError("RTC requires WALL_QWEN35_OPT=1")
 
         checkpoint_path = Path(checkpoint).expanduser().resolve()
         from rpu_backend.adapters.wall_qwen35.checkpoint import (
@@ -167,6 +172,8 @@ class WallQwen35Policy:
         )
 
         profile = preflight_wall_qwen35_checkpoint(checkpoint_path)
+        if getattr(profile, "profile", None) is not None and profile.profile.action_horizon == 16 and not opt:
+            raise ValueError("Wall horizon 16 requires WALL_QWEN35_OPT=1")
         instance = cls.__new__(cls)
         instance._checkpoint = checkpoint_path
         instance._profile = profile
@@ -176,6 +183,7 @@ class WallQwen35Policy:
         instance._max_seq_len = _MAX_SEQ_LEN
         instance._allow_numeric_blocked_vision = allow_numeric_blocked_vision
         instance._wall_qwen35_opt = opt
+        instance._rtc_enabled = rtc_enabled
         instance._runtime = None
         instance._install_started = False
         instance._closed = False
@@ -191,7 +199,12 @@ class WallQwen35Policy:
 
     @property
     def action_horizon(self) -> int:
-        return _ACTION_HORIZON
+        return self.checkpoint_profile.action_horizon
+
+    @property
+    def checkpoint_profile(self):
+        from rpu_backend.adapters.wall_qwen35.profile import LEGACY_PROFILE
+        return getattr(self._profile, "profile", LEGACY_PROFILE)
 
     @property
     def robot_id(self) -> str:
@@ -218,8 +231,16 @@ class WallQwen35Policy:
 
         from rpu_backend.adapters.wall_qwen35.execution import configure_wall_qwen35_execution
         from rpu_backend.adapters.wall_qwen35.action import require_wall_fp16_loop_runtime
-        configure_wall_qwen35_execution(self._wall_qwen35_opt)
-        require_wall_fp16_loop_runtime()
+        configure_wall_qwen35_execution(
+            self._wall_qwen35_opt,
+            **({"rtc_enabled": True} if self._rtc_enabled else {}),
+        )
+        require_wall_fp16_loop_runtime(self.action_horizon)
+        rtc_options = {}
+        if self._rtc_enabled:
+            from rpu_backend.adapters.wall_qwen35.action import require_wall_rtc_runtime
+            require_wall_rtc_runtime()
+            rtc_options["rtc_enabled"] = True
         self._install_started = True
         from rpu_backend.adapters.wall_qwen35.runtime import WallQwen35Runtime
 
@@ -232,6 +253,7 @@ class WallQwen35Policy:
             max_seq_len=self._max_seq_len,
             allow_numeric_blocked_vision=True,
             wall_qwen35_opt=self._wall_qwen35_opt,
+            **rtc_options,
         )
         self._runtime = runtime.to("rpu")
         return self
@@ -246,6 +268,8 @@ class WallQwen35Policy:
         dof_mask: Any | None = None,
         noise_seed: int | None = None,
         initial_noise: Any | None = None,
+        rtc_prefix_actions: Any | None = None,
+        inference_delay: int = 0,
     ) -> WallQwen35ActionOutput:
         if self._runtime is None or self._closed:
             raise RuntimeError(
@@ -278,7 +302,7 @@ class WallQwen35Policy:
                 "WallQwen35Policy accepts either noise_seed or initial_noise, not both"
             )
         explicit_noise = (
-            None if initial_noise is None else _finite_initial_noise(initial_noise)
+            None if initial_noise is None else _finite_initial_noise(initial_noise, self.action_horizon)
         )
         resolved_noise_seed = (
             0 if initial_noise is None and noise_seed is None else noise_seed
@@ -287,6 +311,13 @@ class WallQwen35Policy:
             raise ValueError(
                 "WallQwen35Policy instruction must be a string or task/detail mapping"
             )
+        from rpu_backend.adapters.wall_qwen35.rtc import validate_rtc_prefix
+        rtc_prefix, delay = validate_rtc_prefix(
+            rtc_prefix_actions, inference_delay, enabled=self._rtc_enabled, action_horizon=self.action_horizon,
+            max_delay=self.checkpoint_profile.rtc_max_delay,
+        )
+        rtc_options = ({"rtc_prefix_actions": rtc_prefix, "inference_delay": delay}
+                       if delay else {})
 
         result = self._runtime.predict_action_chunk(
             images=ordered_images,
@@ -300,6 +331,7 @@ class WallQwen35Policy:
                 else int(resolved_noise_seed)
             ),
             initial_noise=explicit_noise,
+            **rtc_options,
         )
         if isinstance(result, WallQwen35ActionOutput):
             output = result
@@ -308,7 +340,7 @@ class WallQwen35Policy:
         else:
             output = WallQwen35ActionOutput(actions=result)
         actions = output.actions.detach().to(device="cpu", dtype=torch.float32)
-        if tuple(actions.shape) != (1, _ACTION_HORIZON, _ACTION_DIM):
+        if tuple(actions.shape) != (1, self.action_horizon, _ACTION_DIM):
             raise RuntimeError(
                 "Wall Qwen3.5 runtime returned an invalid action shape: "
                 f"{tuple(actions.shape)}"

@@ -1268,7 +1268,11 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
             st.padding_rows,
             st.exact_chunk_size,
         )
-        if st.prefill_plan_key == plan_key:
+        # Bucketed policies share SPM with other subsystems. Their persistent
+        # allocations can change between calls even for the same logical
+        # length, so resolve against the current budget before selecting a
+        # retained Graph. The resolved chunk size is included in its signature.
+        if prefill_bucket is None and st.prefill_plan_key == plan_key:
             pad_len, planned_chunk_size = st.prefill_plan
         elif prefill_bucket is not None:
             pad_len, planned_chunk_size = _plan_prefill_bucket(

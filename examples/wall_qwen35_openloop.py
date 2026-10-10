@@ -2,7 +2,7 @@
 """Run the exact Wall Qwen3.5 checkpoint on one recorded open-loop episode.
 
 The runner follows the checkpoint-matched Harrix data, prompt, segmentation,
-and action-decoding contract: annotated events are split into 32-step chunks
+and action-decoding contract: annotated events follow the checkpoint's action horizon
 without crossing event boundaries, one RGB frame per camera is sampled at each
 chunk start, and the physical relative 26D policy output is decoded to an
 absolute dual-arm 14D trajectory for comparison with the recorded master arms.
@@ -377,8 +377,9 @@ def _flow_noise_schedule(
     *,
     request_count: int,
     base_seed: int,
+    action_horizon: int = ACTION_HORIZON,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    expected = (request_count, ACTION_HORIZON, 26)
+    expected = (request_count, action_horizon, 26)
     if path is None:
         chunks = []
         for request_index in range(request_count):
@@ -387,7 +388,7 @@ def _flow_noise_schedule(
             )
             chunks.append(
                 torch.randn(
-                    (ACTION_HORIZON, 26),
+                    (action_horizon, 26),
                     generator=generator,
                     dtype=torch.float32,
                 ).numpy()
@@ -1299,6 +1300,7 @@ def _parse_episode(
     *,
     instruction_source: str,
     max_requests: int,
+    action_horizon: int | None = None,
 ) -> dict[str, Any]:
     episode = dataset_dir.name
     trajectory_path = dataset_dir / f"{episode}.json"
@@ -1317,8 +1319,11 @@ def _parse_episode(
     if config.get("model_type") != "qwen3_5":
         raise ValueError(f"checkpoint model_type must be qwen3_5, got {config.get('model_type')!r}")
     task = config.get("task") or {}
-    if int(task.get("action_horizon_flow") or 0) != ACTION_HORIZON:
-        raise ValueError("checkpoint action_horizon_flow must be 32")
+    configured_horizon = int(task.get("action_horizon_flow") or 0)
+    if action_horizon is None:
+        action_horizon = configured_horizon
+    if action_horizon not in (16, 32) or configured_horizon != action_horizon:
+        raise ValueError("checkpoint action_horizon_flow must match the admitted horizon (16 or 32)")
     if task.get("agent_pos_config") != EXPECTED_AGENT_POS_CONFIG:
         raise ValueError(
             "checkpoint agent_pos_config does not match the admitted Wall 26D layout"
@@ -1380,7 +1385,7 @@ def _parse_episode(
         start = int(event["start"])
         segment_index = 0
         while start < int(event["stop"]):
-            stop = min(start + ACTION_HORIZON, int(event["stop"]))
+            stop = min(start + action_horizon, int(event["stop"]))
             segments.append(
                 {
                     "event_idx": event_index,
@@ -1429,6 +1434,7 @@ def _parse_episode(
     }
     return {
         "episode": episode,
+        "action_horizon": action_horizon,
         "trajectory": trajectory,
         "trajectory_path": trajectory_path,
         "instruction_path": instruction_path,
@@ -1467,7 +1473,9 @@ def _host_prefix_preflight(
         MAX_ACTION_PREFIX_LENGTH,
         prepare_wall_qwen35_input,
     )
+    from rpu_backend.adapters.wall_qwen35.profile import read_wall_qwen35_profile
 
+    profile = read_wall_qwen35_profile(checkpoint)
     normalizer = torch.load(
         checkpoint / "normalizer_propri.pth",
         map_location="cpu",
@@ -1511,9 +1519,11 @@ def _host_prefix_preflight(
                 agent_pos_mask=MASK26,
                 dof_mask=MASK26,
                 pixel_dtype=torch.float16,
+                profile=profile,
             )
             action_positions = _canonical_action_positions(
-                prepared.action_position_ids, prepared.prefix_length
+                prepared.action_position_ids, prepared.prefix_length,
+                action_horizon=profile.action_horizon,
             )
             results.append(
                 {
@@ -1789,8 +1799,10 @@ def _retained_replay_admission(
     }
 
 
-def _profile_output_parity(warm: Any, measured: Any) -> dict[str, Any]:
-    expected_shape = (1, ACTION_HORIZON, 26)
+def _profile_output_parity(
+    warm: Any, measured: Any, *, action_horizon: int = ACTION_HORIZON,
+) -> dict[str, Any]:
+    expected_shape = (1, action_horizon, 26)
     warm_actions = warm.actions.detach().to(device="cpu", dtype=torch.float32)
     measured_actions = measured.actions.detach().to(
         device="cpu", dtype=torch.float32
@@ -1900,7 +1912,9 @@ def _ready_replay_admission(
         before.get("vision"), after.get("vision"),
         expected_replays=extra.get("vision_graph_calls", 1),
     )
-    parity = _profile_output_parity(warm, measured)
+    parity = _profile_output_parity(
+        warm, measured, action_horizon=int(extra.get("action_horizon", ACTION_HORIZON)),
+    )
     base_before = before.get("base_prefill")
     base_after = after.get("base_prefill")
     if (
@@ -2042,15 +2056,16 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset-key", choices=("x2_normal",), default="x2_normal")
     parser.add_argument("--robot-id", default="10070")
     parser.add_argument("--instruction-source", default="distribute")
-    parser.add_argument("--inference-steps", type=int, choices=(10,), default=10)
+    parser.add_argument("--inference-steps", type=int, default=None,
+                        help="Euler steps (default: checkpoint; overrides must match its profile)")
     parser.add_argument("--max-requests", "--max-events", dest="max_requests", type=int, default=0)
     parser.add_argument("--noise-seed", type=int, default=SEED_DEFAULT)
     parser.add_argument(
         "--flow-noise",
         type=Path,
         help=(
-            "common FP32 .npy noise with shape [requests,32,26] (or "
-            "[requests,1,32,26]); bypasses --noise-seed"
+            "common FP32 .npy noise with shape [requests,horizon,26] (or "
+            "[requests,1,horizon,26]); bypasses --noise-seed"
         ),
     )
     parser.add_argument(
@@ -2132,11 +2147,20 @@ def main() -> int:
         robot_id=args.robot_id,
         allow_numeric_blocked_vision=args.allow_numeric_blocked_vision,
     )
+    profile = policy.checkpoint_profile
+    action_horizon = profile.action_horizon
+    if args.inference_steps is None:
+        args.inference_steps = profile.inference_steps
+    elif args.inference_steps != profile.inference_steps:
+        raise SystemExit(
+            f"--inference-steps must match checkpoint profile: {profile.inference_steps}"
+        )
     parsed = _parse_episode(
         dataset_dir,
         checkpoint,
         instruction_source=args.instruction_source,
         max_requests=args.max_requests,
+        action_horizon=action_horizon,
     )
     prefix_preflight, request_input_receipts = _host_prefix_preflight(
         checkpoint, parsed, dataset_key=args.dataset_key, robot_id=args.robot_id
@@ -2152,6 +2176,7 @@ def main() -> int:
             args.flow_noise,
             request_count=len(parsed["segments"]),
             base_seed=int(args.noise_seed),
+            action_horizon=action_horizon,
         )
     except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
@@ -2206,7 +2231,8 @@ def main() -> int:
         "robot_id": args.robot_id,
         "instruction_source": args.instruction_source,
         "base_instruction": parsed["base_instruction"],
-        "action_horizon": ACTION_HORIZON,
+        "action_horizon": action_horizon,
+        "checkpoint_profile": profile.name,
         "num_inference_steps": args.inference_steps,
         "action_dim": 26,
         "noise_seed_base": (
@@ -2223,7 +2249,8 @@ def main() -> int:
         "image_resize": {
             "algorithm": "dataset_v2_smart_resize",
             "resample": "PIL BICUBIC",
-            "target_long_edge": 224,
+            "target_long_edge": profile.image_targets[0],
+            "camera_target_long_edges": dict(zip(CAMERA_FILES, profile.image_targets)),
             "image_factor": 32,
             "min_pixels": 4096,
             "max_pixels": 16777216,
@@ -2235,10 +2262,10 @@ def main() -> int:
         "dof_mask": MASK26.tolist(),
         "controlled_evaluation": True,
         "wall_qwen35_opt": opt,
-        "graph_plan": [1, 1, 1] if opt else [3, 3, 10],
+        "graph_plan": [1, 1, 1] if opt else [3, 3, profile.inference_steps],
         "action_execution": {
             "mode": action_mode,
-            "steps_per_graph": 10 if opt else 1,
+            "steps_per_graph": profile.inference_steps if opt else 1,
             "require_single_segment": True,
             "time_ada_precompute": "cpu_fp32_then_fp16",
         },
@@ -2391,7 +2418,7 @@ def main() -> int:
                 )
                 request_seconds = time.perf_counter() - request_started
             relative = output.actions.numpy()[0].astype(np.float32, copy=True)
-            if relative.shape != (ACTION_HORIZON, 26) or not np.isfinite(relative).all():
+            if relative.shape != (action_horizon, 26) or not np.isfinite(relative).all():
                 raise RuntimeError(f"invalid relative action shape/content: {relative.shape}")
             expected_prefix = prefix_preflight[request_index]["prefix_length"]
             if output.prefix_length != expected_prefix:
@@ -2550,7 +2577,7 @@ def main() -> int:
         "prediction_space": (
             "absolute dual-arm [L_xyz,L_rpy,L_gripper,R_xyz,R_rpy,R_gripper]"
         ),
-        "raw_policy_output": "physical relative [requests,32,26]",
+        "raw_policy_output": f"physical relative [requests,{action_horizon},26]",
         "ground_truth_source": "recorded master arm fields at the same frame index",
         "plot": plot,
         "final_graph": segment_results[-1]["graph"],

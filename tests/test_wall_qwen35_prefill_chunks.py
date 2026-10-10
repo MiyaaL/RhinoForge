@@ -26,11 +26,11 @@ def test_optimized_prefill_replaces_generic_admission(monkeypatch):
     assert calls == [
         ("qwen3_5_set_chunk_size_cap", (42, 0)),
         ("qwen3_5_set_chunk_envelope", (42, maximum, maximum)),
-        ("qwen3_5_set_prefill_chunk_size", (42, maximum)),
+        ("qwen3_5_set_prefill_chunk_size", (42, 0)),
     ]
 
 
-def test_native_admission_failure_is_not_silently_split(monkeypatch):
+def test_native_cold_admission_failure_is_propagated(monkeypatch):
     monkeypatch.setattr(torch.ops.rpu, "qwen3_5_set_chunk_size_cap",
                         lambda *args: None, raising=False)
     def reject(*args):

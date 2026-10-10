@@ -63,11 +63,33 @@ inline std::uint64_t ddr(const at::Tensor& tensor, const char* role) {
     return address;
 }
 
+template <typename Args>
+inline Args with_rows(Args args, std::uint32_t rows) {
+    TORCH_CHECK(rows == 16 || rows == 32, "Wall Action rows must be 16 or 32");
+#ifdef RPU_OPS_HAS_ACTION_ROWS
+    args.rows = rows;
+#else
+    TORCH_CHECK(rows == 32, "Wall Action M16 requires a rows-capable rpu_ops SDK");
+#endif
+    return args;
+}
+
+template <typename Args>
+inline Args with_normalization_scale(Args args, float scale) {
+#ifdef RPU_OPS_HAS_ACTION_NORMALIZATION_SCALE
+    args.normalization_scale = scale;
+#else
+    TORCH_CHECK(scale == 1.0f,
+                "Wall Action residual scaling requires a range-capable rpu_ops SDK");
+#endif
+    return args;
+}
+
 inline void linear(std::uint32_t input, const at::Tensor& weight,
                    std::uint32_t output, std::int64_t m, std::int64_t n,
                    std::int64_t k, int partition, int cores,
                    std::uint32_t bias, bool scale_input_projection = false) {
-    TORCH_CHECK(m == 32, "Wall Action source GEMM requires M=32");
+    TORCH_CHECK(m == 16 || m == 32, "Wall Action source GEMM requires M=16 or M=32");
     abi::ActionGemmKind kind;
     if (partition == 1 && cores == 8 && n == 2048 && k == 1024 && bias == 0) {
         kind = abi::ActionGemmKind::ColumnParallel;
@@ -86,52 +108,52 @@ inline void linear(std::uint32_t input, const at::Tensor& weight,
         TORCH_CHECK(false, "unsupported Wall Action source GEMM M/N/K/partition/cores: ",
                     m, "/", n, "/", k, "/", partition, "/", cores);
     }
-    launch(abi::action_gemm({kind, offset(output), offset(input),
+    launch(abi::action_gemm(with_rows(abi::ActionGemmArgs{kind, offset(output), offset(input),
                              ddr(weight, "Wall Action GEMM weight"),
-                             bias == 0 ? 0U : offset(bias)}));
+                             bias == 0 ? 0U : offset(bias)}, static_cast<std::uint32_t>(m))));
 }
 
 inline void adaptive_rmsnorm(std::uint32_t input, std::uint32_t output,
-                             std::uint32_t modulation, float epsilon) {
-    launch(abi::action_adaptive_rmsnorm(
-        {offset(output), offset(input), offset(modulation), epsilon}));
+                             std::uint32_t modulation, float epsilon,
+                             std::uint32_t rows = 32, float normalization_scale = 1.0f) {
+    launch(abi::action_adaptive_rmsnorm(with_normalization_scale(with_rows(
+        abi::ActionAdaptiveRmsnormArgs{offset(output), offset(input), offset(modulation), epsilon},
+        rows), normalization_scale)));
 }
 
 inline void residual_gate(std::uint32_t branch, std::uint32_t residual,
-                          std::uint32_t gate, std::uint32_t output) {
-    launch(abi::action_residual_gate(
-        {offset(output), offset(branch), offset(residual), offset(gate)}));
+                          std::uint32_t gate, std::uint32_t output, std::uint32_t rows = 32) {
+    launch(abi::action_residual_gate(with_rows(abi::ActionResidualGateArgs{offset(output), offset(branch), offset(residual), offset(gate)}, rows)));
 }
 
 inline void silu_mul(std::uint32_t gate, std::uint32_t up,
-                     std::uint32_t output) {
+                     std::uint32_t output, std::uint32_t rows = 32) {
     launch(abi::silu_mul(
-        {offset(output), offset(gate), offset(up), 32U * 256U, 8}));
+        {offset(output), offset(gate), offset(up), rows * 256U, 8}));
 }
 
-inline void reduce(std::uint32_t input, std::uint32_t output) {
+inline void reduce(std::uint32_t input, std::uint32_t output, std::uint32_t rows = 32) {
     launch(abi::all_reduce_residual(
-        {offset(output), offset(input), 0, 32, 0, 1024, false}));
+        {offset(output), offset(input), 0, rows, 0, 1024, false}));
 }
 
 inline void qk_rmsnorm_mrope(std::uint32_t input, std::uint32_t output,
                              std::uint32_t weight, const at::Tensor& cosine,
                              const at::Tensor& sine, std::uint32_t position,
-                             float epsilon) {
+                             float epsilon, std::uint32_t rows = 32) {
     TORCH_CHECK(cosine.dim() == 2 && cosine.size(1) == 32 &&
                     cosine.sizes() == sine.sizes(),
                 "Wall Action source M-RoPE tables must match [rows,32]");
-    launch(abi::action_qk_rmsnorm_mrope(
-        {offset(output), offset(input), offset(weight),
+    launch(abi::action_qk_rmsnorm_mrope(with_rows(abi::ActionQkRmsnormMropeArgs{offset(output), offset(input), offset(weight),
          ddr(cosine, "Wall Action M-RoPE cosine"),
          ddr(sine, "Wall Action M-RoPE sine"),
-         static_cast<std::uint32_t>(cosine.size(0)), position, epsilon}));
+         static_cast<std::uint32_t>(cosine.size(0)), position, epsilon}, rows)));
 }
 
 inline void cache_insert(std::uint32_t input, const at::Tensor& cache,
-                         std::uint32_t position, bool value) {
+                         std::uint32_t position, bool value, std::uint32_t rows = 32) {
     launch(abi::causal_cache_insert(
-        {offset(input), 32, position,
+        {offset(input), rows, position,
          ddr(cache, value ? "Wall Action value cache"
                           : "Wall Action key cache"), value}));
 }
@@ -139,25 +161,22 @@ inline void cache_insert(std::uint32_t input, const at::Tensor& cache,
 inline void masked_sdpa(std::uint32_t query, std::uint32_t output,
                         std::uint32_t mask, const at::Tensor& key_cache,
                         const at::Tensor& value_cache,
-                        std::uint32_t kv_length) {
-    launch(abi::action_masked_sdpa(
-        {offset(output), offset(query), offset(mask),
+                        std::uint32_t kv_length, std::uint32_t rows = 32) {
+    launch(abi::action_masked_sdpa(with_rows(abi::ActionMaskedSdpaArgs{offset(output), offset(query), offset(mask),
          ddr(key_cache, "Wall Action key cache"),
-         ddr(value_cache, "Wall Action value cache"), kv_length}));
+         ddr(value_cache, "Wall Action value cache"), kv_length}, rows)));
 }
 
 inline void sigmoid_mul(std::uint32_t gate, std::uint32_t value,
-                        std::uint32_t output) {
-    launch(abi::action_sigmoid_mul(
-        {offset(output), offset(gate), offset(value)}));
+                        std::uint32_t output, std::uint32_t rows = 32) {
+    launch(abi::action_sigmoid_mul(with_rows(abi::ActionSigmoidMulArgs{offset(output), offset(gate), offset(value)}, rows)));
 }
 
 inline void euler_update(std::uint32_t action, std::uint32_t velocity,
                          std::uint32_t keep_mask,
-                         std::uint32_t padding_velocity, float delta_t) {
-    launch(abi::action_euler_update(
-        {offset(action), offset(velocity), offset(keep_mask),
-         offset(padding_velocity), delta_t}));
+                         std::uint32_t padding_velocity, float delta_t, std::uint32_t rows = 32) {
+    launch(abi::action_euler_update(with_rows(abi::ActionEulerUpdateArgs{offset(action), offset(velocity), offset(keep_mask),
+         offset(padding_velocity), delta_t}, rows)));
 }
 #endif
 
@@ -182,26 +201,24 @@ inline void launch_fusion(const fusion::Plan& plan) {
 
 // output = silu(input x gate_w^T) * (input x up_w^T).
 inline void gate_up_silu(std::uint32_t input, const at::Tensor& gate_w,
-                         const at::Tensor& up_w, std::uint32_t output) {
-    launch_fusion(fusion::gate_up_silu(
-        {offset(input), offset(output), ddr(gate_w, "Wall Action gate weight"),
-         ddr(up_w, "Wall Action up weight")}));
+                         const at::Tensor& up_w, std::uint32_t output, std::uint32_t rows = 32) {
+    launch_fusion(fusion::gate_up_silu(with_rows(fusion::GateUpSiluArgs{offset(input), offset(output), ddr(gate_w, "Wall Action gate weight"),
+         ddr(up_w, "Wall Action up weight")}, rows)));
 }
 
 // planes = [q|k|v|gate] projections of input; q/k get QK RMSNorm + M-RoPE.
 inline void qkv_rope(std::uint32_t input, const at::Tensor& qkvg_w,
                      std::uint32_t planes, std::uint32_t qk_norm_w,
                      const at::Tensor& cosine, const at::Tensor& sine,
-                     std::uint32_t position, float epsilon) {
+                     std::uint32_t position, float epsilon, std::uint32_t rows = 32) {
     TORCH_CHECK(cosine.dim() == 2 && cosine.size(1) == 32 &&
                     cosine.sizes() == sine.sizes(),
                 "Wall Action fused M-RoPE tables must match [rows,32]");
-    launch_fusion(fusion::qkv_rope(
-        {offset(input), offset(planes), offset(qk_norm_w),
+    launch_fusion(fusion::qkv_rope(with_rows(fusion::QkvRopeArgs{offset(input), offset(planes), offset(qk_norm_w),
          ddr(qkvg_w, "Wall Action packed q/k/v/gate weight"),
          ddr(cosine, "Wall Action M-RoPE cosine"),
          ddr(sine, "Wall Action M-RoPE sine"),
-         static_cast<std::uint32_t>(cosine.size(0)), position, epsilon}));
+         static_cast<std::uint32_t>(cosine.size(0)), position, epsilon}, rows)));
 }
 
 // Row GEMM + TP8 all-reduce + residual gate (gate_row) + next adaptive
@@ -213,7 +230,8 @@ inline void down_allreduce_rmsnorm(
     std::uint32_t residual, std::uint32_t stream, std::uint32_t norm_out,
     std::uint64_t gate_row, std::uint64_t next_row, float epsilon,
     unsigned global_counter, std::uint64_t next2_row = 0,
-    std::uint32_t w_out = 0) {
+    std::uint32_t w_out = 0, std::uint32_t rows = 32,
+    float normalization_scale = 1.0f) {
     fusion::DownAllReduceNormArgs args{
         offset(input), offset(partial), offset(residual), offset(stream),
         offset(norm_out), ddr(weight, "Wall Action row weight"), gate_row,
@@ -222,7 +240,8 @@ inline void down_allreduce_rmsnorm(
         args.next2_row = next2_row;
         args.w_out = offset(w_out);
     }
-    launch_fusion(fusion::down_allreduce_rmsnorm(args));
+    launch_fusion(fusion::down_allreduce_rmsnorm(
+        with_normalization_scale(with_rows(args, rows), normalization_scale)));
 }
 #else
 [[noreturn]] inline void fusion_unavailable() {
@@ -230,14 +249,15 @@ inline void down_allreduce_rmsnorm(
                        "with rpu_ops/action_fusion_abi.hpp");
 }
 inline void gate_up_silu(std::uint32_t, const at::Tensor&, const at::Tensor&,
-                         std::uint32_t) { fusion_unavailable(); }
+                         std::uint32_t, std::uint32_t rows = 32) { fusion_unavailable(); }
 inline void qkv_rope(std::uint32_t, const at::Tensor&, std::uint32_t,
                      std::uint32_t, const at::Tensor&, const at::Tensor&,
-                     std::uint32_t, float) { fusion_unavailable(); }
+                     std::uint32_t, float, std::uint32_t rows = 32) { fusion_unavailable(); }
 inline void down_allreduce_rmsnorm(
     std::uint32_t, const at::Tensor&, std::uint32_t, std::uint32_t,
     std::uint32_t, std::uint32_t, std::uint64_t, std::uint64_t, float,
-    unsigned, std::uint64_t = 0, std::uint32_t = 0) { fusion_unavailable(); }
+    unsigned, std::uint64_t = 0, std::uint32_t = 0, std::uint32_t rows = 32,
+    float normalization_scale = 1.0f) { fusion_unavailable(); }
 #endif
 
 #ifndef RPU_HAS_SOURCE_ACTION
@@ -249,26 +269,27 @@ inline void linear(std::uint32_t, const at::Tensor&, std::uint32_t,
                    std::int64_t, std::int64_t, std::int64_t, int, int,
                    std::uint32_t, bool = false) { unavailable(); }
 inline void adaptive_rmsnorm(std::uint32_t, std::uint32_t, std::uint32_t,
-                             float) { unavailable(); }
+                             float, std::uint32_t rows = 32,
+                             float normalization_scale = 1.0f) { unavailable(); }
 inline void residual_gate(std::uint32_t, std::uint32_t, std::uint32_t,
-                          std::uint32_t) { unavailable(); }
-inline void silu_mul(std::uint32_t, std::uint32_t, std::uint32_t) {
+                          std::uint32_t, std::uint32_t rows = 32) { unavailable(); }
+inline void silu_mul(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t rows = 32) {
     unavailable();
 }
-inline void reduce(std::uint32_t, std::uint32_t) { unavailable(); }
+inline void reduce(std::uint32_t, std::uint32_t, std::uint32_t rows = 32) { unavailable(); }
 inline void qk_rmsnorm_mrope(std::uint32_t, std::uint32_t, std::uint32_t,
                              const at::Tensor&, const at::Tensor&,
-                             std::uint32_t, float) { unavailable(); }
+                             std::uint32_t, float, std::uint32_t rows = 32) { unavailable(); }
 inline void cache_insert(std::uint32_t, const at::Tensor&, std::uint32_t,
-                         bool) { unavailable(); }
+                         bool, std::uint32_t rows = 32) { unavailable(); }
 inline void masked_sdpa(std::uint32_t, std::uint32_t, std::uint32_t,
                         const at::Tensor&, const at::Tensor&,
-                        std::uint32_t) { unavailable(); }
-inline void sigmoid_mul(std::uint32_t, std::uint32_t, std::uint32_t) {
+                        std::uint32_t, std::uint32_t rows = 32) { unavailable(); }
+inline void sigmoid_mul(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t rows = 32) {
     unavailable();
 }
 inline void euler_update(std::uint32_t, std::uint32_t, std::uint32_t,
-                         std::uint32_t, float) { unavailable(); }
+                         std::uint32_t, float, std::uint32_t rows = 32) { unavailable(); }
 #endif
 
 }  // namespace qwen35_action_source

@@ -3,9 +3,9 @@ set -Eeuo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-ENV_SH="${ENV_SH:-/home/hx/miyaa/work/env.sh}"
+ENV_SH="${ENV_SH:-/mnt/nvme/miyaa/work/env.sh}"
 DATASET_DIR="${DATASET_DIR:-/mnt/nvme/miyaa/work/dataset/20260122-day-put_spoon_to_bowl@MASTER_SLAVE_MODE@2026_01_22_18_19_18}"
-CHECKPOINT_PATH="${CHECKPOINT_PATH:-/mnt/nvme/miyaa/work/ckpt/0_200000}"
+CHECKPOINT_PATH="${CHECKPOINT_PATH:-/mnt/nvme/miyaa/work/ckpt/qwen35_2B_2606mid-v0929-all-direction/1_76693/}"
 # Preserve explicit caller choices even if ENV_SH supplies different defaults.
 # Resolve the repository runtime only after sourcing the environment below.
 WALL_INPUT_RPU_OPS_ROOT="${RPU_OPS_ROOT:-}"
@@ -18,7 +18,7 @@ WALL_INPUT_PYTHONPATH="${PYTHONPATH:-}"
 INSTRUCTION_SOURCE="${INSTRUCTION_SOURCE:-distribute}"
 ROBOT_ID="${ROBOT_ID:-10070}"
 NORM_KEY="${NORM_KEY:-x2_normal}"
-NUM_INFERENCE_STEPS="${NUM_INFERENCE_STEPS:-10}"
+NUM_INFERENCE_STEPS="${NUM_INFERENCE_STEPS:-auto}"
 MAX_REQUESTS="${MAX_REQUESTS:-${MAX_EVENTS:-0}}"
 NOISE_SEED="${NOISE_SEED:-${SEED:-3407}}"
 FLOW_NOISE="${FLOW_NOISE:-}"
@@ -43,18 +43,19 @@ Usage:
 
 Run the exact Wall Qwen3.5 checkpoint on the recorded open-loop episode. The
 script mirrors the checkpoint-matched Harrix reference: it splits annotated
-events into 32-step chunks, never crosses an event boundary, samples the three
+events using the checkpoint action horizon, never crosses an event boundary, samples the three
 camera frames at each chunk start, and compares decoded RPU predictions with
 the recorded master-arm absolute trajectory. It never commands a robot.
 
 WALL_QWEN35_OPT=1 (default): Vision 1 + Language/Prefill 1 + Action 1 Graph.
 It also enables padded on-device embedding and caching allocation for the
 live Wall policy. Source packed embedding runs inside the Vision Graph.
-WALL_QWEN35_OPT=0: Vision 3 + Language/Prefill 3 + Action 10 Graphs on this episode.
+H16 requires optimized execution and a matching rows/range-capable source SDK.
+WALL_QWEN35_OPT=0 (H32 only): Vision 3 + Language/Prefill 3 + Action 10 Graphs on this episode.
 It retains the legacy embedding path and leaves allocator selection unchanged.
 RPU_SOURCE_OPS=1 (default): source kernels for Vision, Language Prefill and
-Action, including Action Prefix copy. RPU_SOURCE_OPS=0: reference kernels
-throughout. Source selection is independent of WALL_QWEN35_OPT.
+Action, including Action Prefix copy. RPU_SOURCE_OPS=0 (H32 only): reference
+kernels throughout. Source selection is independent of WALL_QWEN35_OPT for H32.
 Image resize, normalization and patch packing remain on CPU in both arms.
 Source Language Prefill uses the conv/GDR fusion by default. Set
 RPU_QWEN35_LANG_FUSION=0 for the unfused comparison arm. Source Action uses
@@ -64,9 +65,11 @@ Source Vision uses fused q/k/v+RoPE, in-place SPM attention, fc1+GELU and
 eligible reduce+LayerNorm programs by default; set RPU_QWEN35_VISION_FUSION=0 for the unfused
 (bit-identical) comparison arm.
 Both arms use FP16 Action I/O/Euler with FP32 GEMM accumulation; time/Ada
-conditioning remains a one-time CPU FP32 precompute. Optimized Prefill executes
-its entire 64..384-row prefix bucket in one outer chunk; the internal 64-row
-Gated DeltaNet recurrence is retained. Packed Vision retains three isolated
+conditioning remains a one-time CPU FP32 precompute. Optimized Prefill prefers
+one outer chunk per 64..384-row prefix bucket; its native planner splits a
+bucket when co-resident SPM requires it, retaining one Graph and the internal
+64-row Gated DeltaNet recurrence. Split chunks use existing reference attention
+where the source attention profile does not apply. Packed Vision retains three isolated
 attentions per layer. Changing chunk/GEMM/reduction geometry can change FP16 rounding.
 The switch owns all six Graph/SDK budget settings, overriding individual values:
   enabled: 32768 / 8 / 64 MiB, SDK 65536 / 16 / 128 MiB;
@@ -85,12 +88,12 @@ Options:
                                (default: distribute).
       --robot-id ID            Dataset-V2 embodiment ID (default: 10070).
       --norm-key KEY           Checkpoint normalizer key (fixed: x2_normal).
-      --inference-steps N      Flow Euler steps (fixed: 10).
+      --inference-steps N      Flow Euler steps (default: checkpoint profile).
       --max-requests N         Run at most N chunks; 0 runs all (default: 0).
       --max-events N           Reference-compatible alias for --max-requests.
       --noise-seed N           Base for the deterministic per-request seed
                                schedule (base + request index; default: 3407).
-      --flow-noise PATH        Common FP32 .npy noise [requests,32,26]; bypasses
+      --flow-noise PATH        Common FP32 .npy noise [requests,horizon,26]; bypasses
                                --noise-seed and is copied into the run output.
       --torch-profile-dir DIR  Enable CPU + PrivateUse1 profiling: one separate
                                *.trace.json.gz per inference request, including
@@ -348,8 +351,8 @@ fi
     || fatal "LKN_RPU_FREQ_MHZ must be a positive MHz value: $LKN_RPU_FREQ_MHZ"
 [[ "$NORM_KEY" == x2_normal ]] \
     || fatal "--norm-key is fixed to x2_normal for this open-loop profile: $NORM_KEY"
-[[ "$NUM_INFERENCE_STEPS" == 10 ]] \
-    || fatal "--inference-steps is fixed to 10 for this profile: $NUM_INFERENCE_STEPS"
+[[ "$NUM_INFERENCE_STEPS" == auto || "$NUM_INFERENCE_STEPS" =~ ^[1-9][0-9]*$ ]] \
+    || fatal "--inference-steps must be a positive integer or auto: $NUM_INFERENCE_STEPS"
 normalize_bool use_sudo RUN_WITH_SUDO "$RUN_WITH_SUDO"
 profile_enabled=0
 hw_perf_enabled=0
@@ -512,10 +515,12 @@ PYTHON_ARGS=(
     --instruction-source "$INSTRUCTION_SOURCE"
     --robot-id "$ROBOT_ID"
     --dataset-key "$NORM_KEY"
-    --inference-steps "$NUM_INFERENCE_STEPS"
     --max-requests "$MAX_REQUESTS"
     --noise-seed "$NOISE_SEED"
 )
+if [[ "$NUM_INFERENCE_STEPS" != auto ]]; then
+    PYTHON_ARGS+=(--inference-steps "$NUM_INFERENCE_STEPS")
+fi
 if [[ -n "$FLOW_NOISE" ]]; then
     PYTHON_ARGS+=(--flow-noise "$FLOW_NOISE")
 fi
