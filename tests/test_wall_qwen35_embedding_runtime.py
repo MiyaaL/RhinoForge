@@ -247,12 +247,15 @@ def test_wall_top_forward_validates_cache_position_against_logical_length(
 
 
 @pytest.mark.parametrize(
-    ("bucket", "logical_lengths", "resolved_chunks"),
+    ("bucket", "logical_lengths", "resolved_chunks", "whole_bucket"),
     [
-        (320, (299, 300, 299), (320, 320, 320)),
+        (320, (299, 300, 299), (320, 320, 320), False),
         # Same input geometry, less available SPM after another subsystem has
-        # allocated persistent storage: capture must see the new physical plan.
-        (384, (360, 360, 360), (384, 192, 192)),
+        # allocated persistent storage: a generic bucketed policy still admits
+        # the new physical plan. Optimized Wall requires a whole bucket.
+        (384, (360, 360, 360), (384, 192, 192), False),
+        (320, (299, 300, 299), (320, 320, 320), True),
+        (384, (328, 332, 328), (384, 384, 384), True),
     ],
 )
 def test_prepadded_text_uses_logical_length_without_python_padding(
@@ -260,6 +263,7 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
     bucket: int,
     logical_lengths: tuple[int, ...],
     resolved_chunks: tuple[int, ...],
+    whole_bucket: bool,
 ) -> None:
     import rpu_backend
     from rpu_backend.adapters.qwen3_5 import text
@@ -312,6 +316,7 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
         prefill_graph_sig=None,
         prefill_bucket_sizes=(64, 128, 192, 256, 320, 384),
         prefill_graph_op_id="rpu_wall_qwen35_prefill",
+        prefill_require_whole_bucket=whole_bucket,
     )
     model = SimpleNamespace(_rpu_qwen3_5=state)
 
@@ -421,6 +426,26 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
     assert torch.equal(outputs[1], torch.full_like(outputs[1], 2.0))
     assert torch.equal(outputs[2], torch.ones_like(outputs[2]))
 
+    if whole_bucket:
+        # Persistent storage can grow after the first BUILD. A later resolver
+        # must not silently capture/replay a split plan for optimized Wall.
+        monkeypatch.setattr(
+            torch.ops.rpu,
+            "qwen3_5_resolve_prefill_chunk_size",
+            lambda _handle, execution_len: execution_len // 2,
+        )
+        cache.position = 0
+        with pytest.raises(
+            RuntimeError,
+            match=rf"whole-bucket SPM plan.*bucket={bucket}, chunk_size={bucket // 2}",
+        ):
+            text.run_qwen3_5_text(
+                model, hidden, cache, valid_input_len=logical_lengths[-1]
+            )
+        assert len(graph_cache.signatures) == 3
+        assert valid_updates == list(logical_lengths)
+        assert cache.position == 0
+
     # A later capacity rejection must fail before entering an old Graph even
     # when its logical length and bucket still match the preceding request.
     def reject(_handle, _execution_len):
@@ -436,8 +461,14 @@ def test_prepadded_text_uses_logical_length_without_python_padding(
     assert cache.position == 0
 
 
+@pytest.mark.parametrize(
+    ("bucket", "logical_lengths"),
+    [(320, (299, 300)), (384, (328, 332))],
+)
 def test_bucketed_embedding_vision_prefill_build_then_replay_contract(
     monkeypatch: pytest.MonkeyPatch,
+    bucket: int,
+    logical_lengths: tuple[int, int],
 ) -> None:
     """Exercise the complete board-free Wall prefill ownership boundary.
 
@@ -504,6 +535,7 @@ def test_bucketed_embedding_vision_prefill_build_then_replay_contract(
         prefill_graph_sig=None,
         prefill_bucket_sizes=(64, 128, 192, 256, 320, 384),
         prefill_graph_op_id="rpu_wall_qwen35_prefill",
+        prefill_require_whole_bucket=True,
         wall_embedding_vocab=vocab,
         wall_embedding_ids=staging,
         wall_embedding_buckets=(64, 128, 192, 256, 320, 384),
@@ -558,7 +590,7 @@ def test_bucketed_embedding_vision_prefill_build_then_replay_contract(
     monkeypatch.setattr(
         torch.ops.rpu,
         "qwen3_5_resolve_prefill_chunk_size",
-        lambda _handle, _execution_len: 320,
+        lambda _handle, execution_len: execution_len,
         raising=False,
     )
     monkeypatch.setattr(
@@ -573,13 +605,13 @@ def test_bucketed_embedding_vision_prefill_build_then_replay_contract(
     monkeypatch.setattr(
         torch.ops.rpu,
         "qwen3_5_get_resolved_chunk_size",
-        lambda _handle: 320,
+        lambda _handle: bucket,
         raising=False,
     )
 
     cache = Cache()
     plans = []
-    for valid_rows in (299, 300):
+    for valid_rows in logical_lengths:
         input_ids = (torch.arange(valid_rows) % 32).view(1, -1)
         position_ids = torch.arange(valid_rows).view(1, -1).expand(3, -1)
         result = qwen3_5._rpu_qwen3_5_forward(
@@ -599,35 +631,27 @@ def test_bucketed_embedding_vision_prefill_build_then_replay_contract(
         plans.append(dict(inner._rpu_last_execution_plan))
         cache.position = 0
 
-    assert valid_updates == [299, 300]
+    assert valid_updates == list(logical_lengths)
     assert prefill_cache.builds == 1
     assert prefill_cache.replays == 1
     assert len(prefill_cache.entries) == 1
     assert plans == [
         {
             "stage": "prefill",
-            "logical_len": 299,
-            "execution_len": 320,
-            "bucket_len": 320,
-            "chunk_size": 320,
-            "padding_rows": 21,
+            "logical_len": valid_rows,
+            "execution_len": bucket,
+            "bucket_len": bucket,
+            "chunk_size": bucket,
+            "padding_rows": bucket - valid_rows,
             "position": 0,
-        },
-        {
-            "stage": "prefill",
-            "logical_len": 300,
-            "execution_len": 320,
-            "bucket_len": 320,
-            "chunk_size": 320,
-            "padding_rows": 20,
-            "position": 0,
-        },
+        }
+        for valid_rows in logical_lengths
     ]
     assert fusion_destinations[0].data_ptr() != fusion_destinations[1].data_ptr()
     for hidden, (start, stop, value), valid_rows in zip(
-        decoder_inputs, vision_ranges, (299, 300)
+        decoder_inputs, vision_ranges, logical_lengths
     ):
-        assert tuple(hidden.shape) == (1, 320, 4)
+        assert tuple(hidden.shape) == (1, bucket, 4)
         assert hidden[0, start:stop].eq(value).all()
         assert hidden[0, valid_rows:].view(torch.uint16).eq(0).all()
 

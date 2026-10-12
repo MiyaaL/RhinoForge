@@ -22,6 +22,9 @@ def _write_config(root, profile):
                      "dof_config": {"all": 26}, "use_state_string_representation": True},
             "data": {"dataset_config_effective": {"dataset": {
                 "window": {"action_horizon": horizon}, "processors": {
+                    "text": {"params": {
+                        "embodiment_type_to_name": {"EX001_DESKTOP": profile.embodiment_name},
+                    }},
                     "vision": {"params": {"resolution": dict.fromkeys(
                         preprocessing.DEFAULT_CAMERAS, 224)}},
                     "epilogue": {"params": {
@@ -29,7 +32,7 @@ def _write_config(root, profile):
                         "use_state_string_representation": True, "num_flow_samples": 8,
                         "rtc_train": {"max_delay": 8, "rope_gap": profile.rtc_rope_gap},
                     }},
-                }}}}}
+                }, "globals": {"embodiment_type": "EX001_DESKTOP"}}}}}
     (root / "config.yml").write_text(yaml.safe_dump(data))
     (root / "config.json").write_text(json.dumps({"vla_config": {
         "noise_scheduler": {"num_inference_timesteps": 10}}}))
@@ -49,6 +52,28 @@ def test_horizon_must_agree_across_effective_window_and_task(tmp_path):
     data["data"]["dataset_config_effective"]["dataset"]["window"]["action_horizon"] = 32
     (tmp_path / "config.yml").write_text(yaml.safe_dump(data))
     with pytest.raises(ValueError, match="settings disagree"):
+        read_wall_qwen35_profile(tmp_path)
+
+
+def test_legacy_embodied_prompt_defaults_match_the_frozen_dataset_constants(tmp_path):
+    data = _write_config(tmp_path, LEGACY_PROFILE)
+    dataset = data["data"]["dataset_config_effective"]["dataset"]
+    dataset.pop("globals")
+    dataset["processors"]["text"]["params"].pop("embodiment_type_to_name")
+    (tmp_path / "config.yml").write_text(yaml.safe_dump(data))
+    assert read_wall_qwen35_profile(tmp_path) == LEGACY_PROFILE
+
+
+@pytest.mark.parametrize("change", ["embodiment", "frequency"])
+def test_effective_embodied_prompt_drift_is_rejected(tmp_path, change):
+    data = _write_config(tmp_path, MIDTRAIN_PROFILE)
+    text = data["data"]["dataset_config_effective"]["dataset"]["processors"]["text"]["params"]
+    if change == "embodiment":
+        text["embodiment_type_to_name"]["EX001_DESKTOP"] = "X2 ex001_desktop"
+    else:
+        text["freq_mapping"] = {"x2_normal": 20}
+    (tmp_path / "config.yml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="unsupported Wall inference configuration"):
         read_wall_qwen35_profile(tmp_path)
 
 

@@ -8,6 +8,12 @@ it reads and writes, and which buffers must stay live for it.
 """
 
 from pathlib import Path
+import os
+import re
+import shutil
+import subprocess
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +31,7 @@ PROGRAMS = (
     "merger_fc1_gelu",
     "gather_embedding_tp8_f16",
 )
+SMALL_ITEMS_PROGRAMS = ("merger_fc1_gelu", "gather_embedding_tp8_f16")
 
 
 def _section(start: str, end: str, text: str = CPP) -> str:
@@ -39,10 +46,13 @@ def test_programs_load_only_with_the_process_cold_switch():
     assert "RPU_HAS_SOURCE_VISION_FUSION" in switch
     for name in PROGRAMS:
         entry = CACHE[CACHE.index(f'"{name}"') :][:160]
-        assert "rpu_source_ops::vision_fusion_enabled()" in entry
+        selection = ("vision_small_items_fusion_enabled" if name in SMALL_ITEMS_PROGRAMS
+                     else "vision_fusion_enabled")
+        assert f"rpu_source_ops::{selection}()" in entry
         assert f"rpu_ops::abi::{name}" in CMAKE
     assert "#include <rpu_ops/vision_fusion_abi.hpp>" in SOURCE
     assert "RPU_HAS_SOURCE_VISION_FUSION=1" in CMAKE
+    assert "RPU_HAS_SOURCE_VISION_SMALL_ITEMS_FUSION=1" in CMAKE
 
 
 def test_qkv_rope_replaces_the_projection_and_both_rope_launches():
@@ -131,6 +141,7 @@ def test_source_preload_is_one_dma_per_packed_run():
 
 def test_merger_fc1_gelu_replaces_fc1_and_the_erf_gelu():
     merger = _section("void Qwen3_5VisionModel::emit_merger(", "\n}\n")
+    assert "#ifdef RPU_HAS_SOURCE_VISION_SMALL_ITEMS_FUSION" in merger
     fused = _section("if (qwen35_vision_source::fusion()) {", "} else", merger)
     assert "abi::merger_fc1_gelu(" in fused
     assert '"m_fc1"' in fused and '"m_norm"' in fused and '"m_fc1_bias"' in fused
@@ -139,6 +150,7 @@ def test_merger_fc1_gelu_replaces_fc1_and_the_erf_gelu():
 
 def test_tp8_embedding_gather_and_eight_channel_scatter():
     step0 = _section("void Qwen3_5VisionModel::emit_step0() {", "const int64_t N  = current_num_patches_;")
+    assert "#ifdef RPU_HAS_SOURCE_VISION_SMALL_ITEMS_FUSION" in step0
     fused = _section("if (qwen35_vision_source::fusion() && embedding_output_rows_ % 64 == 0) {", "} else", step0)
     assert "abi::gather_embedding_tp8_f16(" in fused
     assert "rpu_launch_spm_scatter_ddr_dma_mutable(output, &embedding_dst_base_, 0," in fused
@@ -156,3 +168,65 @@ def test_direct_fusion_skips_the_unread_tower_output():
     compute = _section("void Qwen3_5VisionModel::build_layer_subgraph(", "// SPM LAYOUT")
     assert "if (!ctx().output_to_spm && !skip_tower_output()) {" in compute
     assert "skip_tower_output()" in _section("int64_t Qwen3_5VisionModel::subclass_layout_hash(", "// SETUP")
+
+
+@pytest.mark.parametrize("optional_entries", [False, True])
+def test_actual_cmake_probes_keep_encoder_fusion_on_older_sdk(tmp_path, optional_entries):
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler is required for the SDK capability contract")
+    include = tmp_path / "rpu_ops"
+    include.mkdir()
+    header = (
+        "namespace rpu_ops::abi {\n"
+        "enum class Entry { VisionFlashAttentionSpmFusion, VisionQkvRopeFusion };\n"
+        "inline void vision_qkv_rope() {}\ninline void vision_up_gelu() {}\n"
+        "inline void vision_flash_attention_spm() {}\n"
+        "inline void vision_all_reduce_layernorm() {}\n"
+    )
+    if optional_entries:
+        header += "inline void merger_fc1_gelu() {}\ninline void gather_embedding_tp8_f16() {}\n"
+    (include / "vision_fusion_abi.hpp").write_text(header + "}\n")
+    for capability, expected in (("RPU_OPS_HAS_VISION_FUSION", True),
+                                 ("RPU_OPS_HAS_VISION_SMALL_ITEMS_FUSION", optional_entries)):
+        match = re.search(r'check_cxx_source_compiles\("([^\"]+)"\s+' + capability + r'\)', CMAKE)
+        assert match is not None
+        source = tmp_path / (capability + ".cpp")
+        source.write_text(match.group(1))
+        result = subprocess.run([compiler, "-std=c++17", "-fsyntax-only", "-I", str(tmp_path),
+                                 str(source)], capture_output=True, text=True)
+        assert (result.returncode == 0) is expected, result.stderr
+
+
+@pytest.mark.parametrize("core,small_items", [(False, False), (True, False), (True, True)])
+def test_production_cold_switch_gates_optional_kernel_loading(tmp_path, core, small_items):
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler is required for the SDK capability contract")
+    switches = _section("inline bool vision_fusion_enabled()", "}  // namespace rpu_source_ops", SOURCE_OPS)
+    source = tmp_path / "switch.cpp"
+    source.write_text(
+        '#include <cstdlib>\n#include <string_view>\n#include <stdexcept>\n#include <iostream>\n'
+        'namespace rpu_source_ops {\n'
+        'struct Configuration { bool vision=true; };\n'
+        'Configuration configuration() { return {}; }\n'
+        + switches + '\n}\n'
+        'int main() { std::cout << rpu_source_ops::vision_fusion_enabled() << " " '
+        '<< rpu_source_ops::vision_small_items_fusion_enabled(); }\n'
+    )
+    executable = tmp_path / "switch"
+    command = [compiler, "-std=c++17", str(source), "-o", str(executable)]
+    if core:
+        command.append("-DRPU_HAS_SOURCE_VISION_FUSION=1")
+    if small_items:
+        command.append("-DRPU_HAS_SOURCE_VISION_SMALL_ITEMS_FUSION=1")
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    environment = os.environ.copy()
+    environment.pop("RPU_QWEN35_VISION_FUSION", None)
+    result = subprocess.run([str(executable)], env=environment, check=True,
+                            capture_output=True, text=True)
+    assert result.stdout == f"{int(core)} {int(core and small_items)}"
+    environment["RPU_QWEN35_VISION_FUSION"] = "0"
+    result = subprocess.run([str(executable)], env=environment, check=True,
+                            capture_output=True, text=True)
+    assert result.stdout == "0 0"

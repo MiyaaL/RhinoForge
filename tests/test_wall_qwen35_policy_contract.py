@@ -8,7 +8,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from rpu_backend.adapters.wall_qwen35.profile import LEGACY_PROFILE
+from rpu_backend.adapters.wall_qwen35.profile import LEGACY_PROFILE, MIDTRAIN_PROFILE
 from rpu_backend.adapters.wall_qwen35 import checkpoint as wall_checkpoint
 from rpu_backend.api import WallQwen35ActionOutput, WallQwen35Policy
 
@@ -78,6 +78,50 @@ def test_public_policy_constructor_and_profile_are_fail_closed(
         with pytest.raises(ValueError):
             WallQwen35Policy.from_checkpoint(tmp_path, **kwargs)
     assert calls == 0
+
+
+@pytest.mark.parametrize("profile", [LEGACY_PROFILE, MIDTRAIN_PROFILE])
+def test_runtime_prepare_preserves_checkpoint_profile_and_embodied_prompt(
+    monkeypatch: pytest.MonkeyPatch, profile,
+) -> None:
+    from rpu_backend.adapters.wall_qwen35 import preprocessing
+    from rpu_backend.adapters.wall_qwen35 import runtime as wall_runtime
+
+    images, state, mask = object(), torch.zeros(26), torch.ones(26)
+    instruction = {"task": "Pick a package, flip it to show the barcode, then pass it."}
+    runtime = SimpleNamespace(
+        _processor=object(), base_model=object(),
+        _state_min=torch.full((26,), -1.0), _state_delta=torch.full((26,), 2.0),
+        dataset_key="x2_normal", robot_id="10070",
+        camera_names=preprocessing.DEFAULT_CAMERAS, max_seq_len=780,
+        _image_executor=None, _image_preprocessor=None,
+        action_horizon=profile.action_horizon, profile=profile,
+    )
+    calls = []
+
+    def capture_prepare(processor, model, **kwargs):
+        calls.append(kwargs)
+        assert processor is runtime._processor and model is runtime.base_model
+        assert kwargs.get("profile") is profile
+        passed_profile = kwargs["profile"]
+        return preprocessing.build_prompt(
+            kwargs["instruction"], kwargs["camera_names"], state_string="0 1 2",
+            dataset_key=kwargs["dataset_key"], robot_id=kwargs["robot_id"],
+            action_horizon=passed_profile.action_horizon,
+            embodiment_name=passed_profile.embodiment_name,
+            frequency_hz=passed_profile.frequency_hz,
+        )
+
+    monkeypatch.setattr(wall_runtime, "prepare_wall_qwen35_input", capture_prepare)
+    prefix, suffix = wall_runtime.WallQwen35Runtime._prepare(
+        runtime, images=images, instruction=instruction, state=state,
+        agent_pos_mask=mask, dof_mask=mask,
+    )
+    assert len(calls) == 1
+    assert calls[0]["images"] is images and calls[0]["state"] is state
+    assert f"Embodiment: {profile.embodiment_name}\n" in prefix
+    assert "Frequency: 32HZ\n" in prefix
+    assert suffix == "<|action|>" * profile.action_horizon
 
 
 def test_policy_requires_explicit_numeric_blocked_vision_opt_in(
@@ -543,6 +587,8 @@ def test_runtime_graph_labels_pass_real_install_attribute_validation(monkeypatch
             ("qwen3_5_set_chunk_envelope", (42, 384, 384)),
             ("qwen3_5_set_prefill_chunk_size", (42, 0)),
         ] if opt else [])
+        text_state = model.model.language_model._rpu_qwen3_5
+        assert getattr(text_state, "prefill_require_whole_bucket", False) is opt
         tower = model.model.visual
         assert tower._wall_qwen35_packed_vision is opt
         assert tower._wall_qwen35_vision_graph_op_id == "rpu_wall_qwen35_vision"

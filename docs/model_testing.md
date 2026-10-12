@@ -33,7 +33,7 @@ numerical comparison or expand the support status in
 | Pi0.5 reduced-step / closed-loop | Public policy API | None | Source-only and validation pending; no public smoke claim and no inheritance from the exact FP16 or quantized paths |
 | Pi0.5 base | None | None | Source-only alias; no independent task profile or smoke claim |
 | Wall-OSS FP16/W8A16/W4A16 | `examples/wall_oss.py` | `wall_oss` | Public `wall-x` source-only integration |
-| Wall Qwen3.5 exact flow policy | `examples/wall_qwen35.py`; `run_wall_qwen35_openloop.sh` | None | Source-only controlled-evaluation entry for one locally admitted checkpoint: FP16 batch 1, robot ID `10070`, `x2_normal`, fixed mask `[1]*20+[0]*6`, three canonical Dataset-V2 camera inputs, initial prefix `<=384`, action `[1,32,26]`, and 10 Euler steps; on-board numerical, Graph-lifecycle, and task validation remain pending |
+| Wall Qwen3.5 exact flow policy | `examples/wall_qwen35.py`; `run_wall_qwen35_openloop.sh` | None | Source-only controlled evaluation of the exact locally admitted H16/H32 checkpoints: FP16 batch 1, robot ID `10070`, `x2_normal`, fixed mask `[1]*20+[0]*6`, three canonical Dataset-V2 camera inputs, initial prefix `<=384`, action `[1,H,26]` with `H` in `{16,32}`, and 10 Euler steps; release-qualified numerical, lifecycle, and task-quality gates remain pending |
 | Hy-Embodied-0.5-VLA FP16/W16 | `examples/hy_embodied.py` | `hy_embodied` | Runnable normalized-action entry for the exact public profile |
 | Hy-Embodied-0.5-VLA W8/W4 | `examples/hy_embodied.py` | `hy_embodied` | Source-only runtime-conversion entry; no public immutable derived checkpoint identity or hash is bound |
 | RhinoVLA | `examples/rhinovla.py` | `rhinovla` | Integration entry; the model repository supplies its runtime factory |
@@ -374,6 +374,80 @@ Neither profiler can be combined with `--check`. Keep these sensitive traces
 outside the repository: they can contain application shapes, source paths and
 operation metadata. Both profilers perturb latency; rerun without profiling
 for final latency measurements.
+
+For the downloaded parcel-sorting episode, use the dedicated launcher:
+
+```bash
+bash run_wall_qwen35_sorting_openloop.sh --check --no-sudo
+bash run_wall_qwen35_sorting_openloop.sh
+```
+
+This launcher reuses `run_wall_qwen35_openloop.sh` with
+`--evaluation-protocol sorting_raw_future`. Its local default is the
+2026-09-24 Fuzhou episode ending `22_42_56` under
+`/mnt/nvme/miyaa/work/dataset`, and the exact admitted H16
+`qwen35_2B_2606mid-v0929-all-direction/1_76693` checkpoint. The original ten
+recording files are unchanged; `download_manifest.json` records their remote
+checksums. `openloop_meta.json` contains frozen per-frame metadata brackets
+and source/configuration checksums. The selected recording has collector
+`silver`, direction `r2l`, quality `good` (the reference v5 mapping of an
+unrated sample), action mode `latest`, and control mode `model-base`; speed is
+omitted because the original scenario attributes are absent. The fixed task
+comes from `sources_heldout.yml`; no detailed event caption is fabricated.
+
+The sorting protocol evaluates the full raw episode with one request per
+checkpoint horizon. Observation/video/state use anchor `t`; prediction row
+`j` is compared with recorded master frame `t+1+j`, following the frozen
+Dataset-V2 future-action window. The final chunk is clipped to available GT,
+so a 1,783-frame H16 recording gives 112 requests and 1,782 evaluated frames.
+This is raw-frame plain open-loop: it does not apply the training static-frame
+filter, RTC ground-truth prefix conditioning, or the multi-noise K sweep.
+The annotated-event protocol retains its historical same-frame GT alignment.
+H16's system embodiment text is read from the effective checkpoint mapping
+(`X2 EX001 Desktop`); H32 retains its original text. Prompt frequency is the
+frozen `x2_normal=32HZ`, independently of MP4's 20 FPS encoding rate. Media
+duration must not be presented as sensor timestamp duration.
+
+Real sorting runs hold the canonical cooperative board lease and wait for
+other processes' `/dev/rpu` or `/dev/mem` FDs and mappings to disappear, both
+before native backend import and before policy installation. They do not
+terminate other board owners. `--check` does not acquire the device lease or
+run inference; use the documented non-sudo host check above.
+
+The output directory contains `run.log`, `report.json`, `meta.json`,
+`segments.json`, predictions, GT, frame indices, common flow noise and a plot.
+The Chinese report prints position and gripper MAE in original recording
+units, rotation geodesic error in degrees, installation and first-request
+times, and mean/P50/P95 plus requests/s and generated action rows/s. It reports
+all requests and a separately identified Graph-REPLAY subset, excluding every
+request that introduces a new signature or capture. Request timing includes
+host preprocessing and synchronous public-policy output materialization;
+video decoding, GT comparison, logging and artifact writes are outside it.
+There is no separate declared performance warmup; the REPLAY subset is local
+diagnostic evidence. Profiling-enabled timings are explicitly marked.
+Offline action error is not closed-loop sorting success or a backend parity
+certificate. The checkpoint remains Source-only controlled evaluation.
+
+Generate a standalone, local HTML dashboard from an existing completed run:
+
+```bash
+python examples/wall_openloop_html.py \
+  --run-dir /path/to/completed/openloop-run \
+  --output /path/to/local/openloop_report.html
+```
+
+This board-free exporter reads saved arrays and reports; it does not load the
+checkpoint or run inference. The HTML includes 14 absolute action channels
+with recorded-master GT, errors and per-channel statistics, all 26 physical
+relative action output channels, request latency and error charts, and Graph
+lifecycle summaries. Relative 6D rotation channels are not Euler angles;
+the relative output has no stored 26D GT, and masked channels are identified.
+Charts use recorded frame indices, clip the last chunk to available GT, and
+retain gaps between annotated events. The self-contained page works offline
+with action selection, zoom, hover values and range controls; it also embeds
+the existing Matplotlib plot when available. Existing HTML outputs require
+`--force` to overwrite. Keep generated dashboards outside the repository:
+they contain application trajectories and local run metadata.
 
 The Pi0.5 `batch_file` is not bundled. Produce it with the checkpoint-compatible
 LeRobot policy preprocessing pipeline, then save the tensor dictionary with

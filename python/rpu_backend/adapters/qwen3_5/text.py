@@ -1285,6 +1285,17 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
                 padding_rows=st.padding_rows,
                 exact_chunk_size=st.exact_chunk_size,
             )
+            if (
+                getattr(st, "prefill_require_whole_bucket", False)
+                and planned_chunk_size != prefill_bucket
+            ):
+                raise RuntimeError(
+                    "Optimized Wall Qwen3.5 Prefill requires a whole-bucket "
+                    "SPM plan with one outer chunk: "
+                    f"bucket={prefill_bucket}, chunk_size={planned_chunk_size}. "
+                    "The current co-resident SPM budget rejected that contract; "
+                    "split Prefill dispatch is not admitted."
+                )
             st.prefill_plan_key = plan_key
             st.prefill_plan = (pad_len, planned_chunk_size)
         else:

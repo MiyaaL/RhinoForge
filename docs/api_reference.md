@@ -182,9 +182,9 @@ for the scale, including the RMSNorm epsilon; returned action units do not
 change. This is a backend layout property, not a checkpoint configuration key.
 The controlled runtime maps base-text
 prefill into fixed 64-row execution buckets from 64 through 384. Native planning
-prefers a whole bucket and safely splits it when co-resident SPM is insufficient,
-while retaining one Graph. A split uses existing reference attention where the
-source attention profile does not apply; RMSNorm and GDR retain their source routes.
+requires a whole bucket for optimized Wall: 320 and 384 rows use the same
+single-outer-chunk path in one Graph. A smaller plan is rejected before the
+valid-length update or Graph capture when co-resident SPM is insufficient.
 Bucket plans are revalidated against available SPM before Graph selection. A retained
 Prefill signature also distinguishes the native final-chunk topology classes
 (one row, 2--31 rows, or at least 32 rows); valid prefix length and M-RoPE
@@ -279,7 +279,10 @@ explicit opt-in before `.to("rpu")`, because its Qwen3.5 vision path remains
 numeric-blocked. `WallQwen35ActionOutput.actions` is a fresh contiguous CPU
 FP32 tensor in physical units with shape `[1,H,26]`. The same
 `run_wall_qwen35_openloop.sh --checkpoint PATH` entry point derives segment
-length, noise shape and default Euler steps from that profile. The runtime owns the cold
+length, noise shape and default Euler steps from that profile. Effective
+checkpoint text settings also supply the system embodiment display and
+frequency; the H16 display is `X2 EX001 Desktop`, while the H32 display remains
+`X2 ex001_desktop`. The runtime owns the cold
 multi-handle setting `RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN=1`; an explicitly
 false value is rejected before weight loading and execution must start in a
 fresh process. On-board numerical parity, independent Graph-lifecycle, and

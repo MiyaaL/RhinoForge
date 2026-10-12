@@ -16,6 +16,7 @@ WALL_INPUT_RPU_OPS_LIBRARY="${RPU_OPS_LIBRARY:-}"
 RPU_SOURCE_OPS="${RPU_SOURCE_OPS-1}"
 WALL_INPUT_PYTHONPATH="${PYTHONPATH:-}"
 INSTRUCTION_SOURCE="${INSTRUCTION_SOURCE:-distribute}"
+EVALUATION_PROTOCOL="${EVALUATION_PROTOCOL:-annotated_events}"
 ROBOT_ID="${ROBOT_ID:-10070}"
 NORM_KEY="${NORM_KEY:-x2_normal}"
 NUM_INFERENCE_STEPS="${NUM_INFERENCE_STEPS:-auto}"
@@ -65,11 +66,11 @@ Source Vision uses fused q/k/v+RoPE, in-place SPM attention, fc1+GELU and
 eligible reduce+LayerNorm programs by default; set RPU_QWEN35_VISION_FUSION=0 for the unfused
 (bit-identical) comparison arm.
 Both arms use FP16 Action I/O/Euler with FP32 GEMM accumulation; time/Ada
-conditioning remains a one-time CPU FP32 precompute. Optimized Prefill prefers
-one outer chunk per 64..384-row prefix bucket; its native planner splits a
-bucket when co-resident SPM requires it, retaining one Graph and the internal
-64-row Gated DeltaNet recurrence. Split chunks use existing reference attention
-where the source attention profile does not apply. Packed Vision retains three isolated
+conditioning remains a one-time CPU FP32 precompute. Optimized Prefill requires
+one outer chunk per 64..384-row prefix bucket; native SPM admission rejects a
+smaller plan before Graph capture. Buckets 320 and 384 use the same whole-bucket
+path, retaining one Graph and the internal 64-row Gated DeltaNet recurrence.
+Packed Vision retains three isolated
 attentions per layer. Changing chunk/GEMM/reduction geometry can change FP16 rounding.
 The switch owns all six Graph/SDK budget settings, overriding individual values:
   enabled: 32768 / 8 / 64 MiB, SDK 65536 / 16 / 128 MiB;
@@ -86,6 +87,8 @@ Options:
                                /mnt/nvme/miyaa/work/prof/wall_qwen35_openloop_RUN_ID).
       --instruction-source KEY Event captions in instruction.json
                                (default: distribute).
+      --evaluation-protocol P  annotated_events (default) or sorting_raw_future;
+                               sorting reads openloop_meta.json and future GT.
       --robot-id ID            Dataset-V2 embodiment ID (default: 10070).
       --norm-key KEY           Checkpoint normalizer key (fixed: x2_normal).
       --inference-steps N      Flow Euler steps (default: checkpoint profile).
@@ -211,6 +214,15 @@ while (($#)); do
             ;;
         --instruction-source=*)
             INSTRUCTION_SOURCE="${1#*=}"
+            shift
+            ;;
+        --evaluation-protocol)
+            require_value "$1" "${2:-}"
+            EVALUATION_PROTOCOL="$2"
+            shift 2
+            ;;
+        --evaluation-protocol=*)
+            EVALUATION_PROTOCOL="${1#*=}"
             shift
             ;;
         --robot-id)
@@ -371,6 +383,10 @@ if ((check_only && hw_perf_enabled)); then
 fi
 
 [[ -f "$ENV_SH" ]] || fatal "environment script is missing: $ENV_SH"
+case "$EVALUATION_PROTOCOL" in
+    annotated_events|sorting_raw_future) ;;
+    *) fatal "unknown evaluation protocol: $EVALUATION_PROTOCOL" ;;
+esac
 # Keep the caller's single switch (or default 1) across environment activation.
 # Legacy selectors in ENV_SH are confined to this function's local variable.
 source_wall_environment() {
@@ -513,6 +529,7 @@ PYTHON_ARGS=(
     --dataset-dir "$DATASET_DIR"
     --checkpoint "$CHECKPOINT_PATH"
     --instruction-source "$INSTRUCTION_SOURCE"
+    --evaluation-protocol "$EVALUATION_PROTOCOL"
     --robot-id "$ROBOT_ID"
     --dataset-key "$NORM_KEY"
     --max-requests "$MAX_REQUESTS"
@@ -555,6 +572,7 @@ printf '  %-22s %s\n' 'RPU_SOURCE_OPS:' "$RPU_SOURCE_OPS"
 printf '  %-22s %s\n' 'checkpoint:' "$CHECKPOINT_PATH"
 printf '  %-22s %s\n' 'dataset:' "$DATASET_DIR"
 printf '  %-22s %s\n' 'instruction source:' "$INSTRUCTION_SOURCE"
+printf '  %-22s %s\n' 'evaluation protocol:' "$EVALUATION_PROTOCOL"
 printf '  %-22s %s\n' 'robot id:' "$ROBOT_ID"
 printf '  %-22s %s\n' 'normalizer:' "$NORM_KEY"
 printf '  %-22s %s\n' 'inference steps:' "$NUM_INFERENCE_STEPS"
@@ -686,12 +704,27 @@ relocate_log() {
     fi
 }
 
+restore_sorting_output_owner() {
+    [[ "$EVALUATION_PROTOCOL" == sorting_raw_future && $use_sudo == 1 \
+        && -d "$OUTPUT_DIR" ]] || return 0
+    local output_uid output_gid
+    output_uid="${SUDO_UID:-$(id -u)}"
+    output_gid="${SUDO_GID:-$(id -g)}"
+    # The fresh result directory is created privately by the sudo Python
+    # process. Restore the invoking user's access without loosening modes or
+    # following symlinks outside the result tree.
+    sudo find -P "$OUTPUT_DIR" -xdev -depth \( -type f -o -type d \) \
+        -exec /usr/bin/chown --no-dereference "$output_uid:$output_gid" -- {} +
+}
+
 if ((status != 0)); then
     relocate_log
+    restore_sorting_output_owner || true
     printf '[wall-qwen35-openloop] failed (status=%d); log: %s\n' \
         "$status" "$LOG_FILE" >&2
     exit "$status"
 fi
 relocate_log
+restore_sorting_output_owner || fatal "could not restore access to sorting outputs"
 printf '[wall-qwen35-openloop] completed; output: %s; log: %s\n' \
     "$OUTPUT_DIR" "$LOG_FILE"

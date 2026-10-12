@@ -138,7 +138,8 @@ row-partition biases carry zeros for cores 1..7 instead of per-layer fills). A
 layout that is not contiguous at the packed stride falls back to per-layer
 DMAs.
 
-The fused Vision graph also runs merger fc1 with its erf GELU as one program
+When the SDK provides the optional merger and TP8 embedding interfaces, the
+fused Vision graph also runs merger fc1 with its erf GELU as one program
 (`merger_fc1_gelu`) and, when the prefix target has a multiple of 64 rows,
 gathers the token embedding on eight cores (`gather_embedding_tp8_f16`, each
 core a contiguous row slice in its own SPM) followed by one eight-channel
@@ -146,6 +147,10 @@ mutable SPM->DDR scatter into the text hidden tensor. In direct source fusion
 (a fusion target is given, so only the merger output is consumed) the tower
 output tensor is not materialized: the last layer skips its residual-stream
 copy to DDR, and callers must not read the returned tensor in that mode.
+Older SDKs with the four encoder fusion interfaces retain those fusions and
+use the existing separate merger/GELU and embedding gather paths. Build-time
+capability probes and named-program loading guard the optional interfaces
+independently from the encoder fusions.
 
 
 `RPU_SOURCE_OPS=1` (or the diagnostic `lang` selector) also establishes the

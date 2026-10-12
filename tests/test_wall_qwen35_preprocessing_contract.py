@@ -62,6 +62,39 @@ def test_prompt_freezes_camera_order_embodiment_and_action_suffix() -> None:
     assert "Task: move\nInstruction: slowly" in mapped
 
 
+def test_h16_prompt_matches_frozen_dataset_v2_embodied_prologue() -> None:
+    from rpu_backend.adapters.wall_qwen35.profile import MIDTRAIN_PROFILE
+
+    prefix, suffix = wall_preprocessing.build_prompt(
+        "Pick a package, flip it to show the barcode, then pass it.",
+        state_string="0 1 2", action_horizon=MIDTRAIN_PROFILE.action_horizon,
+        embodiment_name=MIDTRAIN_PROFILE.embodiment_name,
+        frequency_hz=MIDTRAIN_PROFILE.frequency_hz,
+    )
+    expected_prologue = (
+        "<|im_start|>system\n"
+        "You are an embodied vision-language-action (VLA) model controlling "
+        "the robot with language instructions.\n"
+        " Embodiment: X2 EX001 Desktop\n"
+        " Camera Setup: front view, left wrist view, right wrist view,\n"
+        " Frequency: 32HZ\n Action Space: Rel EEF\n<|im_end|>\n"
+    )
+    assert prefix.startswith(expected_prologue)
+    assert suffix == "<|action|>" * 16
+
+
+def test_h32_profile_prologue_remains_byte_identical_to_legacy_default() -> None:
+    from rpu_backend.adapters.wall_qwen35.profile import LEGACY_PROFILE
+
+    legacy = wall_preprocessing.build_prompt("pick", state_string="0 1 2")
+    profiled = wall_preprocessing.build_prompt(
+        "pick", state_string="0 1 2",
+        embodiment_name=LEGACY_PROFILE.embodiment_name,
+        frequency_hz=LEGACY_PROFILE.frequency_hz,
+    )
+    assert profiled == legacy
+
+
 def test_prompt_rejects_out_of_profile_inputs() -> None:
     with pytest.raises(ValueError, match="camera order"):
         wall_preprocessing.build_prompt(
@@ -85,6 +118,13 @@ def test_prompt_rejects_out_of_profile_inputs() -> None:
         wall_preprocessing.build_prompt(
             " ".join(["word"] * 257), state_string="0"
         )
+    with pytest.raises(ValueError, match="checkpoint profile"):
+        wall_preprocessing.build_prompt(
+            "task", state_string="0", action_horizon=16,
+            embodiment_name="X2 ex001_desktop",
+        )
+    with pytest.raises(ValueError, match="32HZ"):
+        wall_preprocessing.build_prompt("task", state_string="0", frequency_hz=20)
 
 
 def test_dataset_v2_resize_is_one_rgb_bicubic_resize(
@@ -194,6 +234,38 @@ def _prepare_with_prefix(prefix_length: int):
         agent_pos_mask=torch.tensor([1] * 20 + [0] * 6),
         dof_mask=torch.tensor([1] * 20 + [0] * 6),
     )
+
+
+@pytest.mark.parametrize("horizon", [16, 32])
+def test_prepare_consumes_checkpoint_owned_embodied_prompt(horizon: int) -> None:
+    from rpu_backend.adapters.wall_qwen35.profile import LEGACY_PROFILE, MIDTRAIN_PROFILE
+
+    profile = {16: MIDTRAIN_PROFILE, 32: LEGACY_PROFILE}[horizon]
+    texts: list[str] = []
+
+    class RecordingTokenizer(_LengthTokenizer):
+        def __call__(self, values, **kwargs):
+            texts.append(values[0])
+            length = self.prefix_length + values[0].count("<|action|>")
+            return SimpleNamespace(
+                input_ids=torch.zeros((1, length), dtype=torch.int64),
+                attention_mask=torch.ones((1, length), dtype=torch.int64),
+            )
+
+    processor = SimpleNamespace(
+        image_processor=_FakeImageProcessor(), tokenizer=RecordingTokenizer(64),
+    )
+    prepared = wall_preprocessing.prepare_wall_qwen35_input(
+        processor, object(),
+        images={name: Image.new("RGB", (400, 300))
+                for name in wall_preprocessing.DEFAULT_CAMERAS},
+        instruction="pick the package", state=torch.zeros(26),
+        state_min=torch.full((26,), -1.0), state_delta=torch.full((26,), 2.0),
+        dataset_key="x2_normal", profile=profile,
+    )
+    assert prepared.input_ids.shape == (1, 64 + horizon)
+    assert all(f"Embodiment: {profile.embodiment_name}" in text for text in texts)
+    assert all("Frequency: 32HZ" in text for text in texts)
 
 
 def test_preprocess_profile_scopes_have_stable_semantic_boundaries(

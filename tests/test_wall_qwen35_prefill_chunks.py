@@ -9,7 +9,9 @@ from rpu_backend.adapters.wall_qwen35.runtime import _configure_prefill_chunks
 
 
 def test_legacy_does_not_touch_chunk_controls():
-    _configure_prefill_chunks(SimpleNamespace(), optimized=False)
+    state = SimpleNamespace()
+    _configure_prefill_chunks(state, optimized=False)
+    assert not hasattr(state, "prefill_require_whole_bucket")
 
 
 def test_optimized_prefill_replaces_generic_admission(monkeypatch):
@@ -21,13 +23,15 @@ def test_optimized_prefill_replaces_generic_admission(monkeypatch):
         monkeypatch.setattr(torch.ops.rpu, name,
                             lambda *args, name=name: calls.append((name, args)),
                             raising=False)
-    _configure_prefill_chunks(SimpleNamespace(handle=42), optimized=True)
+    state = SimpleNamespace(handle=42)
+    _configure_prefill_chunks(state, optimized=True)
     maximum = max(WALL_PREFIX_BUCKETS)
     assert calls == [
         ("qwen3_5_set_chunk_size_cap", (42, 0)),
         ("qwen3_5_set_chunk_envelope", (42, maximum, maximum)),
         ("qwen3_5_set_prefill_chunk_size", (42, 0)),
     ]
+    assert state.prefill_require_whole_bucket is True
 
 
 def test_native_cold_admission_failure_is_propagated(monkeypatch):
@@ -40,8 +44,10 @@ def test_native_cold_admission_failure_is_propagated(monkeypatch):
     monkeypatch.setattr(torch.ops.rpu, "qwen3_5_set_prefill_chunk_size",
                         lambda *args: pytest.fail("must stop on cold guard"),
                         raising=False)
+    state = SimpleNamespace(handle=42)
     with pytest.raises(RuntimeError, match="before the first forward"):
-        _configure_prefill_chunks(SimpleNamespace(handle=42), optimized=True)
+        _configure_prefill_chunks(state, optimized=True)
+    assert not hasattr(state, "prefill_require_whole_bucket")
 
 
 def test_wide_manifest_separates_only_mutually_exclusive_mixers():

@@ -43,19 +43,20 @@ _TRUE_ENV_VALUES = frozenset({"1", "true", "True", "on"})
 
 
 def _configure_prefill_chunks(text_state, *, optimized: bool) -> None:
-    """Cold Wall prefill envelope with automatic co-resident SPM admission."""
+    """Cold Wall prefill envelope with whole-bucket co-resident SPM admission."""
     if not optimized:
         return
     maximum = max(WALL_PREFIX_BUCKETS)
     handle = text_state.handle
     torch.ops.rpu.qwen3_5_set_chunk_size_cap(handle, 0)
     torch.ops.rpu.qwen3_5_set_chunk_envelope(handle, maximum, maximum)
-    # Prefer the whole bucket when it fits. The largest bucket can require two
-    # chunks beside Vision/Action persistent storage; the native planner owns
-    # that choice and preserves its kernel-validity and SPM safety checks.
-    # The physical bucket remains fixed, and the resolved chunk size is part of
-    # the prefill Graph signature. This is not a public exact chunk request.
+    # Native admission still checks kernel validity and current co-resident
+    # SPM. Optimized Wall requires one outer chunk for every physical bucket;
+    # reject a smaller resolved plan before entering a retained Graph instead
+    # of silently selecting a split plan after Vision/Action allocations grow.
+    # This is policy-owned state, not a public exact chunk request.
     torch.ops.rpu.qwen3_5_set_prefill_chunk_size(handle, 0)
+    text_state.prefill_require_whole_bucket = True
 
 
 def _configure_padded_embedding(text_owner, text_state) -> None:
@@ -495,6 +496,7 @@ class WallQwen35Runtime:
                 action_horizon=self.action_horizon,
                 state_bins=self.profile.state_bins,
                 image_targets=self.profile.image_targets,
+                profile=self.profile,
             )
 
     def _build_prefix(self, prepared: WallQwen35PreparedInput):

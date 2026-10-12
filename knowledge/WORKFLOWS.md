@@ -42,6 +42,27 @@ Use the [local H16/H32 integration receipt](../docs/validation/wall_qwen35_h16_2
 as bounded implementation evidence. Preserve its distinction between source
 parity, Graph lifecycle, request timing, and still-pending task-quality gates.
 
+For parcel-sorting open-loop, use the
+[documented sorting launcher](../docs/model_testing.md) and preserve the raw
+recording plus its download receipt. Read the episode's frozen metadata
+sidecar, and append its reference bracket to the same Task text in host
+preflight and live inference. Checkpoint-owned embodiment display/frequency
+must travel through the production runtime's input preparation, not only the
+preflight helper. The sorting raw future protocol compares model row `j` with
+master frame `anchor+1+j`; clip the final GT window without changing model
+horizon. Keep this separate from historical same-frame annotated-event and
+RTC/K-sweep protocols. MP4 encoding FPS is not sensor timestamp frequency.
+Report physical action errors by unit, and derive Graph-REPLAY timing subsets
+from actual per-request cache signatures/counters rather than discarding only
+the first request. A single episode supplies local diagnostic evidence, not
+closed-loop success or a release-quality certification.
+Use the [board-free HTML exporter](../examples/wall_openloop_html.py) to inspect
+saved trajectories locally. Preserve segment/frame alignment and clip raw
+26D chunks to their evaluated rows; compare stored GT only in the absolute
+14D space. Label 6D rotations and masked channels, keep channel error units
+separate, and embed chart assets so offline viewing needs no network. Do not
+check generated trajectories or dashboards into source control.
+
 For the [Wall WRC service](../docs/wall_qwen35_server.md), preserve the legacy
 observation anchor and current-sensor relative geometry while keeping H32,
 ten flow steps, x2_normal, and RTC delay <=8. Reject H16 before loading weights
@@ -215,17 +236,24 @@ Wall's three Graph labels use the common `rpu_wall_qwen35_` prefix with
 `vision`, `prefill` and `action` suffixes in both OPT modes. Labels are assigned
 before capture; generic Qwen3.5 naming and historical trace artifacts remain
 unchanged. Keep precision/step mode in execution metadata, not stage labels.
-Optimized Wall Prefill prefers one outer chunk per 64..384-row prefix bucket.
-Keep the cold 384-row envelope with automatic native planning: co-resident
-Vision/Action storage can make 384 rows require two 192-row chunks in one Graph.
+Optimized Wall Prefill requires one outer chunk per 64..384-row prefix bucket.
+Keep the cold 384-row envelope with native SPM admission and reject a smaller
+resolved chunk before valid-length updates or Graph capture. Both 320 and 384
+must use the complete-bucket fast path beside Vision/Action persistent storage.
 Resolve bucket plans against the current SPM budget before selecting a Graph;
-include resolved chunk size and tail topology in its identity. Split chunks use
-existing reference M-RoPE/attention and, where required, reference KV insertion;
-source RMSNorm/GDR and the internal 64-row recurrence remain active. Validate maximum 384-row SPM
+include resolved chunk size and tail topology in its identity. Preserve the
+internal 64-row GDN recurrence. Validate maximum 384-row SPM
 with Vision/Action co-resident, consumed KV/recurrent/conv state parity and
 cross-bucket A/B/A before citing speedups. Generic and split-mode envelopes stay
 at 128. Compare profiler-off warm Prefill and end-to-end timing separately from
 BUILD/install, because one chunk also selects SPM-resident inter-layer I/O.
+For wide fused GDN Prefill, declare the small conv carry before the large
+short-lived matrices and retain its conservative setup-through-projection
+lifetime. Check the production first-fit planner with all three persistent
+manifests resident; do not remove split-path SDPA scratch or shorten live
+intervals to make a bucket fit. Probe the four core Vision fusion interfaces
+separately from the optional merger/TP8 embedding interfaces so older matching
+SDKs retain their encoder fusions and use the existing small-operation paths.
 
 For GDN padding fills, keep the grid equal to `ceil(actual_elements/2048)`;
 extra blocks in the release fill asset can corrupt adjacent live Q/K rows.

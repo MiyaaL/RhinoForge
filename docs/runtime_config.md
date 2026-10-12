@@ -279,7 +279,7 @@ Optimized Vision/Prefill and both Action modes use
 physical segment under SDK-half bounded budgets, or fails before execution.
 The split Action invokes that one-step graph ten times. The larger Graph budget
 alone changes segmentation, not SPM chunks. Separately, optimized Wall Prefill
-binds a cold whole-bucket override (64..384 rows), retaining GDN's internal
+binds a cold whole-bucket requirement (64..384 rows), retaining GDN's internal
 64-row recurrence. It uses disjoint Full Attention/GDN scratch lifetimes above
 128 rows and rejects an SPM overflow without falling back to multiple chunks.
 Generic Qwen3.5 and the split Wall preset retain the128-row admission ceiling.

@@ -305,6 +305,16 @@ inline bool vision_fusion_enabled() {
     }();
     return enabled;
 }
+// Older SDKs provide the four encoder fusions without the optional merger
+// and TP8 embedding entries. Preserve their encoder path and load the two
+// additional programs only when the corresponding headers were feature-probed.
+inline bool vision_small_items_fusion_enabled() {
+#ifdef RPU_HAS_SOURCE_VISION_SMALL_ITEMS_FUSION
+    return vision_fusion_enabled();
+#else
+    return false;
+#endif
+}
 }  // namespace rpu_source_ops
 
 #ifdef RPU_HAS_SOURCE_OPS

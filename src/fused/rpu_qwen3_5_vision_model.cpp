@@ -695,7 +695,7 @@ void Qwen3_5VisionModel::emit_step0() {
         // Manifest-owned scratch, serialized before patch embedding. No reset
         // or immediate DMA: these nodes belong to the same retained Graph.
         const uint32_t output = addr(0, "wall_embedding");
-#ifdef RPU_HAS_SOURCE_VISION_FUSION
+#ifdef RPU_HAS_SOURCE_VISION_SMALL_ITEMS_FUSION
         if (qwen35_vision_source::fusion() && embedding_output_rows_ % 64 == 0) {
             // Eight cores gather contiguous row slices into their own SPM;
             // one eight-channel scatter writes the whole padded prefix.
@@ -962,7 +962,7 @@ void Qwen3_5VisionModel::emit_merger() {
             // (3) reinterpret [len, hidden] → [m, hidden*4]（只改 M/K，字节等价）+ fc1
             //     COL 线性 (partition=1)。⚠️ fc1 必 col、fc2 必 row，两者维度对 col/row
             //     约束双满足、assert 拦不住，只能靠角色手工钉死。
-#ifdef RPU_HAS_SOURCE_VISION_FUSION
+#ifdef RPU_HAS_SOURCE_VISION_SMALL_ITEMS_FUSION
             if (qwen35_vision_source::fusion()) {
                 // (3)+(4) in one program: fc1 with the erf GELU applied to
                 // each output tile before its only store (bit-identical).

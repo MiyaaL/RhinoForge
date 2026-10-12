@@ -264,6 +264,8 @@ def build_prompt(
     dataset_key: str = "x2_normal",
     robot_id: str | int = DEFAULT_ROBOT_ID,
     action_horizon: int = ACTION_HORIZON,
+    embodiment_name: str | None = None,
+    frequency_hz: int = 32,
 ) -> tuple[str, str]:
     if tuple(camera_names) != DEFAULT_CAMERAS:
         raise ValueError(f"Wall Qwen3.5 requires camera order {DEFAULT_CAMERAS!r}")
@@ -296,6 +298,15 @@ def build_prompt(
         raise ValueError(
             "initial Wall Qwen3.5 profile admits only robot_id='10070'"
         )
+    if embodiment_name is not None:
+        expected_embodiment = {
+            16: "X2 EX001 Desktop", 32: "X2 ex001_desktop",
+        }[action_horizon]
+        if embodiment_name != expected_embodiment:
+            raise ValueError("Wall embodied prompt must match the checkpoint profile")
+        embodiment = embodiment_name
+    if isinstance(frequency_hz, bool) or frequency_hz != 32:
+        raise ValueError("Wall embodied prompt requires the frozen 32HZ frequency")
     camera_setup = "".join(f" {CAMERA_LABELS[name]}," for name in camera_names)
     prologue = (
         "<|im_start|>system\n"
@@ -303,7 +314,7 @@ def build_prompt(
         "the robot with language instructions."
         f"\n Embodiment: {embodiment}"
         f"\n Camera Setup:{camera_setup}"
-        "\n Frequency: 32HZ"
+        f"\n Frequency: {frequency_hz}HZ"
         "\n Action Space: Rel EEF"
         "\n<|im_end|>\n"
     )
@@ -811,6 +822,8 @@ def prepare_wall_qwen35_input(
         action_horizon, state_bins, image_targets = (
             profile.action_horizon, profile.state_bins, profile.image_targets
         )
+    embodiment_name = None if profile is None else profile.embodiment_name
+    frequency_hz = 32 if profile is None else profile.frequency_hz
     if tuple(image_targets) != (224, 224, 224):
         raise ValueError("Wall image execution admits three 224-long-edge targets")
 
@@ -822,6 +835,7 @@ def prepare_wall_qwen35_input(
         prefix, postfix = build_prompt(
             instruction, camera_names, state_string=state_string,
             dataset_key=dataset_key, robot_id=robot_id, action_horizon=action_horizon,
+            embodiment_name=embodiment_name, frequency_hz=frequency_hz,
         )
 
     values = []

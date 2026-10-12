@@ -2941,6 +2941,13 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
             // phase 3: one head's owner may consume z/write output while the
             // other head is still preparing chunks. Only completed conv pads
             // and the subsequent output projection can alias GDR scratch.
+            if (wide_prefill) {
+                // Keep the small carry beside the other long-lived setup
+                // buffers. A conservative earlier start avoids placing it
+                // above the short-lived conv/query matrices, where it would
+                // split the free range needed by the large output projection.
+                decls.push_back(BP("gdn_c_fused_cs", Kc * lconv, 1, 6));
+            }
             decls.insert(decls.end(), {
                 BP("gdn_c_z", CS * lval, 1, 3),
                 BP("gdn_c_b", CS * n_bg, 1, 3), BP("gdn_c_a", CS * n_bg, 1, 3),
@@ -2949,7 +2956,10 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
                 BP("gdn_c_v_pad", (hist + CS) * lval, 1, 2),
                 BP("gdn_c_query", CS * lkey, 2, 3), BP("gdn_c_key", CS * lkey, 2, 3),
                 BP("gdn_c_value", CS * lval, 2, 3),
-                BP("gdn_c_fused_cs", Kc * lconv, 2, 6),
+            });
+            if (!wide_prefill)
+                decls.push_back(BP("gdn_c_fused_cs", Kc * lconv, 2, 6));
+            decls.insert(decls.end(), {
                 BP("gdn_c_fused_scratch",
                    qwen35_lang_source::fusion_scratch_bytes() / DWIDTH, 3, 5),
                 BP("gdn_c_gated", CS * lval, 3, 6),
@@ -3039,7 +3049,7 @@ int64_t Qwen3_5Model::subclass_layout_hash() const {
             static_cast<int64_t>(
                 rpu_source_ops::configuration().lang_ops.mask));
         if (rpu_source_ops::lang_fusion_enabled()) {
-            hash = detail::layout_mix(hash, 0x47445202);
+            hash = detail::layout_mix(hash, 0x47445203);
             hash = detail::layout_mix(hash, get_debug_export());
         }
     }

@@ -25,6 +25,8 @@ class WallQwen35Profile:
     use_state_string_representation: bool = True
     has_propri_projection: bool = True
     max_seq_length: int = 780
+    embodiment_name: str = "X2 ex001_desktop"
+    frequency_hz: int = 32
 
     @property
     def fp16_residual_scale(self) -> int:
@@ -41,6 +43,7 @@ MIDTRAIN_PROFILE = WallQwen35Profile(
     name="v0929-h16", action_horizon=16, state_bins=512,
     rtc_rope_gap=10, action_normalizer_per_step=True,
     has_propri_projection=False,
+    embodiment_name="X2 EX001 Desktop",
 )
 
 
@@ -60,6 +63,16 @@ The saved effective pipeline overrides the top-level training data resolution.
         epilogue = processors["epilogue"]["params"]
         rtc = epilogue["rtc_train"]
         resolution = processors["vision"]["params"]["resolution"]
+        text = processors["text"]["params"]
+        embodiment_type = (dataset.get("globals") or {}).get("embodiment_type")
+        # Dataset-V2's embodied prologue resolves the physical type before the
+        # canonical dataset name. The H32 checkpoint has no type override;
+        # retain the frozen x2_normal display/frequency constants as fallback.
+        embodiment_name = (text.get("embodiment_type_to_name") or {}).get(
+            embodiment_type,
+            (text.get("robot_name_mapping") or {}).get("x2_normal", "X2 ex001_desktop"),
+        )
+        frequency_hz = (text.get("freq_mapping") or {}).get("x2_normal", 32)
         horizon = int(task["action_horizon_flow"])
         expected = {16: MIDTRAIN_PROFILE, 32: LEGACY_PROFILE}.get(horizon)
         if expected is None:
@@ -77,6 +90,8 @@ The saved effective pipeline overrides the top-level training data resolution.
             has_propri_projection=expected.has_propri_projection,
             use_state_string_representation=bool(task["use_state_string_representation"]),
             max_seq_length=int(epilogue["max_seq_length"]),
+            embodiment_name=embodiment_name,
+            frequency_hz=int(frequency_hz),
         )
         if (int(task["action_horizon"]) != horizon
                 or int(dataset["window"]["action_horizon"]) != horizon

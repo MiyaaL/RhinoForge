@@ -1301,7 +1301,10 @@ def _parse_episode(
     instruction_source: str,
     max_requests: int,
     action_horizon: int | None = None,
+    evaluation_protocol: str = "annotated_events",
 ) -> dict[str, Any]:
+    if evaluation_protocol not in ("annotated_events", "sorting_raw_future"):
+        raise ValueError(f"unknown evaluation protocol: {evaluation_protocol}")
     episode = dataset_dir.name
     trajectory_path = dataset_dir / f"{episode}.json"
     instruction_path = dataset_dir / "instruction.json"
@@ -1359,7 +1362,40 @@ def _parse_episode(
     base_instruction = str(episode_instruction.get("instruction") or "").strip()
     if not base_instruction:
         raise ValueError("episode base instruction is empty")
-    raw_events = episode_instruction.get(instruction_source)
+    episode_meta = None
+    episode_meta_path = None
+    prediction_frame_offset = 0
+    if evaluation_protocol == "sorting_raw_future":
+        episode_meta_path = dataset_dir / "openloop_meta.json"
+        episode_meta = json.loads(episode_meta_path.read_text(encoding="utf-8"))
+        expected = {
+            "schema_version": 1,
+            "episode": episode,
+            "raw_frames": len(trajectory),
+            "action_horizon": action_horizon,
+            "frame_axis": "raw",
+            "prediction_frame_offset": 1,
+        }
+        for key, value in expected.items():
+            if type(episode_meta.get(key)) is not type(value) or episode_meta[key] != value:
+                raise ValueError(f"sorting episode metadata {key!r} must equal {value!r}")
+        blocks = episode_meta.get("frame_meta_blocks")
+        if not isinstance(blocks, list) or len(blocks) != len(trajectory):
+            raise ValueError("sorting metadata must provide one meta block per raw frame")
+        for block in blocks:
+            if not isinstance(block, str) or "\n" in block or "\r" in block or (
+                block and not (block.startswith(" [") and block.endswith("]"))
+            ):
+                raise ValueError("sorting metadata contains an invalid reference meta block")
+        base_instruction = str(episode_meta.get("base_instruction") or "").strip()
+        if not base_instruction or len(trajectory) < 2:
+            raise ValueError("sorting requires a base instruction and at least two recorded frames")
+        prediction_frame_offset = 1
+        # This is an evaluation span, not a fabricated human event annotation.
+        # The frozen training action window starts strictly after the anchor.
+        raw_events = {f"0 {len(trajectory) - 1}": ""}
+    else:
+        raw_events = episode_instruction.get(instruction_source)
     if not isinstance(raw_events, dict) or not raw_events:
         raise ValueError(
             f"episode has no instruction source {instruction_source!r}"
@@ -1444,7 +1480,30 @@ def _parse_episode(
         "segments": segments,
         "frames": frames,
         "video_metadata": video_metadata,
+        "evaluation_protocol": evaluation_protocol,
+        "prediction_frame_offset": prediction_frame_offset,
+        "episode_meta": episode_meta,
+        "episode_meta_path": episode_meta_path,
     }
+
+
+def _segment_instruction(parsed: dict[str, Any], segment: dict[str, Any]) -> dict[str, str]:
+    task = parsed["base_instruction"]
+    if parsed.get("evaluation_protocol") == "sorting_raw_future":
+        task += parsed["episode_meta"]["frame_meta_blocks"][int(segment["start"])]
+    return {"task": task, "detail": segment["caption"]}
+
+
+def _segment_ground_truth(parsed: dict[str, Any], segment: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+    start = int(segment["start"]) + int(parsed.get("prediction_frame_offset", 0))
+    stop = start + int(segment["eval_steps"])
+    if start < 0 or stop > len(parsed["trajectory"]) or stop <= start:
+        raise ValueError("open-loop ground-truth window is outside the recorded trajectory")
+    frames = np.arange(start, stop, dtype=np.int64)
+    target = np.stack([
+        _ground_truth_absolute14(parsed["trajectory"][int(frame)]) for frame in frames
+    ]).astype(np.float32)
+    return target, frames
 
 
 def _host_prefix_preflight(
@@ -1502,10 +1561,7 @@ def _host_prefix_preflight(
                 name: frames[start]
                 for name, frames in parsed["frames"].items()
             }
-            instruction = {
-                "task": parsed["base_instruction"],
-                "detail": segment["caption"],
-            }
+            instruction = _segment_instruction(parsed, segment)
             prepared = prepare_wall_qwen35_input(
                 processor,
                 position_model,
@@ -2056,6 +2112,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset-key", choices=("x2_normal",), default="x2_normal")
     parser.add_argument("--robot-id", default="10070")
     parser.add_argument("--instruction-source", default="distribute")
+    parser.add_argument(
+        "--evaluation-protocol", choices=("annotated_events", "sorting_raw_future"),
+        default="annotated_events",
+        help="sorting: full raw episode, frozen meta prompts, GT begins at anchor+1",
+    )
     parser.add_argument("--inference-steps", type=int, default=None,
                         help="Euler steps (default: checkpoint; overrides must match its profile)")
     parser.add_argument("--max-requests", "--max-events", dest="max_requests", type=int, default=0)
@@ -2128,6 +2189,14 @@ def main() -> int:
         profile_plan = _plan_torch_profile(args, output_dir)
         hw_perf_meta = _plan_hw_perf(args, output_dir)
 
+    board_preimport_check = None
+    if not args.check_config and args.evaluation_protocol == "sorting_raw_future":
+        from wall_openloop_board import wait_for_board_idle
+
+        # Loading the native backend initializes the device runtime. Check
+        # occupancy before that import as well as before model installation.
+        board_preimport_check = wait_for_board_idle()
+
     from rpu_backend.api import WallQwen35Policy
 
     opt = _configure_execution_runtime()
@@ -2161,6 +2230,7 @@ def main() -> int:
         instruction_source=args.instruction_source,
         max_requests=args.max_requests,
         action_horizon=action_horizon,
+        evaluation_protocol=args.evaluation_protocol,
     )
     prefix_preflight, request_input_receipts = _host_prefix_preflight(
         checkpoint, parsed, dataset_key=args.dataset_key, robot_id=args.robot_id
@@ -2230,6 +2300,14 @@ def main() -> int:
         "normalizer": args.dataset_key,
         "robot_id": args.robot_id,
         "instruction_source": args.instruction_source,
+        "evaluation_protocol": parsed["evaluation_protocol"],
+        "prediction_frame_offset": parsed["prediction_frame_offset"],
+        "episode_metadata": (
+            {"path": str(parsed["episode_meta_path"]),
+             "sha256": _sha256(parsed["episode_meta_path"]),
+             "reference": parsed["episode_meta"].get("provenance")}
+            if parsed["episode_meta_path"] is not None else None
+        ),
         "base_instruction": parsed["base_instruction"],
         "action_horizon": action_horizon,
         "checkpoint_profile": profile.name,
@@ -2243,8 +2321,11 @@ def main() -> int:
         "recorded_frames": len(parsed["trajectory"]),
         "annotated_events": len(parsed["events"]),
         "recorded_media_fps": parsed["video_metadata"]["face_view"]["fps"],
-        "prompt_frequency_contract": "32HZ",
-        "alignment": "video frame i == trajectory row i; no resampling",
+        "prompt_frequency_contract": f"{profile.frequency_hz}HZ",
+        "alignment": (
+            "video frame i == trajectory row i; no resampling; "
+            f"prediction row j uses master[anchor+{parsed['prediction_frame_offset']}+j]"
+        ),
         "video_metadata": parsed["video_metadata"],
         "image_resize": {
             "algorithm": "dataset_v2_smart_resize",
@@ -2261,6 +2342,7 @@ def main() -> int:
         "agent_pos_mask": MASK26.tolist(),
         "dof_mask": MASK26.tolist(),
         "controlled_evaluation": True,
+        "board_preimport_check": board_preimport_check,
         "wall_qwen35_opt": opt,
         "graph_plan": [1, 1, 1] if opt else [3, 3, profile.inference_steps],
         "action_execution": {
@@ -2346,9 +2428,14 @@ def main() -> int:
             f"{hw_perf_meta['output_dir']}",
             flush=True,
         )
-    print("[wall-qwen35-openloop] installing policy on RPU", flush=True)
-    install_started = time.perf_counter()
     try:
+        if args.evaluation_protocol == "sorting_raw_future":
+            from wall_openloop_board import wait_for_board_idle
+
+            common_meta["board_idle_check"] = wait_for_board_idle()
+            _json_dump(output_dir / "meta.json", common_meta)
+        print("[wall-qwen35-openloop] installing policy on RPU", flush=True)
+        install_started = time.perf_counter()
         policy.to("rpu")
     except BaseException:
         runtime_stack.close()
@@ -2380,10 +2467,7 @@ def main() -> int:
                     name: frames[start]
                     for name, frames in parsed["frames"].items()
                 },
-                "instruction": {
-                    "task": parsed["base_instruction"],
-                    "detail": segment["caption"],
-                },
+                "instruction": _segment_instruction(parsed, segment),
                 "proprioception": state,
                 "agent_pos_mask": MASK26,
                 "dof_mask": MASK26,
@@ -2429,13 +2513,7 @@ def main() -> int:
             absolute = _relative26_to_absolute14(relative, state)
             eval_steps = int(segment["eval_steps"])
             predicted_eval = absolute[:eval_steps].copy()
-            target = np.stack(
-                [
-                    _ground_truth_absolute14(parsed["trajectory"][frame])
-                    for frame in range(start, start + eval_steps)
-                ]
-            ).astype(np.float32)
-            frame_numbers = np.arange(start, start + eval_steps, dtype=np.int64)
+            target, frame_numbers = _segment_ground_truth(parsed, segment)
             metrics = _absolute14_metrics(predicted_eval, target)
             graph = _policy_graph_stats(policy)
             if graph["preprocess"] is not None:
@@ -2507,6 +2585,8 @@ def main() -> int:
                         flow_noise[request_index].tobytes()
                     ).hexdigest(),
                     "prediction_steps": eval_steps,
+                    "gt_start": int(frame_numbers[0]),
+                    "gt_stop": int(frame_numbers[-1]) + 1,
                     "seconds": request_seconds,
                     **metrics,
                     "graph": graph,
@@ -2543,7 +2623,8 @@ def main() -> int:
             _json_dump(output_dir / "segments.json", segment_results)
             print(
                 f"[wall-qwen35-openloop] request {request_index + 1}/"
-                f"{len(parsed['segments'])} frames=[{start},{start + eval_steps}) "
+                f"{len(parsed['segments'])} anchor={start} "
+                f"gt_frames=[{int(frame_numbers[0])},{int(frame_numbers[-1]) + 1}) "
                 f"prefix={prefix_preflight[request_index]['prefix_length']} "
                 f"L1={metrics['abs14_l1']:.6f} "
                 f"rot={metrics['rotation_geodesic_deg']:.3f}deg "
@@ -2578,11 +2659,19 @@ def main() -> int:
             "absolute dual-arm [L_xyz,L_rpy,L_gripper,R_xyz,R_rpy,R_gripper]"
         ),
         "raw_policy_output": f"physical relative [requests,{action_horizon},26]",
-        "ground_truth_source": "recorded master arm fields at the same frame index",
+        "ground_truth_source": (
+            "recorded master arm fields; "
+            f"prediction frame offset={parsed['prediction_frame_offset']} after observation anchor"
+        ),
         "plot": plot,
         "final_graph": segment_results[-1]["graph"],
     }
     _json_dump(output_dir / "meta.json", final_meta)
+    from wall_openloop_reporting import build_openloop_report, format_openloop_report
+
+    report = build_openloop_report(final_meta, segment_results)
+    _json_dump(output_dir / "report.json", report)
+    print(format_openloop_report(report), flush=True)
     print(
         f"[wall-qwen35-openloop] DONE: requests={len(segment_results)}, "
         f"steps={len(prediction_concat)}, overall abs14 "
