@@ -36,6 +36,10 @@ for argument in "$@"; do
             printf '%s\n' '冻结 metadata 来自 openloop_meta.json；输出 run.log、report.json、meta.json 和预测/GT。'
             printf '%s\n' '运行配置与 start_server_shunfeng.sh 共用 scripts/shunfeng_profile.sh（checkpoint、步数、RPU 开关、rpu_ops 库），'
             printf '%s\n' '但 open-loop 不含 RTC、使用 episode 自带任务文本。沿用下列基础选项；--check/--dry-run 仅做板外输入检查。'
+            printf '%s\n' 'Profiling 默认关闭，指定目录才开启对应的 profile（会拉长时延，最终时延请不带 profiling 重跑）：'
+            printf '%s\n' '  --torch-profile-dir DIR  每个请求一个 Torch trace'
+            printf '%s\n' '  --hw-perf-dir DIR        r4 硬件 kernel/DMA Chrome trace'
+            echo
             exec bash "$SCRIPT_DIR/run_wall_qwen35_openloop.sh" --help
             ;;
         --check|--dry-run)

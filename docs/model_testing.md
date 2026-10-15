@@ -380,7 +380,14 @@ For the downloaded parcel-sorting episode, use the dedicated launcher:
 ```bash
 bash run_wall_qwen35_shunfeng_openloop.sh --check
 bash run_wall_qwen35_shunfeng_openloop.sh
+bash run_wall_qwen35_shunfeng_openloop.sh --max-requests 4 \
+  --torch-profile-dir /mnt/nvme/miyaa/work/prof/shunfeng_torch_profile \
+  --hw-perf-dir /mnt/nvme/miyaa/work/prof/shunfeng_hwperf
 ```
+
+Profiling is off by default; `--torch-profile-dir` and `--hw-perf-dir` each
+enable only their own profiler. Both directories are handed back to the caller
+after the run.
 
 This launcher reuses `run_wall_qwen35_openloop.sh` with
 `--evaluation-protocol sorting_raw_future`. It shares

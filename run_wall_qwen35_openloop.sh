@@ -700,15 +700,23 @@ set -e
 status=${pipeline_status[0]}
 ((status == 0 && pipeline_status[1] != 0)) && status=${pipeline_status[1]}
 # Post-process even a failed run, without changing its exit status or file modes.
-if ((profile_enabled && (use_sudo || EUID == 0))); then
+if (((profile_enabled || hw_perf_enabled) && (use_sudo || EUID == 0))); then
     PROFILE_OWNER_COMMAND=()
     ((EUID == 0)) || PROFILE_OWNER_COMMAND=(sudo)
-    if "${PROFILE_OWNER_COMMAND[@]}" test -d "$TORCH_PROFILE_DIR"; then
+    if ((profile_enabled)) && "${PROFILE_OWNER_COMMAND[@]}" test -d "$TORCH_PROFILE_DIR"; then
         if ! "${PROFILE_OWNER_COMMAND[@]}" find -P "$TORCH_PROFILE_DIR" -maxdepth 1 \
             -type f -name 'qwen35_generate_flow_action_batch_*.trace.json.gz' \
             -exec chown --no-dereference hx:hx -- {} + \
             || ! "${PROFILE_OWNER_COMMAND[@]}" chown --no-dereference hx:hx -- "$TORCH_PROFILE_DIR"; then
             printf '[wall-qwen35-openloop] warning: could not restore Torch profile ownership to hx:hx\n' >&2
+        fi
+    fi
+    if ((hw_perf_enabled)) && "${PROFILE_OWNER_COMMAND[@]}" test -d "$HW_PERF_DIR"; then
+        if ! "${PROFILE_OWNER_COMMAND[@]}" find -P "$HW_PERF_DIR" -maxdepth 1 \
+            -type f -name 'rpu_hwperf_*.json' \
+            -exec chown --no-dereference hx:hx -- {} + \
+            || ! "${PROFILE_OWNER_COMMAND[@]}" chown --no-dereference hx:hx -- "$HW_PERF_DIR"; then
+            printf '[wall-qwen35-openloop] warning: could not restore hardware trace ownership to hx:hx\n' >&2
         fi
     fi
 fi
