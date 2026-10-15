@@ -2,7 +2,8 @@
 """Serve the controlled Wall Qwen3.5 profile with the x2robot WebSocket wire.
 
 Startup installs one policy before opening the listener. /healthz indicates
-installation and process identity, not Graph warmup or robot-task validation.
+installation and process identity, not robot-task validation. Graphs build
+lazily on first use unless --warmup-buckets builds them before the listener opens.
 RTC is opt-in and implements training-time hard prefix pinning only.
 """
 
@@ -26,6 +27,9 @@ import time
 LOG = logging.getLogger("wall_qwen35_server")
 DEFAULT_CHECKPOINT = "/mnt/nvme/miyaa/work/ckpt/qwen35_2B_0_200000"
 DEFAULT_INSTRUCTION = "Pick a package, flip it to show the barcode, then pass it."
+# X2 desktop cameras in protocol order. The Vision Graph signature follows the
+# resized patch grid, so warmup images must have the client's aspect ratios.
+DEFAULT_WARMUP_IMAGE_SIZES = "1280x720,640x480,640x480"
 
 
 def backend_stage_status(root: str | None) -> dict:
@@ -103,6 +107,29 @@ def dependency_status() -> dict:
     return result
 
 
+def parse_warmup_buckets(value):
+    text = value.strip().lower()
+    if text in ("none", "auto"):
+        return text
+    try:
+        return tuple(sorted({int(item) for item in text.split(",")}))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "--warmup-buckets takes none, auto, or a comma list such as 448,512") from None
+
+
+def parse_image_sizes(value):
+    sizes = []
+    for item in value.split(","):
+        width, _, height = item.strip().lower().partition("x")
+        if not (width.isdigit() and height.isdigit() and int(width) > 0 and int(height) > 0):
+            raise argparse.ArgumentTypeError(f"image size must be WIDTHxHEIGHT: {item!r}")
+        sizes.append((int(width), int(height)))
+    if len(sizes) != 3:
+        raise argparse.ArgumentTypeError("--warmup-image-sizes needs three sizes in camera order")
+    return tuple(sizes)
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default=Path(DEFAULT_CHECKPOINT))
@@ -113,6 +140,12 @@ def parse_args(argv=None):
                         help="cold execution step count (default: 10); saved checkpoint remains unchanged")
     parser.add_argument("--check-config", action="store_true", help="check host dependencies/configuration without loading weights or RPU")
     parser.add_argument("--instruction", default=DEFAULT_INSTRUCTION)
+    parser.add_argument("--warmup-buckets", type=parse_warmup_buckets, default="none",
+                        help="build Graphs before listening: none (default), auto (every prefix bucket "
+                             "a request can reach), or a comma list such as 448,512")
+    parser.add_argument("--warmup-image-sizes", type=parse_image_sizes,
+                        default=parse_image_sizes(DEFAULT_WARMUP_IMAGE_SIZES),
+                        help=f"client camera WIDTHxHEIGHT in protocol order (default: {DEFAULT_WARMUP_IMAGE_SIZES})")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be in [1,65535]")
@@ -131,6 +164,117 @@ def wire_profile_for_policy(policy):
     return WireProfile(action_horizon=policy.action_horizon,
                        num_flow_steps=policy.num_flow_steps,
                        max_inference_delay=policy.checkpoint_profile.rtc_max_delay)
+
+
+def select_warmup_buckets(requested, buckets, min_prefix):
+    """Return the prefix buckets to build; ``auto`` is every reachable bucket.
+
+    ``min_prefix`` is the shortest admitted prompt (one-word instruction, every
+    state bin one digit). Longer instructions reach each higher bucket up to the
+    profile maximum; the client chooses the instruction, so all of them count.
+    """
+    reachable = tuple(bucket for bucket in buckets if bucket >= min_prefix)
+    if requested == "none":
+        return ()
+    if requested == "auto":
+        return reachable
+    unreachable = sorted(set(requested) - set(reachable))
+    if unreachable:
+        raise ValueError(f"warmup buckets {unreachable} are outside the reachable buckets {list(reachable)}")
+    return tuple(requested)
+
+
+def warmup_instruction(prefix_length, bucket, *, max_words=256):
+    """Return the shortest ``x x ...`` instruction whose prompt lands in ``bucket``."""
+    low, high = 1, max_words
+    while low < high:
+        middle = (low + high) // 2
+        if prefix_length(" ".join(["x"] * middle)) > bucket - 64:
+            high = middle
+        else:
+            low = middle + 1
+    instruction = " ".join(["x"] * low)
+    length = prefix_length(instruction)
+    if not bucket - 64 < length <= bucket:
+        raise RuntimeError(f"cannot size a warmup prompt for prefix bucket {bucket}; nearest is {length}")
+    return instruction, length
+
+
+def _graph_caches(policy):
+    runtime = policy._runtime
+    fusion = runtime.base_model.model
+    return {
+        "vision": fusion.visual._rpu_vision_graph_cache,
+        "prefill": fusion.language_model._rpu_qwen3_5.prefill_graph_cache,
+        "action": runtime.action_expert._rpu_qwen3_5.action_graph_cache,
+    }
+
+
+def _graph_counts(cache):
+    entries = list(cache.snapshot())
+    return {"size": cache.size(),
+            "recaptures": sum(int(entry.recapture_count) for entry in entries),
+            "replays": sum(int(entry.replay_count) for entry in entries)}
+
+
+def warm_policy(policy, *, requested, rtc_enabled, image_sizes):
+    """Build every Vision/Prefill/Action Graph a request can select, then prove REPLAY.
+
+    Otherwise each prefix bucket and RTC delay pays its BUILD (0.5-2.6 s) on the
+    first robot request that selects it.
+    """
+    if requested == "none":
+        return
+    import numpy as np
+    from PIL import Image
+
+    started = time.perf_counter()
+    runtime = policy._runtime
+    profile = policy.checkpoint_profile
+    images = {name: Image.new("RGB", size, (128, 128, 128))
+              for name, size in zip(policy.camera_names, image_sizes)}
+    # Every state bin 0 is the shortest state text, so instruction padding alone
+    # reaches every bucket from the lowest one up.
+    state = np.array(runtime._state_min, dtype=np.float32).reshape(-1)
+
+    def prefix_length(instruction):
+        return int(runtime._prepare(images=images, instruction=instruction, state=state,
+                                    agent_pos_mask=None, dof_mask=None).prefix_length)
+
+    buckets = select_warmup_buckets(requested, profile.prefix_buckets, prefix_length("x"))
+    prompts = [warmup_instruction(prefix_length, bucket) for bucket in buckets]
+    delays = range(profile.rtc_max_delay + 1 if rtc_enabled else 1)
+
+    def run_all():
+        for instruction, length in prompts:
+            chunk = None
+            for delay in delays:
+                rtc = {"rtc_prefix_actions": chunk.actions, "inference_delay": delay} if delay else {}
+                output = policy.predict_action_chunk(images=images, instruction=instruction,
+                                                     proprioception=state, noise_seed=0, **rtc)
+                if output.prefix_length != length:
+                    raise RuntimeError(f"warmup prefix {output.prefix_length} != planned {length}")
+                if delay == 0:
+                    chunk = output
+
+    run_all()
+    # Vision installs on the first prefix forward, so its cache exists only now.
+    caches = _graph_caches(policy)
+    if caches["vision"].max_entries() < len(buckets):
+        raise RuntimeError(
+            f"warming {len(buckets)} prefix buckets needs QWEN3_5_VISION_GRAPH_MAX_ENTRIES >= {len(buckets)}: "
+            "the in-Graph embedding makes the Vision signature follow the prefix bucket")
+    built = {name: _graph_counts(cache) for name, cache in caches.items()}
+    run_all()
+    for name, cache in caches.items():
+        after = _graph_counts(cache)
+        before = built[name]
+        if (after["size"] != before["size"] or after["recaptures"] != before["recaptures"]
+                or after["replays"] <= before["replays"] or not cache.cache_invariant_ok()):
+            raise RuntimeError(f"{name} GraphCache did not retain its warmup signatures: {before} -> {after}")
+    LOG.info("graph warmup buckets=%s prefixes=%s rtc_delays=0..%d entries=%s in %.1f s",
+             list(buckets), [length for _, length in prompts], len(delays) - 1,
+             {name: counts["size"] for name, counts in built.items()}, time.perf_counter() - started)
 
 
 def predict_response(policy, request, *, rtc_enabled, default_instruction, wire_profile=None):
@@ -228,6 +372,9 @@ def main(argv=None) -> int:
     report = {"checkpoint": str(args.checkpoint), "checkpoint_exists": checkpoint_exists,
               "host": args.host, "port": args.port, "rtc": args.rtc,
               "instruction": args.instruction.strip(), "dataset_key": "x2_normal",
+              "warmup_buckets": (args.warmup_buckets if isinstance(args.warmup_buckets, str)
+                                 else list(args.warmup_buckets)),
+              "warmup_image_sizes": [f"{width}x{height}" for width, height in args.warmup_image_sizes],
               "robot_id": "10070", "num_flow_steps": args.num_flow_steps,
               "required_wire_profile": {"action_horizons": [16, 32], "action_dim": 26,
                                         "response_rows": [17, 33]},
@@ -264,6 +411,8 @@ def main(argv=None) -> int:
         # changing or bypassing that policy admission.
         wire_profile_for_policy(policy)
         policy.to("rpu")
+        warm_policy(policy, requested=args.warmup_buckets, rtc_enabled=args.rtc,
+                    image_sizes=args.warmup_image_sizes)
         asyncio.run(serve_policy(policy, args))
     finally:
         policy.close()

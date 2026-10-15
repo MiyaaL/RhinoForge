@@ -1131,8 +1131,12 @@ int main() {
                          256277, 299, 320));
   assert(!embedding_plan(true, 0x123400, 0x567800, 0x40002000,
                          256277, 321, 320));
+  // ABI 11 widens the Wall prefix envelope from 384 to 512 rows (CES v1010).
+  constexpr std::uint32_t max_rows = rpu_ops::abi::version >= 11 ? 512 : 384;
+  assert(embedding_plan(true, 0x123400, 0x567800, 0x40002000,
+                        256277, 299, max_rows));
   assert(!embedding_plan(true, 0x123400, 0x567800, 0x40002000,
-                         256277, 299, 385));
+                         256277, 299, max_rows + 1));
 }
 ''', sdk=True, defines=("RPU_HAS_SOURCE_EMBEDDING=1",))
 

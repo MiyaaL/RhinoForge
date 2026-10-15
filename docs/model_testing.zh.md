@@ -124,7 +124,7 @@ checkpoint 配置必须保持字节不变，准入会校验哈希；`config.yml`
 **已安装**的 `rpu_backend`；仅修改源码不会更新该安装包。从当前源码重建并安装后运行：
 
 ```bash
-source /home/hx/miyaa/work/env.sh
+source /mnt/nvme/miyaa/work/src/runtime/env.sh
 CMAKE_PREFIX_PATH=/home/hx/.local/opt/rhino-launch-kernel-v1.0.0-linux-aarch64 \
   python -m pip install . --no-build-isolation -Cbuild.tool-args=-j2
 bash run_wall_qwen35_openloop.sh --max-requests 1
@@ -178,7 +178,7 @@ AllReduce 也按原图边界调用，以保留逐图执行的归约几何。通�
 Wall runtime 在 Vision/Text 前及 Text 后、Graph 捕获范围之外释放临时 SPM，
 保留持久状态，避免 Action priming 遗留的临时区叠加到下一次 packed Vision 分配上。
 
-板上命令默认使用 `sudo`，并 source `/home/hx/miyaa/work/env.sh`。输出包含与参考脚本
+板上命令默认使用 `sudo`，并 source `/mnt/nvme/miyaa/work/src/runtime/env.sh`。输出包含与参考脚本
 兼容的 NumPy 文件名、物理单位指标、精确 profile provenance 和 retained-Graph
 诊断。脚本会在 Python 启动前固定多 handle 所需的冷配置
 `RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN=1`。确定性 CPU noise seed schedule 会明确记录

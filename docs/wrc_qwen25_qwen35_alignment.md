@@ -2,6 +2,10 @@
 
 更新日期：2026-10-09。
 
+> 2026-10-15：`start_server_wrc_qwen35_2B.sh` 与 `stop_server_wrc_qwen35_2B.sh` 已删除。
+> 当前分拣服务是 [`start_server_shunfeng.sh`](../start_server_shunfeng.sh)（CES v1010 30k，见
+> [运行说明](wall_qwen35_server.md)）。下表保留为 2026-10-09 的历史对比。
+
 比较基线是 2026-08-12 交付包的 WRC 服务配置，以及当前
 `start_server_wrc_qwen35_2B.sh --rtc` 的默认配置（没有额外环境覆盖）。
 表中的“已对齐”指接口或配置已对齐，不表示已经通过板上数值、时延或真机任务验收。
@@ -38,13 +42,13 @@
 
 ```bash
 # 无板预检，不启动模型服务。
-bash start_server_wrc_qwen35_2B.sh --rtc --check
+bash start_server_shunfeng.sh --check
 
-# 开启支持 RTC 的服务。
-bash start_server_wrc_qwen35_2B.sh --rtc
+# 开启服务（始终支持 RTC）。
+bash start_server_shunfeng.sh
 
 # 停止该服务。
-bash stop_server_wrc_qwen35_2B.sh
+bash start_server_shunfeng.sh --stop
 ```
 
 这套配置对齐任务指令、相机顺序、物理状态 / 动作语义、服务协议以及 RTC
@@ -69,6 +73,6 @@ bash stop_server_wrc_qwen35_2B.sh
 
 - 旧基线：[服务 TOML](/home/hx/miyaa/work/src/rpu_backend-wall-oss-delivery-4.0.1rc9-20260812/config/executor_wrc_rtc_huixi.toml)、[旧启动脚本](/home/hx/miyaa/work/src/rpu_backend-wall-oss-delivery-4.0.1rc9-20260812/scripts/start_huixi_server.sh)、[旧服务源码](/home/hx/miyaa/work/src/rpu_backend-wall-oss-delivery-4.0.1rc9-20260812/serve.py)。TOML 的 `[input]` 中示例图片和 seed 是样例 / 预建图输入，不能视为当天快递请求的记录。
 - 训练配置：[旧 checkpoint config.yml](/mnt/nvme/miyaa/work/ckpt/qwen25_4B_wrc_sf_v728_0_15000/config.yml)、[新 checkpoint config.yml](/mnt/nvme/miyaa/work/ckpt/qwen35_2B_0_200000/config.yml)。旧 RoPE gap=10 是配置证据，不是运行日志直接证明。
-- 当前服务：[启动脚本](../start_server_wrc_qwen35_2B.sh)、[协议与几何](../examples/wall_qwen35_protocol.py)、[预处理](../python/rpu_backend/adapters/wall_qwen35/preprocessing.py)、[策略 API](../python/rpu_backend/api/wall_qwen35.py)、[运行说明](wall_qwen35_server.md)。旧模型的 `delta_action=true` 与新服务 metadata 的 `false` 位于不同语义层；实际对外响应均经过绝对 EE14 转换。
+- 当前服务：[启动脚本](../start_server_shunfeng.sh)、[协议与几何](../examples/wall_qwen35_protocol.py)、[预处理](../python/rpu_backend/adapters/wall_qwen35/preprocessing.py)、[策略 API](../python/rpu_backend/api/wall_qwen35.py)、[运行说明](wall_qwen35_server.md)。旧模型的 `delta_action=true` 与新服务 metadata 的 `false` 位于不同语义层；实际对外响应均经过绝对 EE14 转换。
 - 构建验证：[本地构建记录](../.local/wall-qwen35-server/build_receipt.json)。159 项由 147 项相关回归、11 项进程管理测试和 1 项真实 WebSocket + FakePolicy 测试组成；不包含 RPU 模型推理或机器人执行。`--check` 也不加载权重、不验证设备 Graph。
 - 原离线入口：[open-loop 脚本](../run_wall_qwen35_openloop.sh)、[open-loop runner](../examples/wall_qwen35_openloop.py)。

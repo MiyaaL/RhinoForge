@@ -1,103 +1,83 @@
-# WRC Qwen3.5 local service
+# Wall Qwen3.5 SF sorting service
 
-The repository-root `start_server_wrc_qwen35_2B.sh` and
-`stop_server_wrc_qwen35_2B.sh` launch and stop one local Wall policy. The server
-uses the legacy x2robot binary WebSocket/msgpack wire. This is a controlled
-evaluation entry point; the checkpoint's existing source-only status and
-numeric-blocked vision opt-in still apply. A successful start does not certify
+The repository-root `start_server_shunfeng.sh` launches and stops one local
+Wall policy: the CES v1010 SF package-sorting service, the local twin of the
+5090 `start_server.sh` (same checkpoint and port 43001, optional `--dump` in the
+5090 alignment format). The server uses the legacy x2robot binary
+WebSocket/msgpack wire through `examples/wall_qwen35_server.py`. This is a
+controlled evaluation entry point; a successful start does not certify
 parcel-sorting task quality.
 
 The WRC wire adapter derives its horizon from the exactly admitted policy:
-H32 returns the observation anchor plus 32 actions (33 rows), and the exact H16
-`2606mid-v0929-all-direction/1_76693` checkpoint returns the anchor plus 16
-actions (17 rows). Metadata advertises the actual response length and execution
+H32 returns the observation anchor plus 32 actions (33 rows), and the H16
+checkpoints (`2606mid-v0929-all-direction/1_76693`, CES v1010) return the anchor
+plus 16 actions (17 rows). Metadata advertises the actual response length and execution
 step count. `--check` inspects dependencies, paths and stage file formats; it
 reports the allowed wire envelope separately and defers checkpoint/profile
 admission to startup. A successful `--check` does not admit a checkpoint.
 
 ```bash
 # Check dependencies/configuration without loading weights or using the board.
-bash start_server_wrc_qwen35_2B.sh --check
-bash start_server_wrc_qwen35_2B.sh --rtc --check
-bash start_server_wrc_qwen35_2B.sh --num-flow-steps 8 --check
+bash start_server_shunfeng.sh --check
 
-# Start in the background, waiting for model installation and the HTTP listener.
-bash start_server_wrc_qwen35_2B.sh
-bash stop_server_wrc_qwen35_2B.sh
+# Start in the background, waiting for Graph warmup and the HTTP listener.
+bash start_server_shunfeng.sh
+bash start_server_shunfeng.sh --stop
 
-# Enable training-time RTC for this process.
-bash start_server_wrc_qwen35_2B.sh --rtc
-bash stop_server_wrc_qwen35_2B.sh
+# Also record 5090-format alignment dumps (under /mnt/nvme/miyaa/work/openloop).
+bash start_server_shunfeng.sh --dump
 ```
 
-Use `--foreground` to stay attached, `--no-sudo` when device permissions are
-already available, and `--checkpoint`, `--host`, `--port`, or `--instruction`
-to change explicit launch settings. Both scripts accept `--state-dir`; use the
-same directory for start and stop. Changing RTC requires stopping and starting
-the process. `--rtc` enables support; each request's `use_rtc` selects whether
-to use a prefix. An ordinary first request is valid in an RTC-enabled service.
-`--num-flow-steps 8` binds an eight-step execution candidate at startup;
-the default remains ten steps and the saved checkpoint is not modified.
-Changing this count also requires a fresh process. An eight-step execution
-does not inherit the ten-step numerical or Graph evidence. New checkpoint
-identities, including CES v1010, still require separate exact admission and
+The launcher shares `scripts/shunfeng_profile.sh` with
+`run_wall_qwen35_shunfeng_openloop.sh`: checkpoint, eight flow steps, source
+operators with Language and Vision fusion, deferred Graph completion, and the
+code sources. Both RhinoForge and rpu_ops main are editable installs in the
+`ENV_SH` environment (default `/mnt/nvme/miyaa/work/src/runtime/env.sh`); the
+installed rpu_ops prefix supplies `librpu_ops`, the Launch library and the
+operator asset, and the runtime directory supplies the `server_shunfeng.py`
+entry point. Set `RPU_QWEN35_VISION_FUSION=0` or
+`RPU_WALL_QWEN35_DEFERRED_GRAPHS=0` before launch to select the unfused or
+synchronous arm. Install the `vla` and `serving` extras in that environment if
+missing.
+
+The service always enables training-time RTC. `--rtc` enables support; each
+request's `use_rtc` selects whether to use a prefix, and an ordinary first
+request is valid. It requires matching Python/native code with RTC ABI 1; an
+old native extension fails before loading model weights. Changing RTC or the
+flow-step count requires a fresh process; the saved checkpoint is not modified.
+New checkpoint identities still require separate exact admission and
 validation; the H16 wire extension does not bypass those guards.
 
-The separate `start_server_wrc_qwen35_v1010.sh` wrapper binds CES 30k, H16,
-eight steps, training-time RTC and the full task instruction on port 43001.
-It selects the isolated ABI-11 diagnostic package, unfused Vision and fused
-Language. It waits for the board to become idle before importing the native
-backend; `--check` performs host checks without waiting or using the board.
-This candidate has not completed whole-policy numerical or Graph validation.
-
-`start_server_shunfeng.sh` is the local twin of the 5090 SF sorting service
-(same CES deployment and port, optional `--dump` in the 5090 format). It
-defaults to fused Vision and `RPU_WALL_QWEN35_DEFERRED_GRAPHS=1`; set either
-variable to `0` before launch to restore the unfused or synchronous arm.
-
-The environment activation and runtime assets follow the existing open-loop
-wrapper. Install the `vla` and `serving` extras in that environment if missing.
-With `--rtc`, the service requires matching Python/native code with RTC ABI 1;
-an old native extension fails before loading model weights.
-
-The wrapper defaults to the local package at
-`.local/wall-qwen35-server/python/rpu_backend`, printed at startup. It contains
-links to the current Python sources, the rebuilt `rpu_backend.so`, and that
-build's matching `rpu_ops_identity.json`. Set
-`WALL_QWEN35_SERVER_PYTHON_ROOT` to override the parent `python` directory.
-Both Python and native code are selected from this stage: the server gives it
-priority for `rpu_backend` and its submodules, including when the activated
-environment has an editable RhinoForge finder. Merely adding a build directory
-to `PYTHONPATH` is insufficient. The installed open-loop package and environment
-are not replaced. Rebuild and refresh the native library and identity sidecar
-together after changing C++ code; source links do not rebuild native code.
-
-`WALL_QWEN35_OPT=1` and `RPU_SOURCE_OPS=1` remain the launch defaults. The shell
-preserves explicit `RPU_QWEN35_VISION_FUSION`, `RPU_QWEN35_LANG_FUSION`, and
-`RPU_QWEN35_ACTION_FUSION` values across environment activation and forwards
-them to the child; otherwise each defaults to `RPU_SOURCE_OPS`.
-The shell
-sets all six Graph/SDK budgets before Python starts because Rhino Launch fixes
-its buffer-pool limits when the native extension loads. The optimized values
-are Graph 32768 entries / 8 MiB commands / 64 MiB instructions and SDK 65536 /
-16 MiB / 128 MiB; `WALL_QWEN35_OPT=0` uses 8192 / 4 / 32 and 65536 / 8 / 64.
-`--rtc` uses a conservative larger preset for the extra clean/suffix
-conditioning: SDK 131072 / 32 / 256. The soft Graph settings remain
-32768 / 8 / 64; single-segment admission uses half of the SDK pools, giving an
-effective 65536 / 16 / 128. This allocation budget has not yet been validated
-for a single-segment Graph on the board. The API checks the native extension's
-load-time SDK snapshot and rejects attempts to enlarge it after import.
-`--rtc` rejects `WALL_QWEN35_OPT=0` and forces `RPU_QWEN35_ACTION_FUSION=0` and
-`RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=0`: per-token RTC time conditioning
-cannot use whole-chunk fused Ada conditioning. Source selection and language
-fusion remain unchanged.
+The launcher sets all six Graph/SDK budgets before Python starts because Rhino
+Launch fixes its buffer-pool limits when the native extension loads. RTC uses
+Graph 32768 entries / 8 MiB commands / 64 MiB instructions and the larger SDK
+preset 131072 / 32 MiB / 256 MiB for the extra clean/suffix conditioning;
+single-segment admission uses half of the SDK pools, an effective
+65536 / 16 / 128. Without RTC the runtime selects SDK 65536 / 16 / 128
+(`WALL_QWEN35_OPT=0`: Graph 8192 / 4 / 32, SDK 65536 / 8 / 64). The API checks
+the native extension's load-time SDK snapshot and rejects attempts to enlarge
+it after import. RTC rejects `WALL_QWEN35_OPT=0` and forces
+`RPU_QWEN35_ACTION_FUSION=0` and `RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=0`:
+per-token RTC time conditioning cannot use whole-chunk fused Ada conditioning.
+Source selection and language fusion remain unchanged.
 
 The manager records boot ID, PID, process start ticks, and argv. Stop verifies
 that identity and uses a pidfd, so stale state cannot kill a reused PID. It
 waits for graceful SIGTERM; `--force` explicitly allows SIGKILL after timeout.
-Logs and process state default to `logs/wrc_qwen35_2B/`. It does not record raw
+Logs and process state go to
+`/mnt/nvme/miyaa/work/openloop/v1010_shunfeng_rpu/server_<port>/`. It does not record raw
 camera observations or action requests. `/healthz` returns `ready` and `pid`
-only after policy installation; lazy Graph warmup begins with real requests.
+only after policy installation. By default Graphs build lazily on the first
+request that selects them (about 0.5-2.6 s each). `--warmup-buckets auto` builds
+every prefix bucket a request can reach (from a one-word instruction with
+one-digit state bins up to the profile maximum) for every allowed RTC delay
+before the listener opens, then replays the set once and fails startup unless
+each cache kept its entries. `--warmup-image-sizes` (default
+`1280x720,640x480,640x480`) must match the client cameras, because the Vision
+signature follows the resized patch grid. CES puts the embedding in the Vision
+Graph, so set `QWEN3_5_VISION_GRAPH_MAX_ENTRIES` to at least the bucket count.
+`start_server_shunfeng.sh` enables both; on the X2 cameras this is buckets
+384/448/512, 33 Graphs, about 15 s.
 `/metadata` and the first WebSocket message describe the protocol.
 
 ## Alignment with the August 12 Qwen2.5 service

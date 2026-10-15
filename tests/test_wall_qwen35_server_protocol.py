@@ -472,3 +472,132 @@ assert fractions.Fraction(1, 2).numerator == 1
 '''
     subprocess.run([sys.executable, "-c", code, str(ROOT / "examples/wall_qwen35_server.py"), str(tmp_path)],
                    capture_output=True, text=True, check=True)
+
+
+def test_warmup_argument_parsing():
+    assert server.parse_warmup_buckets(" AUTO ") == "auto"
+    assert server.parse_warmup_buckets("512, 448,448") == (448, 512)
+    assert server.parse_image_sizes(server.DEFAULT_WARMUP_IMAGE_SIZES) == ((1280, 720), (640, 480), (640, 480))
+    for bad in ("448,x", ""):
+        with pytest.raises(Exception, match="warmup-buckets"):
+            server.parse_warmup_buckets(bad)
+    for bad in ("1280x720,640x480", "1280x720,640x0,640x480", "1280*720,640x480,640x480"):
+        with pytest.raises(Exception):
+            server.parse_image_sizes(bad)
+
+
+def test_warmup_selects_every_reachable_bucket():
+    buckets = (64, 128, 192, 256, 320, 384, 448, 512)
+    assert server.select_warmup_buckets("none", buckets, 375) == ()
+    assert server.select_warmup_buckets("auto", buckets, 375) == (384, 448, 512)
+    assert server.select_warmup_buckets("auto", buckets, 385) == (448, 512)
+    assert server.select_warmup_buckets((448, 512), buckets, 375) == (448, 512)
+    with pytest.raises(ValueError, match=r"\[320\]"):
+        server.select_warmup_buckets((320, 448), buckets, 375)
+
+
+@pytest.mark.parametrize("tokens_per_word", [1, 2, 3])
+def test_warmup_instruction_lands_inside_each_bucket(tokens_per_word):
+    def prefix_length(instruction):
+        return 372 + tokens_per_word * len(instruction.split())
+
+    for bucket in (384, 448, 512):
+        instruction, length = server.warmup_instruction(prefix_length, bucket)
+        assert set(instruction.split()) == {"x"}
+        assert bucket - 64 < length <= bucket == ((length + 63) // 64) * 64
+        assert length == prefix_length(instruction)
+    with pytest.raises(RuntimeError, match="bucket 320"):
+        server.warmup_instruction(prefix_length, 320)
+
+
+class _WarmCache:
+    def __init__(self, limit):
+        self.limit, self.entries = limit, {}
+
+    def hit(self, signature):
+        if signature in self.entries:
+            self.entries[signature].replay_count += 1
+            return
+        if len(self.entries) >= self.limit:
+            self.entries.pop(next(iter(self.entries)))
+        self.entries[signature] = SimpleNamespace(replay_count=0, recapture_count=0)
+
+    def snapshot(self):
+        return list(self.entries.values())
+
+    def size(self):
+        return len(self.entries)
+
+    def max_entries(self):
+        return self.limit
+
+    def cache_invariant_ok(self):
+        return True
+
+
+def _warm_policy_fake(*, vision_limit=8, action_limit=72):
+    caches = {"vision": _WarmCache(vision_limit), "prefill": _WarmCache(24), "action": _WarmCache(action_limit)}
+    calls = []
+
+    def prepare(*, images, instruction, state, agent_pos_mask, dof_mask):
+        assert [image.size for image in images.values()] == [(1280, 720), (640, 480), (640, 480)]
+        assert state.shape == (26,) and agent_pos_mask is None and dof_mask is None
+        return SimpleNamespace(prefix_length=374 + len(instruction.split()))
+
+    class Policy:
+        camera_names = ("face_view", "left_wrist_view", "right_wrist_view")
+        checkpoint_profile = SimpleNamespace(prefix_buckets=(64, 128, 192, 256, 320, 384, 448, 512),
+                                             rtc_max_delay=8)
+        _runtime = SimpleNamespace(
+            _prepare=prepare, _state_min=np.zeros(26, dtype=np.float32),
+            base_model=SimpleNamespace(model=SimpleNamespace(
+                visual=SimpleNamespace(_rpu_vision_graph_cache=caches["vision"]),
+                language_model=SimpleNamespace(_rpu_qwen3_5=SimpleNamespace(
+                    prefill_graph_cache=caches["prefill"])))),
+            action_expert=SimpleNamespace(_rpu_qwen3_5=SimpleNamespace(action_graph_cache=caches["action"])))
+
+        def predict_action_chunk(self, *, images, instruction, proprioception, noise_seed,
+                                 rtc_prefix_actions=None, inference_delay=0):
+            length = prepare(images=images, instruction=instruction, state=proprioception,
+                             agent_pos_mask=None, dof_mask=None).prefix_length
+            bucket = ((length + 63) // 64) * 64
+            for name, signature in (("vision", bucket), ("prefill", bucket), ("action", (bucket, inference_delay))):
+                caches[name].hit(signature)
+            calls.append((bucket, inference_delay, rtc_prefix_actions))
+            return SimpleNamespace(actions=("chunk", bucket, inference_delay), prefix_length=length)
+
+    return Policy(), caches, calls
+
+
+def test_warm_policy_builds_every_bucket_and_delay_then_replays():
+    policy, caches, calls = _warm_policy_fake()
+    server.warm_policy(policy, requested="auto", rtc_enabled=True,
+                       image_sizes=server.parse_image_sizes(server.DEFAULT_WARMUP_IMAGE_SIZES))
+    combos = [(bucket, delay) for bucket in (384, 448, 512) for delay in range(9)]
+    assert [(bucket, delay) for bucket, delay, _ in calls] == combos * 2
+    # RTC delays pin the bucket's own delay-0 chunk, like a real follow-up request.
+    assert all(prefix == (None if delay == 0 else ("chunk", bucket, 0)) for bucket, delay, prefix in calls)
+    assert {name: cache.size() for name, cache in caches.items()} == {"vision": 3, "prefill": 3, "action": 27}
+    assert all(entry.replay_count >= 1 for cache in caches.values() for entry in cache.snapshot())
+
+
+def test_warm_policy_without_rtc_runs_only_delay_zero():
+    policy, caches, calls = _warm_policy_fake()
+    server.warm_policy(policy, requested=(448,), rtc_enabled=False,
+                       image_sizes=server.parse_image_sizes(server.DEFAULT_WARMUP_IMAGE_SIZES))
+    assert [(bucket, delay) for bucket, delay, _ in calls] == [(448, 0), (448, 0)]
+
+
+def test_warm_policy_rejects_vision_cache_smaller_than_bucket_set():
+    policy, _, calls = _warm_policy_fake(vision_limit=1)
+    with pytest.raises(RuntimeError, match="QWEN3_5_VISION_GRAPH_MAX_ENTRIES >= 3"):
+        server.warm_policy(policy, requested="auto", rtc_enabled=True,
+                           image_sizes=server.parse_image_sizes(server.DEFAULT_WARMUP_IMAGE_SIZES))
+    assert len(calls) == 3 * 9  # Vision installs lazily: checked after the build pass, before verifying.
+
+
+def test_warm_policy_fails_when_a_cache_evicts_warm_signatures():
+    policy, _, _ = _warm_policy_fake(action_limit=20)
+    with pytest.raises(RuntimeError, match="action GraphCache did not retain"):
+        server.warm_policy(policy, requested="auto", rtc_enabled=True,
+                           image_sizes=server.parse_image_sizes(server.DEFAULT_WARMUP_IMAGE_SIZES))

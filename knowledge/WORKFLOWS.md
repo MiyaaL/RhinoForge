@@ -88,7 +88,7 @@ saved trajectories locally. Preserve segment/frame alignment and clip raw
 separate, and embed chart assets so offline viewing needs no network. Do not
 check generated trajectories or dashboards into source control.
 
-For the [Wall WRC service](../docs/wall_qwen35_server.md), preserve the legacy
+For the [Wall SF sorting service](../docs/wall_qwen35_server.md), preserve the legacy
 observation anchor and current-sensor relative geometry while keeping the
 checkpoint-owned H32 or H16 horizon, x2_normal, and RTC delay
 <=8. Bind the execution count at creation (default ten, explicit eight) and
@@ -101,8 +101,10 @@ eight-step numerical evidence. RTC changes time conditions,
 attention visibility, every-step pinning, and velocity together. Include delay
 in Graph identity and refresh prefix contents through mutable DMA; D0 keeps
 the original loop. Require matching native RTC ABI and cold fusion controls
-before weight loading. Process readiness means installation, not Graph warmup
-or task-quality approval. Validate numerical parity and BUILD/REPLAY on the
+before weight loading. Process readiness means installation, plus Graph warmup
+only when `--warmup-buckets` is set; it never means task-quality approval.
+Warmup must cover every reachable prefix bucket and RTC delay at the client's
+camera geometry, with a Vision cache at least that wide. Validate numerical parity and BUILD/REPLAY on the
 board before changing the checkpoint's model-support status.
 
 For Wall language conv/GDR fusion, follow the

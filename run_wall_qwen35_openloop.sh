@@ -3,7 +3,7 @@ set -Eeuo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-ENV_SH="${ENV_SH:-/mnt/nvme/miyaa/work/env.sh}"
+ENV_SH="${ENV_SH:-/mnt/nvme/miyaa/work/src/runtime/env.sh}"
 DATASET_DIR="${DATASET_DIR:-/mnt/nvme/miyaa/work/dataset/20260122-day-put_spoon_to_bowl@MASTER_SLAVE_MODE@2026_01_22_18_19_18}"
 CHECKPOINT_PATH="${CHECKPOINT_PATH:-/mnt/nvme/miyaa/work/ckpt/qwen35_2B_2606mid-v0929-all-direction/1_76693/}"
 # Preserve explicit caller choices even if ENV_SH supplies different defaults.

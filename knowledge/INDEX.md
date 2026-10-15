@@ -6,7 +6,7 @@ and source remain authoritative; see [the schema](SCHEMA.md) and
 
 ## Canonical public documents
 
-- [Wall WRC server and RTC](../docs/wall_qwen35_server.md): legacy x2robot wire,
+- [Wall SF sorting server and RTC](../docs/wall_qwen35_server.md): legacy x2robot wire,
   process ownership, Qwen3.5 alignment, training-time prefix semantics, and
   pending device-validation gates.
 

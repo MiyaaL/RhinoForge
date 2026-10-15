@@ -8,17 +8,17 @@ set -Eeuo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# The deployment (checkpoint, steps, RPU switches, code and runtime sources) is
+# shared with run_wall_qwen35_shunfeng_openloop.sh.
+# shellcheck source=scripts/shunfeng_profile.sh
+source "$SCRIPT_DIR/scripts/shunfeng_profile.sh"
+APP_DIR="$SHUNFENG_RUNTIME_DIR/shunfeng"
+# RUN_ROOT only receives logs, process state and dumps.
 RUN_ROOT="${RUN_ROOT:-/mnt/nvme/miyaa/work/openloop/v1010_shunfeng_rpu}"
 SERVER_PORT="${PORT:-43001}"
 SERVER_HOST="${BIND_HOST:-0.0.0.0}"
-CHECKPOINT="${CHECKPOINT_PATH:-/mnt/nvme/miyaa/work/ckpt/qwen35_2B_v1010_midtrain_30k}"
-STAGE="${WALL_QWEN35_SERVER_PYTHON_ROOT:-/mnt/nvme/miyaa/work/openloop/v1010_runtime/python_v4}"
-SDK_ROOT="${SDK_ROOT:-/mnt/nvme/miyaa/work/openloop/v1010_runtime/sdk}"
-ENV_SH="${ENV_SH:-/mnt/nvme/miyaa/work/env.sh}"
-# Fused Vision (868 rows, fixed SDK) and deferred Vision/Prefill completion both
-# replay the recorded 170 requests byte-identically to the unfused synchronous arm.
-VISION_FUSION="${RPU_QWEN35_VISION_FUSION:-1}"
-DEFERRED_GRAPHS="${RPU_WALL_QWEN35_DEFERRED_GRAPHS:-1}"
+CHECKPOINT="$SHUNFENG_CHECKPOINT"
+ENV_SH="$SHUNFENG_ENV_SH"
 START_TIMEOUT="${START_TIMEOUT:-600}"
 INSTRUCTION='Pick a package, flip it to show the barcode, then pass it. [dir: r2l; speed: fast; quality: good; control_mode: model-base]'
 STATE_DIR="$RUN_ROOT/server_$SERVER_PORT"
@@ -40,7 +40,8 @@ Local additions (the server needs root for /dev/rpu):
   --stop    Stop the owned server, then hand its logs and dumps back to you.
   --check   Board-free configuration check; loads no weights.
 Environment: PORT, BIND_HOST, DUMP_QUEUE_SIZE (8), DUMP_MIN_FREE_GIB (1),
-START_TIMEOUT (600 s, includes waiting for another board owner).
+START_TIMEOUT (600 s, includes waiting for another board owner and Graph warmup),
+WARMUP_BUCKETS (auto = every reachable prefix bucket; none; or e.g. 448,512).
 EOF
 }
 
@@ -74,37 +75,34 @@ if (( SERVER_DUMP_ENABLED )) && [[ "$SERVER_DUMP_DIR" != /mnt/nvme/miyaa/work/op
     echo 'Dump directory must be under /mnt/nvme/miyaa/work/openloop' >&2
     exit 2
 fi
-for required in "$RUN_ROOT/server_shunfeng.py" "$RUN_ROOT/alignment_dump_storage.py" \
-    "$CHECKPOINT/model.safetensors" "$STAGE/rpu_backend/rpu_backend.so" \
-    "$SDK_ROOT/lib/librpu_ops.so" "$SDK_ROOT/lib/rhinoOpLib_rhinoforge_v1.0.0.ref"; do
-    [[ -r "$required" ]] || { echo "missing: $required" >&2; exit 1; }
-done
-
 set +u
 # shellcheck disable=SC1090
 source "$ENV_SH" >/dev/null
 set -u
 PYTHON_BIN="$CONDA_PREFIX/bin/python"
 TORCH_LIB_DIR="$("$PYTHON_BIN" -c 'from pathlib import Path; import torch; print(Path(torch.__file__).resolve().parent / "lib")')"
+RPU_OPS_PREFIX="$(shunfeng_rpu_ops_prefix "$PYTHON_BIN")" || exit 1
+for required in "$APP_DIR/server_shunfeng.py" "$APP_DIR/alignment_dump_storage.py" \
+    "$CHECKPOINT/model.safetensors" \
+    "$RPU_OPS_PREFIX/lib/librpu_ops.so" "$RPU_OPS_PREFIX/lib/rhinoOpLib_rhinoforge_v1.0.0.ref"; do
+    [[ -r "$required" ]] || { echo "missing: $required" >&2; exit 1; }
+done
 DUMP_ARGS=()
 if (( SERVER_DUMP_ENABLED )); then
     DUMP_ARGS=(--dump --dump-dir "$SERVER_DUMP_DIR"
                --dump-queue-size "${DUMP_QUEUE_SIZE:-8}"
                --dump-min-free-gib "${DUMP_MIN_FREE_GIB:-1}")
 fi
-# RPU runtime of the CES v1010 profile with RTC: source ops, Language fusion,
-# unfused Vision (868 rows), Action fusion and pre-reduce gate off, RTC budgets.
+# The shared RPU switches plus the RTC Graph/SDK budgets, which Rhino Launch
+# fixes when the native extension loads.
 ENV_ARGS=(
     "PATH=$CONDA_PREFIX/bin:$PATH" "CONDA_PREFIX=$CONDA_PREFIX" "TZ=Asia/Shanghai"
-    "LD_LIBRARY_PATH=$SDK_ROOT/lib:$CONDA_PREFIX/lib:$TORCH_LIB_DIR"
-    "PYTHONPATH=$STAGE" "WALL_QWEN35_SERVER_PYTHON_ROOT=$STAGE" "RHINOFORGE_ROOT=$SCRIPT_DIR"
-    "RPU_OPS_LIBRARY=$SDK_ROOT/lib/librpu_ops.so"
-    "RPU_KERNEL_LIB_PATH=$SDK_ROOT/lib/rhinoOpLib_rhinoforge_v1.0.0.ref"
-    "RHINO_LAUNCH_LIB_DIR=$SDK_ROOT/lib"
-    "RPU_SOURCE_OPS=1" "WALL_QWEN35_OPT=1" "RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN=1"
-    "RPU_QWEN35_LANG_FUSION=1" "RPU_QWEN35_VISION_FUSION=$VISION_FUSION" "RPU_QWEN35_ACTION_FUSION=0"
-    "RPU_WALL_QWEN35_DEFERRED_GRAPHS=$DEFERRED_GRAPHS"
-    "RPU_QWEN35_WALL_FUSED_SILU_MUL=0" "RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=0"
+    "LD_LIBRARY_PATH=$RPU_OPS_PREFIX/lib:$CONDA_PREFIX/lib:$TORCH_LIB_DIR"
+    "RHINOFORGE_ROOT=$SCRIPT_DIR"
+    "RPU_OPS_LIBRARY=$RPU_OPS_PREFIX/lib/librpu_ops.so"
+    "RPU_KERNEL_LIB_PATH=$RPU_OPS_PREFIX/lib/rhinoOpLib_rhinoforge_v1.0.0.ref"
+    "RHINO_LAUNCH_LIB_DIR=$RPU_OPS_PREFIX/lib"
+    "${SHUNFENG_RPU_ENV[@]}"
     "RPU_GRAPH_MAX_SEGMENT_ENTRIES=32768" "RPU_GRAPH_MAX_SEGMENT_COMMAND_MB=8"
     "RPU_GRAPH_MAX_SEGMENT_INSTRUCTION_MB=64"
     "LKN_MAX_BATCH_ENTRIES=131072" "LKN_KD_BUF_MB=32" "LKN_INSTR_BUF_MB=256"
@@ -112,9 +110,12 @@ ENV_ARGS=(
     "PYTHONDONTWRITEBYTECODE=1" "PYTHONUNBUFFERED=1" "TOKENIZERS_PARALLELISM=false"
     "HF_HUB_OFFLINE=1" "TRANSFORMERS_OFFLINE=1" "HF_DATASETS_OFFLINE=1"
 )
-SERVER_ARGS=("$PYTHON_BIN" -u "$RUN_ROOT/server_shunfeng.py"
+SERVER_ARGS=("$PYTHON_BIN" -u "$APP_DIR/server_shunfeng.py"
     --checkpoint "$CHECKPOINT" --host "$SERVER_HOST" --port "$SERVER_PORT"
-    --instruction "$INSTRUCTION" --num-flow-steps 8 --rtc "${DUMP_ARGS[@]}")
+    --instruction "$INSTRUCTION" --num-flow-steps "$SHUNFENG_FLOW_STEPS" --rtc "${DUMP_ARGS[@]}"
+    # Build every reachable prefix bucket x RTC delay before listening; the
+    # client may send a longer instruction than the default and cross 448.
+    --warmup-buckets "${WARMUP_BUCKETS:-auto}")
 
 if [[ "$ACTION" == check ]]; then
     exec /usr/bin/env "${ENV_ARGS[@]}" "${SERVER_ARGS[@]}" --check-config

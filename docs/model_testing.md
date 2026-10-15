@@ -159,7 +159,7 @@ It uses the installed `rpu_backend`, not the source-tree Python package. After
 changing the adapter or native code, use the same Python environment to rebuild:
 
 ```bash
-source /home/hx/miyaa/work/env.sh
+source /mnt/nvme/miyaa/work/src/runtime/env.sh
 CMAKE_PREFIX_PATH=/home/hx/.local/opt/rhino-launch-kernel-v1.0.0-linux-aarch64 \
   python -m pip install . --no-build-isolation -Cbuild.tool-args=-j2
 bash run_wall_qwen35_openloop.sh --max-requests 1
@@ -244,7 +244,7 @@ and after Text, preserving persistent state while preventing a previous Action
 priming call's workspace from accumulating under the next packed Vision call.
 
 The live commands use `sudo` by default for board access and source
-`/home/hx/miyaa/work/env.sh`. Their output includes reference-compatible NumPy
+`/mnt/nvme/miyaa/work/src/runtime/env.sh`. Their output includes reference-compatible NumPy
 filenames, physical-unit metrics, exact-profile provenance, and retained-Graph
 diagnostics. Before Python starts, the wrapper fixes the cold multi-handle
 setting `RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN=1`. Every run exports the exact
@@ -378,15 +378,19 @@ for final latency measurements.
 For the downloaded parcel-sorting episode, use the dedicated launcher:
 
 ```bash
-bash run_wall_qwen35_sorting_openloop.sh --check --no-sudo
-bash run_wall_qwen35_sorting_openloop.sh
+bash run_wall_qwen35_shunfeng_openloop.sh --check
+bash run_wall_qwen35_shunfeng_openloop.sh
 ```
 
 This launcher reuses `run_wall_qwen35_openloop.sh` with
-`--evaluation-protocol sorting_raw_future`. Its local default is the
-2026-09-24 Fuzhou episode ending `22_42_56` under
-`/mnt/nvme/miyaa/work/dataset`, and the exact admitted H16
-`qwen35_2B_2606mid-v0929-all-direction/1_76693` checkpoint. The original ten
+`--evaluation-protocol sorting_raw_future`. It shares
+`scripts/shunfeng_profile.sh` with `start_server_shunfeng.sh`: the CES v1010
+`qwen35_2B_v1010_midtrain_30k` checkpoint, eight flow steps, the same RPU
+switches, and the same installed rpu_ops library, Launch library and operator
+asset. It differs from the service only where the protocol requires: no RTC,
+the episode's own task text, the runtime's non-RTC Graph/SDK budgets, and
+Graphs built on first use. Its local default is the 2026-09-24 Fuzhou episode
+ending `22_42_56` under `/mnt/nvme/miyaa/work/dataset`. The original ten
 recording files are unchanged; `download_manifest.json` records their remote
 checksums. `openloop_meta.json` contains frozen per-frame metadata brackets
 and source/configuration checksums. The selected recording has collector
