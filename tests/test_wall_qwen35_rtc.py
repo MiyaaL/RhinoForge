@@ -168,6 +168,37 @@ def test_rtc_rejects_fusion_frozen_on_even_when_environment_allows_it(
     assert os.environ.get("RPU_QWEN35_ACTION_FUSION") == current_selector
 
 
+@pytest.mark.parametrize("horizon,rtc_program,admitted", [
+    (16, True, True), (32, True, False), (16, False, False), (None, True, False),
+])
+def test_rtc_keeps_action_fusion_only_with_the_h16_fused_rtc_program(
+    monkeypatch, horizon, rtc_program, admitted
+):
+    import rpu_backend
+
+    monkeypatch.setenv("WALL_QWEN35_OPT", "1")
+    monkeypatch.setenv("RPU_QWEN35_ACTION_FUSION", "1")
+    monkeypatch.setenv("RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE", "0")
+    for name in ("qwen3_5_enable_wall_action_rtc",
+                 "qwen3_5_set_wall_action_rtc_context", "qwen3_5_wall_action_rtc_loop"):
+        monkeypatch.setattr(torch.ops.rpu, name, object(), raising=False)
+    monkeypatch.setattr(rpu_backend, "_cpp_ext", SimpleNamespace(
+        wall_action_rtc_abi=1,
+        get_lkn_batch_config=lambda: [131072, 32, 256] * 2,
+        _source_action_fusion_enabled=lambda: True,
+        _source_action_fusion_rtc_available=lambda: rtc_program,
+    ), raising=False)
+    if admitted:
+        wall.require_wall_rtc_runtime(horizon)
+        # The pre-reduce gate still applies one gate to every row.
+        monkeypatch.setenv("RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE", "1")
+        with pytest.raises(RuntimeError, match="PREREDUCE_RESIDUAL_GATE=0"):
+            wall.require_wall_rtc_runtime(horizon)
+    else:
+        with pytest.raises(RuntimeError, match="native Action fusion is already enabled"):
+            wall.require_wall_rtc_runtime(horizon)
+
+
 def test_rtc_rejects_missing_native_fusion_query(monkeypatch):
     import rpu_backend
 

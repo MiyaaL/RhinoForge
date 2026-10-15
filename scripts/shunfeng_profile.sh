@@ -11,15 +11,16 @@ SHUNFENG_ENV_SH="${ENV_SH:-$SHUNFENG_RUNTIME_DIR/env.sh}"
 SHUNFENG_CHECKPOINT="${CHECKPOINT_PATH:-/mnt/nvme/miyaa/work/ckpt/qwen35_2B_v1010_midtrain_30k}"
 # CES keeps saved scheduler steps ten and serves eight.
 SHUNFENG_FLOW_STEPS=8
-# Source operators with Language and Vision fusion; RTC keeps Action fusion and
-# the pre-reduce gate off. Fused Vision (868 rows) and deferred Vision/Prefill
-# completion replay the recorded 170 requests byte-identically to the unfused
-# synchronous arm; set either variable to 0 to select that arm. The CES Vision
+# Source operators with Language, Vision and Action fusion (the M16 fused down
+# program splits the clean RTC rows); RTC keeps the pre-reduce gate off. Each
+# fused arm is byte-identical to its unfused arm on recorded requests; set
+# RPU_QWEN35_VISION_FUSION, RPU_QWEN35_ACTION_FUSION or
+# RPU_WALL_QWEN35_DEFERRED_GRAPHS to 0 to select that arm. The CES Vision
 # Graph signature follows the prefix bucket: retain one entry per bucket (64..512).
 SHUNFENG_RPU_ENV=(
     "RPU_SOURCE_OPS=1" "WALL_QWEN35_OPT=1" "RPU_QWEN35_LANG_FUSION=1"
     "RPU_QWEN35_VISION_FUSION=${RPU_QWEN35_VISION_FUSION:-1}"
-    "RPU_QWEN35_ACTION_FUSION=0"
+    "RPU_QWEN35_ACTION_FUSION=${RPU_QWEN35_ACTION_FUSION:-1}"
     "RPU_WALL_QWEN35_DEFERRED_GRAPHS=${RPU_WALL_QWEN35_DEFERRED_GRAPHS:-1}"
     "RPU_QWEN35_WALL_FUSED_SILU_MUL=0" "RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=0"
     "RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN=1"

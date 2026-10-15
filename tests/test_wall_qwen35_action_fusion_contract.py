@@ -105,7 +105,10 @@ def test_modulation_rows_and_counters_are_stable_across_replay():
         "unsigned Qwen3_5Model::action_fusion_counter(",
     )
     assert "ctx().body_iter * rows + row" in rows
-    assert "action_mod_fixed_.data_ptr<c10::Half>()" in rows
+    # One fixed copy per layout; RTC rows address the clean or step entry of a pair.
+    assert "action_mod_fixed_[pair - 1]" in rows
+    assert "fixed.data_ptr<c10::Half>()" in rows
+    assert "step_row * pair + (pair == 2 && !clean ? 1 : 0)" in rows
     counter = _section(
         "unsigned Qwen3_5Model::action_fusion_counter(",
         "void Qwen3_5Model::refresh_action_mod_fixed(",
@@ -117,7 +120,8 @@ def test_modulation_rows_and_counters_are_stable_across_replay():
     )
     assert "keep_256b_aligned_rpu_copy(" in refresh
     assert "adaptive_mod.is_inference() ? 0 : adaptive_mod._version()" in refresh
-    assert "action_mod_source_ = adaptive_mod;" in refresh
+    assert "adaptive_mod.dim() == 4 ? 1 : 0" in refresh
+    assert "source = adaptive_mod;" in refresh
     assert CPP.count("if (wall_action_fusion_) refresh_action_mod_fixed(adaptive_mod);") == 2
 
 

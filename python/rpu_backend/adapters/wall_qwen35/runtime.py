@@ -395,7 +395,7 @@ class WallQwen35Runtime:
             step_options = ({"num_flow_steps": num_flow_steps} if num_flow_steps != 10 else {})
             action_module.require_wall_fp16_loop_runtime(self.action_horizon, **step_options)
             if self.rtc_enabled:
-                action_module.require_wall_rtc_runtime()
+                action_module.require_wall_rtc_runtime(self.action_horizon)
             # The source image-preprocess Graph stays out of the public runner:
             # its scalar DDR scatter kernels corrupted outputs and hung the RPU
             # during validation. CPU preprocessing remains the policy path.

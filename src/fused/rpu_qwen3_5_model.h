@@ -23,6 +23,7 @@
 #include "rpu_helpers.h"          // SdpaConfig, SdpaKernelType, sdpa_is_valid_chunk_size
 
 #include <ATen/ATen.h>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -212,7 +213,7 @@ private:
     void pin_wall_rtc_prefix();
     // Fused Wall Action program helpers (wall_action_fusion_ only).
     uint32_t action_plane_addr(const char* name);
-    uint64_t action_mod_row_ddr(int64_t row) const;
+    uint64_t action_mod_row_ddr(int64_t row, bool clean = false) const;
     unsigned action_fusion_counter(int layer_idx, int kind) const;
     void refresh_action_mod_fixed(const at::Tensor& adaptive_mod);
     // kind: 0 = attention o, 1 = MLP down. next2_row >= 0 selects the
@@ -311,14 +312,15 @@ private:
     at::Tensor                 wall_action_rtc_zero_;
     uint64_t                   wall_action_rtc_prefix_live_base_ = 0;
     std::vector<at::Tensor>    action_qkvg_w_;
-    // Model-owned 256-byte aligned copy of the modulation table. Fused
-    // programs bake its row addresses at BUILD; it is refreshed outside
-    // capture whenever the caller's table changes.
-    at::Tensor                 action_mod_fixed_;
-    // Caller table last copied; holding it keeps its memory from being reused
-    // by a different table at the same address.
-    at::Tensor                 action_mod_source_;
-    uint32_t                   action_mod_copied_version_ = 0;
+    // Model-owned 256-byte aligned copies of the modulation table, one per
+    // layout ([0] step rows, [1] RTC clean/step pairs) so D0 and RTC Graphs
+    // keep their own baked row addresses. Fused programs bake them at BUILD;
+    // each is refreshed outside capture whenever its caller's table changes.
+    std::array<at::Tensor, 2>  action_mod_fixed_;
+    // Caller tables last copied; holding them keeps their memory from being
+    // reused by a different table at the same address.
+    std::array<at::Tensor, 2>  action_mod_source_;
+    std::array<uint32_t, 2>    action_mod_copied_version_{};
     std::vector<uint8_t>       wall_action_full_mask_;
     bool                       fast_replay_enabled_ = false;
     bool                       fast_replay_active_ = false;

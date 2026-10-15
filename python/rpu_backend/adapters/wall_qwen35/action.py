@@ -742,7 +742,7 @@ def patch_wall_qwen35_action_for_rpu(
     if rtc_enabled:
         if not one_graph:
             raise ValueError("RTC requires one_graph=True")
-        require_wall_rtc_runtime()
+        require_wall_rtc_runtime(expert.action_horizon)
     source_action_prefix = _source_action_prefix_selected()
     if getattr(expert, "_wall_qwen35_action_ready", False):
         state = getattr(expert, "_rpu_qwen3_5", None)
@@ -1161,8 +1161,12 @@ def require_wall_fp16_loop_runtime(
             )
 
 
-def require_wall_rtc_runtime() -> None:
-    """Fail before weight loading on a stale extension or incompatible fusion."""
+def require_wall_rtc_runtime(action_horizon: int | None = None) -> None:
+    """Fail before weight loading on a stale extension or incompatible fusion.
+
+    H16 keeps Action fusion when the native extension carries the fused RTC
+    program; every other profile needs cold RPU_QWEN35_ACTION_FUSION=0.
+    """
     import rpu_backend
     from .execution import resolve_wall_qwen35_opt
 
@@ -1192,12 +1196,16 @@ def require_wall_rtc_runtime() -> None:
             "Wall RTC requires a rebuilt RhinoForge native extension with "
             "the frozen Action fusion preflight"
         )
-    if native_fusion():
+    rtc_fusion = getattr(rpu_backend._cpp_ext, "_source_action_fusion_rtc_available", None)
+    fused_rtc = action_horizon == 16 and callable(rtc_fusion) and bool(rtc_fusion())
+    if native_fusion() and not fused_rtc:
         raise RuntimeError(
             "Wall RTC requires cold RPU_QWEN35_ACTION_FUSION=0 before importing "
             "rpu_backend; native Action fusion is already enabled, start a fresh process"
         )
-    for name in ("RPU_QWEN35_ACTION_FUSION", "RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE"):
+    cold = ("RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE",) + (
+        () if fused_rtc else ("RPU_QWEN35_ACTION_FUSION",))
+    for name in cold:
         if os.environ.get(name, "0") != "0":
             raise RuntimeError(f"Wall RTC requires cold {name}=0; start a fresh process")
         os.environ.setdefault(name, "0")

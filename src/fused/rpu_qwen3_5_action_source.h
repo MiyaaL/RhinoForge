@@ -221,17 +221,29 @@ inline void qkv_rope(std::uint32_t input, const at::Tensor& qkvg_w,
          static_cast<std::uint32_t>(cosine.size(0)), position, epsilon}, rows)));
 }
 
+// Whether the fused down program can split clean RTC rows (M16 only).
+inline bool fusion_rtc_available(std::int64_t rows) {
+#ifdef RPU_OPS_HAS_ACTION_FUSION_RTC
+    return rows == 16;
+#else
+    (void)rows;
+    return false;
+#endif
+}
+
 // Row GEMM + TP8 all-reduce + residual gate (gate_row) + next adaptive
 // RMSNorm (next_row). With next2_row, also the following identity layer's
 // residual gate (Z -> norm_out) and adaptive RMSNorm (W -> w_out).
-// Modulation rows are 256-byte aligned DDR addresses.
+// Modulation rows are 256-byte aligned DDR addresses. With rtc_rows > 0 they
+// address clean rows of the [..,2,3072] pair layout and rows [0, rtc_rows)
+// use them; the program reads every other row's step-condition pair entry.
 inline void down_allreduce_rmsnorm(
     std::uint32_t input, const at::Tensor& weight, std::uint32_t partial,
     std::uint32_t residual, std::uint32_t stream, std::uint32_t norm_out,
     std::uint64_t gate_row, std::uint64_t next_row, float epsilon,
     unsigned global_counter, std::uint64_t next2_row = 0,
     std::uint32_t w_out = 0, std::uint32_t rows = 32,
-    float normalization_scale = 1.0f) {
+    float normalization_scale = 1.0f, std::uint32_t rtc_rows = 0) {
     fusion::DownAllReduceNormArgs args{
         offset(input), offset(partial), offset(residual), offset(stream),
         offset(norm_out), ddr(weight, "Wall Action row weight"), gate_row,
@@ -239,6 +251,14 @@ inline void down_allreduce_rmsnorm(
     if (next2_row != 0) {
         args.next2_row = next2_row;
         args.w_out = offset(w_out);
+    }
+    if (rtc_rows != 0) {
+        TORCH_CHECK(fusion_rtc_available(rows),
+                    "Wall RTC Action fusion requires M16 and an rpu_ops SDK "
+                    "with RPU_OPS_HAS_ACTION_FUSION_RTC");
+#ifdef RPU_OPS_HAS_ACTION_FUSION_RTC
+        args.rtc_rows = rtc_rows;
+#endif
     }
     launch_fusion(fusion::down_allreduce_rmsnorm(
         with_normalization_scale(with_rows(args, rows), normalization_scale)));
@@ -253,11 +273,12 @@ inline void gate_up_silu(std::uint32_t, const at::Tensor&, const at::Tensor&,
 inline void qkv_rope(std::uint32_t, const at::Tensor&, std::uint32_t,
                      std::uint32_t, const at::Tensor&, const at::Tensor&,
                      std::uint32_t, float, std::uint32_t rows = 32) { fusion_unavailable(); }
+inline bool fusion_rtc_available(std::int64_t) { return false; }
 inline void down_allreduce_rmsnorm(
     std::uint32_t, const at::Tensor&, std::uint32_t, std::uint32_t,
     std::uint32_t, std::uint32_t, std::uint64_t, std::uint64_t, float,
     unsigned, std::uint64_t = 0, std::uint32_t = 0, std::uint32_t rows = 32,
-    float normalization_scale = 1.0f) { fusion_unavailable(); }
+    float normalization_scale = 1.0f, std::uint32_t rtc_rows = 0) { fusion_unavailable(); }
 #endif
 
 #ifndef RPU_HAS_SOURCE_ACTION

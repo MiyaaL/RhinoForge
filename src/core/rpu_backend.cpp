@@ -20,6 +20,9 @@
 #include "graph/execution_coordinator.h"
 
 #include "rpu_runtime_state.h"  // Shared runtime state and accessors.
+#ifdef RPU_HAS_SOURCE_ACTION_FUSION
+#include <rpu_ops/action_fusion_abi.hpp>  // RPU_OPS_HAS_ACTION_FUSION_RTC
+#endif
 
 // Forward declaration of the graph-aware CPU fallback dispatch entry (实现在
 // src/graph/custom_cpu_fallback_dispatch.cpp)。不直接 include graph_runtime.h

@@ -522,9 +522,11 @@ at::Tensor Qwen3_5Model::forward_action_step(
         TORCH_CHECK(wall_action_mode_ && wall_action_rtc_enabled_
                     && rtc_delay <= 8 && (num_steps == 8 || num_steps == 10),
                     "Wall RTC requires cold admission, D in [1,8], and eight or ten steps");
-        TORCH_CHECK(!wall_action_fusion_
+        TORCH_CHECK((!wall_action_fusion_
+                     || qwen35_action_source::fusion_rtc_available(action_len_))
                     && !wall_action_prereduce_residual_gate_enabled(),
-                    "Wall RTC requires Action fusion and pre-reduce gate disabled");
+                    "Wall RTC requires the pre-reduce gate disabled and, with "
+                    "Action fusion, the M16 fused RTC program");
         TORCH_CHECK(rtc_prefix.defined()
                     && rtc_prefix.sizes() == action.sizes()
                     && rtc_prefix.device() == action.device()
@@ -1255,14 +1257,18 @@ void Qwen3_5Model::emit_wall_fused_down(
     int layer_idx, int kind, uint32_t input, const at::Tensor& weight,
     uint32_t partial, uint32_t residual, uint32_t stream, uint32_t norm_out,
     int64_t gate_row, int64_t next_row, int64_t next2_row, uint32_t w_out) {
+    // RTC: pass the clean rows; the program reads rows [delay, horizon) from
+    // the step-condition entry of each pair (the unfused chain's splice).
+    const bool rtc = wall_action_rtc_delay_ > 0;
     qwen35_action_source::down_allreduce_rmsnorm(
         input, weight, partial, residual, stream, norm_out,
-        action_mod_row_ddr(gate_row), action_mod_row_ddr(next_row),
+        action_mod_row_ddr(gate_row, rtc), action_mod_row_ddr(next_row, rtc),
         static_cast<float>(action_residual_eps_),
         action_fusion_counter(layer_idx, kind),
-        next2_row >= 0 ? action_mod_row_ddr(next2_row) : 0, w_out,
+        next2_row >= 0 ? action_mod_row_ddr(next2_row, rtc) : 0, w_out,
         static_cast<std::uint32_t>(action_len_),
-        static_cast<float>(action_residual_scale_ / 4.0));
+        static_cast<float>(action_residual_scale_ / 4.0),
+        rtc ? static_cast<std::uint32_t>(wall_action_rtc_delay_) : 0);
 }
 
 // gate/up + SiLU-mul, then down + TP8 reduce + residual gate (row 2L+1) fused
@@ -3241,10 +3247,12 @@ void Qwen3_5Model::enable_wall_action_rtc() {
                 "Wall RTC requires the installed H16/H32 FP16 I/O profile");
     TORCH_CHECK(get_last_resolved_chunk_size() == 0,
                 "Wall RTC must be enabled before the first Action forward");
-    TORCH_CHECK(!wall_action_fusion_
+    TORCH_CHECK((!wall_action_fusion_
+                 || qwen35_action_source::fusion_rtc_available(action_len_))
                 && !wall_action_prereduce_residual_gate_enabled(),
-                "Wall RTC requires cold RPU_QWEN35_ACTION_FUSION=0 and "
-                "RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=0");
+                "Wall RTC requires cold RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=0 "
+                "and, with Action fusion, H16 and an rpu_ops SDK with the fused "
+                "RTC program (else cold RPU_QWEN35_ACTION_FUSION=0)");
     if (wall_action_rtc_enabled_) return;
     // Only host allocation/copy: no device program is added for zeroing.
     wall_action_rtc_zero_ = at::zeros(
@@ -3421,19 +3429,25 @@ uint32_t Qwen3_5Model::action_plane_addr(const char* name) {
     TORCH_CHECK(false, "unknown Wall Action plane ", name);
 }
 
-uint64_t Qwen3_5Model::action_mod_row_ddr(int64_t row) const {
-    TORCH_CHECK(action_mod_fixed_.defined(),
+uint64_t Qwen3_5Model::action_mod_row_ddr(int64_t row, bool clean) const {
+    // RTC (delay > 0) tables pair every row as [clean, step condition].
+    const int64_t pair = adaptive_mod_pair();
+    const auto& fixed = action_mod_fixed_[pair - 1];
+    TORCH_CHECK(fixed.defined(),
                 "Wall Action fused modulation copy is unavailable");
+    TORCH_CHECK(!clean || pair == 2,
+                "Wall Action clean modulation rows require RTC");
     const int64_t width = 3 * hidden_size();
     const int64_t rows = 2 * num_layers() + 1;
     const int64_t step_row = action_loop_active_
         ? ctx().body_iter * rows + row
         : row;
+    const int64_t first = step_row * pair + (pair == 2 && !clean ? 1 : 0);
     TORCH_CHECK(row >= 0 && row < rows
-                    && (step_row + 1) * width <= action_mod_fixed_.numel(),
+                    && (step_row + 1) * pair * width <= fixed.numel(),
                 "Wall Action modulation row out of range");
-    return RpuGetDevAddr(action_mod_fixed_.data_ptr<c10::Half>())
-        + static_cast<uint64_t>(step_row * width) * sizeof(c10::Half);
+    return RpuGetDevAddr(fixed.data_ptr<c10::Half>())
+        + static_cast<uint64_t>(first * width) * sizeof(c10::Half);
 }
 
 // Global counter ids 3..49, a deterministic function of the occurrence within
@@ -3451,32 +3465,36 @@ unsigned Qwen3_5Model::action_fusion_counter(int layer_idx, int kind) const {
 // keeps one cached table. Inference-mode tensors carry no version counter, so
 // an in-place rewrite of the same table between calls is not detected.
 void Qwen3_5Model::refresh_action_mod_fixed(const at::Tensor& adaptive_mod) {
-    if (!action_mod_fixed_.defined()) {
+    // [steps,49,2,3072] RTC tables use their own copy (slot 1).
+    const size_t slot = adaptive_mod.dim() == 4 ? 1 : 0;
+    auto& fixed = action_mod_fixed_[slot];
+    auto& source = action_mod_source_[slot];
+    if (!fixed.defined()) {
         // Host-side allocation only (RPU->RPU copy_ is a flushed memcpy), so
         // this is safe inside the caller's capture scope. A normal (not
         // inference) tensor accepts later copies with or without InferenceMode.
         c10::InferenceMode normal_tensor(false);
-        action_mod_fixed_ = keep_256b_aligned_rpu_copy(
+        fixed = keep_256b_aligned_rpu_copy(
             at::empty({adaptive_mod.numel()}, adaptive_mod.options()),
             "Wall Action fused modulation copy");
-        action_mod_source_ = at::Tensor();
+        source = at::Tensor();
     }
-    TORCH_CHECK(adaptive_mod.numel() <= action_mod_fixed_.numel(),
+    TORCH_CHECK(adaptive_mod.numel() <= fixed.numel(),
                 "Wall Action fused modulation table grew after its first "
                 "Graph BUILD; use one step count per handle");
     const uint32_t version =
         adaptive_mod.is_inference() ? 0 : adaptive_mod._version();
-    if (action_mod_source_.defined()
-        && adaptive_mod.data_ptr() == action_mod_source_.data_ptr()
-        && adaptive_mod.sizes() == action_mod_source_.sizes()
-        && version == action_mod_copied_version_) {
+    if (source.defined()
+        && adaptive_mod.data_ptr() == source.data_ptr()
+        && adaptive_mod.sizes() == source.sizes()
+        && version == action_mod_copied_version_[slot]) {
         return;
     }
-    action_mod_fixed_.narrow(0, 0, adaptive_mod.numel())
+    fixed.narrow(0, 0, adaptive_mod.numel())
         .copy_(adaptive_mod.reshape({-1}));
-    rpu_ddr_flush_force(action_mod_fixed_.data_ptr<c10::Half>());
-    action_mod_source_ = adaptive_mod;
-    action_mod_copied_version_ = version;
+    rpu_ddr_flush_force(fixed.data_ptr<c10::Half>());
+    source = adaptive_mod;
+    action_mod_copied_version_[slot] = version;
 }
 
 void Qwen3_5Model::set_source_lang_weights(
@@ -3708,9 +3726,9 @@ void Qwen3_5Model::set_weights(
     wall_action_full_mask_.clear();
     wall_action_fusion_ = false;
     action_qkvg_w_.clear();
-    action_mod_fixed_ = at::Tensor();
-    action_mod_source_ = at::Tensor();
-    action_mod_copied_version_ = 0;
+    action_mod_fixed_ = {};
+    action_mod_source_ = {};
+    action_mod_copied_version_ = {};
     action_step_active_ = false;
     action_loop_active_ = false;
     action_num_steps_ = 1;

@@ -253,7 +253,7 @@ class WallQwen35Policy:
             rtc_options["num_flow_steps"] = self.num_flow_steps
         if self._rtc_enabled:
             from rpu_backend.adapters.wall_qwen35.action import require_wall_rtc_runtime
-            require_wall_rtc_runtime()
+            require_wall_rtc_runtime(self.action_horizon)
             rtc_options["rtc_enabled"] = True
         self._install_started = True
         from rpu_backend.adapters.wall_qwen35.runtime import WallQwen35Runtime

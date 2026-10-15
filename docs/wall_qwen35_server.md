@@ -57,9 +57,13 @@ single-segment admission uses half of the SDK pools, an effective
 (`WALL_QWEN35_OPT=0`: Graph 8192 / 4 / 32, SDK 65536 / 8 / 64). The API checks
 the native extension's load-time SDK snapshot and rejects attempts to enlarge
 it after import. RTC rejects `WALL_QWEN35_OPT=0` and forces
-`RPU_QWEN35_ACTION_FUSION=0` and `RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=0`:
-per-token RTC time conditioning cannot use whole-chunk fused Ada conditioning.
-Source selection and language fusion remain unchanged.
+`RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=0`: that arm applies one gate to every
+row, while RTC conditions the first `delay` rows with the clean tau=1
+modulation. H16 keeps Action fusion: the M16 fused down program selects the
+clean or step modulation per row, so every RTC delay replays bit-identically to
+the unfused chain (`RPU_QWEN35_ACTION_FUSION=0`) with 745 instead of 3113
+Action kernels per request; other horizons still need fusion off. Source
+selection and language fusion remain unchanged.
 
 The manager records boot ID, PID, process start ticks, and argv. Stop verifies
 that identity and uses a pidfd, so stale state cannot kill a reused PID. It

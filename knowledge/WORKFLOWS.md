@@ -100,7 +100,8 @@ Wire shape support does not admit a new checkpoint or supply
 eight-step numerical evidence. RTC changes time conditions,
 attention visibility, every-step pinning, and velocity together. Include delay
 in Graph identity and refresh prefix contents through mutable DMA; D0 keeps
-the original loop. Require matching native RTC ABI and cold fusion controls
+the original loop. Require matching native RTC ABI and cold pre-reduce control
+(H16 Action fusion needs the M16 fused RTC program, otherwise cold fusion off)
 before weight loading. Process readiness means installation, plus Graph warmup
 only when `--warmup-buckets` is set; it never means task-quality approval.
 Warmup must cover every reachable prefix bucket and RTC delay at the client's

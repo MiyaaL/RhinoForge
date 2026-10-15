@@ -45,6 +45,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     extension._source_vision_enabled = lambda: True
     extension._source_action_enabled = lambda: True
     extension._source_action_fusion_enabled = lambda: False
+    extension._source_action_fusion_rtc_available = lambda: True
     extension._source_action_prefix_enabled = lambda: True
     extension._source_embedding_enabled = lambda: True
     extension._source_causal_cache_enabled = lambda: True
@@ -70,6 +71,7 @@ def test_native_loader_retains_internal_source_preflights(monkeypatch):
     assert native._native_extension_path == str(Path("/unused/mock.so").resolve())
     assert native._source_action_enabled()
     assert native._source_action_fusion_enabled() is False
+    assert native._source_action_fusion_rtc_available()
     assert native._source_action_prefix_enabled()
     assert native._source_embedding_enabled()
     assert native._source_causal_cache_enabled()

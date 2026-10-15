@@ -36,6 +36,14 @@ PYBIND11_MODULE(rpu_backend, m) {
   m.def("_source_action_fusion_enabled", []() {
     return rpu_source_ops::action_fusion_enabled();
   });
+  // Fused Action programs that split clean RTC rows (H16 / M16 only).
+  m.def("_source_action_fusion_rtc_available", []() {
+#if defined(RPU_HAS_SOURCE_ACTION_FUSION) && defined(RPU_OPS_HAS_ACTION_FUSION_RTC)
+    return true;
+#else
+    return false;
+#endif
+  });
   m.def("_source_action_rows_available", []() {
 #if defined(RPU_HAS_SOURCE_ACTION) && defined(RPU_OPS_HAS_ACTION_ROWS)
     return true;

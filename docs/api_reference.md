@@ -278,10 +278,14 @@ Delay zero selects the ordinary loop and signature with those checkpoint
 positions. RTC admission retains up
 to 54 lazy Action entries (six buckets times delays 0..8), includes positive
 delay in the Graph signature, and refreshes prefix data through mutable DMA.
-The cold controls `RPU_QWEN35_ACTION_FUSION=0` and
-`RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=0` are required. This changes the
-selected implementation for D0 requests in an RTC-enabled process as well;
-compare numerical parity against the same cold controls. A native extension
+The cold control `RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=0` is required.
+H16 keeps the fused Action programs when the native extension reports
+`_source_action_fusion_rtc_available()`: the M16 fused down program reads the
+clean modulation for the first `delay` rows, and its outputs are bit-identical
+to the unfused RTC chain. Other horizons require cold
+`RPU_QWEN35_ACTION_FUSION=0`, which also selects the unfused implementation
+for D0 requests in that process; compare numerical parity against the same
+cold controls. A native extension
 with `wall_action_rtc_abi=1` is mandatory and checked before weight loading.
 The RTC launcher sets SDK budgets 131072 entries / 32 MiB KD / 256 MiB
 instructions **before Python starts**. The single-segment path admits half
