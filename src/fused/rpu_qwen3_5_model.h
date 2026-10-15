@@ -104,6 +104,8 @@ public:
     void set_prefill_rope(const at::Tensor& cos, const at::Tensor& sin);
     // Called OUTSIDE capture; mask DDR slots remain alive across all six buckets.
     void set_wall_action_prefix_bucket(int64_t prefix_len, int64_t bucket_len);
+    // Exact CES caller opts in cold; old Wall handles keep their 384-row cap.
+    void set_wall_v1010();
     void enable_wall_action_rtc();
     void set_wall_action_rtc_context(
         int64_t prefix_len, int64_t bucket_len, int64_t delay);
@@ -191,6 +193,8 @@ private:
         const at::Tensor& gate_w, const at::Tensor& up_w,
         const at::Tensor& down_w, int layer_idx, int64_t seq_len);
     void load_adaptive_mod_row(int64_t row);
+    int64_t adaptive_mod_pair() const;
+    uint32_t adaptive_mod_addr(bool clean = false);
     void apply_adaptive_norm(
         uint32_t input, uint32_t output, const ChunkInfo& chunk);
     void apply_adaptive_residual_gate(
@@ -297,6 +301,8 @@ private:
     bool                       has_gdn_ = false;
     bool                       action_mode_ = false;
     bool                       wall_action_mode_ = false;
+    bool                       wall_v1010_profile_ = false;
+    int64_t wall_max_prefix_rows() const { return wall_v1010_profile_ ? 512 : 384; }
     // Wall Action fused programs selected (process-cold, fixed at mode enable).
     bool                       wall_action_fusion_ = false;
     bool                       wall_action_rtc_enabled_ = false;
@@ -319,6 +325,7 @@ private:
     bool                       source_lang_weights_set_ = false;
     at::Tensor                 adaptive_mod_ref_;
     uint64_t                   adaptive_mod_live_base_ = 0;
+    int64_t                    adaptive_mod_row_ = 0;
     std::vector<int64_t>       action_prefix_lens_;
     at::Tensor                 action_prefix_mask_;
     at::Tensor                 action_input_w_, action_input_b_;

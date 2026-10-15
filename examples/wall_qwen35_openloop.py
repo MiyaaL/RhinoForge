@@ -1529,7 +1529,6 @@ def _host_prefix_preflight(
         extend_wall_qwen35_tokenizer,
     )
     from rpu_backend.adapters.wall_qwen35.preprocessing import (
-        MAX_ACTION_PREFIX_LENGTH,
         prepare_wall_qwen35_input,
     )
     from rpu_backend.adapters.wall_qwen35.profile import read_wall_qwen35_profile
@@ -1580,6 +1579,7 @@ def _host_prefix_preflight(
             action_positions = _canonical_action_positions(
                 prepared.action_position_ids, prepared.prefix_length,
                 action_horizon=profile.action_horizon,
+                max_prefix_length=profile.max_prefix_length,
             )
             results.append(
                 {
@@ -1626,7 +1626,7 @@ def _host_prefix_preflight(
                     f"{prepared.image_grid_thw.tolist()} != "
                     f"{EXPECTED_IMAGE_GRID_THW}"
                 )
-            if prepared.prefix_length > MAX_ACTION_PREFIX_LENGTH:
+            if prepared.prefix_length > profile.max_prefix_length:
                 raise RuntimeError("prefix preflight accepted an out-of-profile input")
     finally:
         del position_model
@@ -2117,8 +2117,8 @@ def _parse_args() -> argparse.Namespace:
         default="annotated_events",
         help="sorting: full raw episode, frozen meta prompts, GT begins at anchor+1",
     )
-    parser.add_argument("--inference-steps", type=int, default=None,
-                        help="Euler steps (default: checkpoint; overrides must match its profile)")
+    parser.add_argument("--inference-steps", type=int, choices=(8, 10), default=None,
+                        help="cold Euler execution count: 8 or 10 (default: saved checkpoint)")
     parser.add_argument("--max-requests", "--max-events", dest="max_requests", type=int, default=0)
     parser.add_argument("--noise-seed", type=int, default=SEED_DEFAULT)
     parser.add_argument(
@@ -2215,15 +2215,12 @@ def main() -> int:
         dataset_key=args.dataset_key,
         robot_id=args.robot_id,
         allow_numeric_blocked_vision=args.allow_numeric_blocked_vision,
+        **({"num_flow_steps": args.inference_steps} if args.inference_steps is not None else {}),
     )
     profile = policy.checkpoint_profile
     action_horizon = profile.action_horizon
     if args.inference_steps is None:
-        args.inference_steps = profile.inference_steps
-    elif args.inference_steps != profile.inference_steps:
-        raise SystemExit(
-            f"--inference-steps must match checkpoint profile: {profile.inference_steps}"
-        )
+        args.inference_steps = policy.num_flow_steps
     parsed = _parse_episode(
         dataset_dir,
         checkpoint,
@@ -2311,6 +2308,7 @@ def main() -> int:
         "base_instruction": parsed["base_instruction"],
         "action_horizon": action_horizon,
         "checkpoint_profile": profile.name,
+        "saved_num_inference_steps": profile.inference_steps,
         "num_inference_steps": args.inference_steps,
         "action_dim": 26,
         "noise_seed_base": (
@@ -2335,7 +2333,7 @@ def main() -> int:
             "image_factor": 32,
             "min_pixels": 4096,
             "max_pixels": 16777216,
-            "downstream_processor_resize": False,
+            "downstream_processor_resize": getattr(profile, "image_processor_resize", False),
         },
         "prefix_preflight": prefix_preflight,
         "consumed_input_manifest": consumed_input_manifest,
@@ -2344,10 +2342,10 @@ def main() -> int:
         "controlled_evaluation": True,
         "board_preimport_check": board_preimport_check,
         "wall_qwen35_opt": opt,
-        "graph_plan": [1, 1, 1] if opt else [3, 3, profile.inference_steps],
+        "graph_plan": [1, 1, 1] if opt else [3, 3, args.inference_steps],
         "action_execution": {
             "mode": action_mode,
-            "steps_per_graph": profile.inference_steps if opt else 1,
+            "steps_per_graph": args.inference_steps if opt else 1,
             "require_single_segment": True,
             "time_ada_precompute": "cpu_fp32_then_fp16",
         },

@@ -1861,6 +1861,11 @@ private:
     //     / clear) 自动释放底层 Queue_t,无需显式 hook。
     ::rhino_lkn::Queue_t* ensure_private_queue(size_t num_cores);
 
+    // A REPLAY may complete asynchronously (rpu_inflight) only when the whole
+    // Graph is one segment with no host data node after it, no typed-register
+    // census, no hardware-trace dump and no forced one-shot diagnostic.
+    bool deferred_replay_completion_eligible() const;
+
     // non-replayable 降级路径：一次性按 segment 分组提交 kernel + 段间交错执行
     // data nodes，执行完丢弃 segments_。
     void execute_graph_oneshot();
@@ -2318,6 +2323,9 @@ private:
     // 不在 begin/end/invalidate 中显式 reset(REPLAY 期保留同一 Queue 才能
     // 在 sync-only fast path 中享受 kd_buf reuse 的收益)。
     std::unique_ptr<::rhino_lkn::Queue_t> private_queue_;
+    // Set by end() for one REPLAY launch whose caller requested deferred
+    // completion and which is eligible; the launch then returns after enqueue.
+    bool defer_replay_completion_ = false;
     uint8_t private_queue_core_num_ = 0;
 
     // Segment fingerprint：private_queue_ 的 kd_buf 当前对应 segments_
@@ -2745,6 +2753,9 @@ public:
 
     // core_num 有效范围 1..8，使用 core_num-1 作为索引
     RpuQueue* get(uint8_t core_num) {
+        // Outside a Graph scope a legacy eager op may touch SPM or DDR on the
+        // host before it enqueues; inside a scope launches are only recorded.
+        if (!RpuKernelGraph::has_active()) rpu_inflight::wait();
         return queues_[core_num - 1].get();
     }
 

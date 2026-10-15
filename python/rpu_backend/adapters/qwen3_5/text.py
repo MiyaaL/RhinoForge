@@ -1179,7 +1179,7 @@ def _install_qwen3_5_text_for_rpu_impl(
 
 
 def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
-                     position_ids=None, valid_input_len=None):
+                     position_ids=None, valid_input_len=None, snapshot=True):
     """Drive the RPU text decoder for one forward and return the RAW output.
 
     ``hidden`` is the already-embedded [B, seq, hidden] input (the orchestration
@@ -1195,6 +1195,10 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
     shape remains the physical Graph execution length while cache position,
     valid-prefill state, M-RoPE input validation, and the returned slice use
     the logical length.  Generic Qwen3.5 callers leave it unset.
+
+    ``snapshot=False`` is private to cache-only callers that read only the
+    output shape: it returns the logical view of the stable native buffer
+    instead of a device copy, so the caller must not retain or read it.
     """
     import torch
     import rpu_backend as _rb
@@ -1448,4 +1452,4 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
     # this inside ``with ctx`` would copy stale data before Graph ``end()`` has
     # submitted the recorded work, while returning the stable buffer would let
     # a later same-shape forward overwrite an output retained by the caller.
-    return out.clone()
+    return out.clone() if snapshot else out

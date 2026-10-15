@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from contextlib import contextmanager
 
 import pytest
-from rpu_backend.adapters.wall_qwen35.profile import LEGACY_PROFILE
+from rpu_backend.adapters.wall_qwen35.profile import LEGACY_PROFILE, MIDTRAIN_PROFILE, CES_V1010_PROFILE
 
 import torch
 
@@ -44,7 +44,8 @@ def test_normalization_extrapolates_and_roundtrips_without_clamp():
         normalize_rtc_prefix(prefix * 1e10, minimum, delta)
 
 
-def test_modulation_has_exact_clean_tau_one_and_original_suffix_schedule(monkeypatch):
+@pytest.mark.parametrize("num_steps", [8, 10])
+def test_modulation_has_exact_clean_tau_one_and_original_suffix_schedule(monkeypatch, num_steps):
     seen = []
     def time_condition(_expert, time):
         seen.append(float(time.item()))
@@ -52,12 +53,35 @@ def test_modulation_has_exact_clean_tau_one_and_original_suffix_schedule(monkeyp
     monkeypatch.setattr(wall, "wall_qwen35_host_time_condition", time_condition)
     monkeypatch.setattr(wall, "_adaptive_modulation_cpu",
                         lambda _expert, time: torch.full((49, 3072), time.item()))
-    pair = wall._wall_rtc_modulation_cpu(None)
-    assert pair.shape == (10, 49, 2, 3072)
+    expert = SimpleNamespace(_rpu_qwen3_5=SimpleNamespace(action_num_flow_steps=num_steps))
+    pair = wall._wall_rtc_modulation_cpu(expert)
+    assert pair.shape == (num_steps, 49, 2, 3072)
     assert pair[:, :, 0].eq(1).all()
-    expected = (torch.linspace(0, 1, 11) * .999)[:10]
+    expected = (torch.linspace(0, 1, num_steps + 1) * .999)[:num_steps]
     torch.testing.assert_close(pair[:, 0, 1, 0], expected.half(), rtol=0, atol=0)
     assert seen == [1.0, *expected.tolist()]
+
+
+@pytest.mark.parametrize("delay,gap,expected_first_lane", [
+    (0, 10, tuple(range(241, 257))),
+    (3, 10, (231, 232, 233, *range(244, 257))),
+    (0, 0, tuple(range(231, 247))),
+    (3, 0, tuple(range(231, 247))),
+])
+def test_action_rope_gap_matches_unpinned_training_positions(
+    delay, gap, expected_first_lane,
+):
+    # Independent integer position oracle: clean tokens retain 231..233 at D3;
+    # all other flow tokens receive gap10. D0 has no clean tokens at all.
+    positions = torch.arange(231, 247).expand(3, 16).clone()
+    original = positions.clone()
+    expected = torch.tensor(expected_first_lane).expand(3, 16)
+    actual = wall._wall_action_rope_positions(
+        positions, inference_delay=delay, rope_gap=gap,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert torch.equal(positions, original)
+    assert (actual is positions) == (gap == 0)
 
 
 def test_native_rtc_guard_rejects_stale_abi_before_weights(monkeypatch):
@@ -192,10 +216,12 @@ def test_runtime_normalizes_before_model_and_restores_exact_physical_prefix(monk
         instance.predict_action_chunk(images={}, instruction="WRC", state=torch.zeros(26), inference_delay=9)
 
 
-def test_rtc_graph_host_wiring_d8_d0_d8_updates_owned_prefix(monkeypatch):
+@pytest.mark.parametrize("profile", [LEGACY_PROFILE, MIDTRAIN_PROFILE, CES_V1010_PROFILE])
+@pytest.mark.parametrize("num_steps", [8, 10])
+def test_rtc_graph_host_wiring_d8_d0_d8_updates_owned_prefix(monkeypatch, profile, num_steps):
     """Exercise actual host orchestration; the fake op does not claim RPU parity."""
     import rpu_backend
-    entries, contexts, payloads = set(), [], []
+    entries, contexts, payloads, rotary_positions = set(), [], [], []
     class Cache:
         def lookup(self, signature):
             return True if tuple(signature.dyn_dims) in entries else None
@@ -205,15 +231,18 @@ def test_rtc_graph_host_wiring_d8_d0_d8_updates_owned_prefix(monkeypatch):
         def capture(self, signature):
             entries.add(tuple(signature.dyn_dims))
             yield
-    state = SimpleNamespace(action_rtc_enabled=True, action_one_graph=True,
+    state = SimpleNamespace(action_rtc_enabled=True, action_one_graph=True, action_num_flow_steps=num_steps,
+                            action_max_prefix_length=profile.max_prefix_length,
                             action_graph_cache=Cache(), action_prefix_source=False,
                             action_k_caches=[], action_v_caches=[], handle=17)
-    expert = SimpleNamespace(profile=LEGACY_PROFILE, action_horizon=32, _rpu_qwen3_5=state, _wall_qwen35_action_ready=True, training=False)
+    horizon = profile.action_horizon
+    expert = SimpleNamespace(profile=profile, action_horizon=horizon, _rpu_qwen3_5=state, _wall_qwen35_action_ready=True, training=False)
     monkeypatch.setattr(rpu_backend, "graph", SimpleNamespace(GraphSignature=lambda **kw: SimpleNamespace(**kw)))
     monkeypatch.setattr(wall, "_copy_physical_prefix", lambda *a: [])
-    monkeypatch.setattr(wall, "_ensure_action_rope", lambda *a: None)
-    monkeypatch.setattr(wall, "_wall_loop_modulation", lambda _: torch.zeros(10, 49, 3072))
-    monkeypatch.setattr(wall, "_wall_rtc_loop_modulation", lambda _: torch.zeros(10, 49, 2, 3072))
+    monkeypatch.setattr(wall, "_ensure_action_rope",
+                        lambda _state, positions: rotary_positions.append(positions.clone()))
+    monkeypatch.setattr(wall, "_wall_loop_modulation", lambda _: torch.zeros(num_steps, 49, 3072))
+    monkeypatch.setattr(wall, "_wall_rtc_loop_modulation", lambda _: torch.zeros(num_steps, 49, 2, 3072))
     original_to = torch.Tensor.to
     def cpu_to(tensor, *args, **kwargs):
         if args == ("rpu",):
@@ -228,24 +257,35 @@ def test_rtc_graph_host_wiring_d8_d0_d8_updates_owned_prefix(monkeypatch):
         output.copy_(packed)
         return output
     def rtc(handle, packed, keep, padding, output, dt, modulation, kc, vc, lens, steps, prefix, delay):
-        assert steps == 10 and modulation.shape == (10, 49, 2, 3072)
+        assert steps == num_steps and modulation.shape == (num_steps, 49, 2, 3072)
         payloads.append(prefix)
         output.copy_(packed)
         output[:, :delay] = prefix[:, :delay]
         return output
     monkeypatch.setattr(torch.ops.rpu, "qwen3_5_wall_action_loop", ordinary, raising=False)
     monkeypatch.setattr(torch.ops.rpu, "qwen3_5_wall_action_rtc_loop", rtc, raising=False)
-    inputs = dict(action=torch.zeros(1, 32, 26), dof_mask=torch.tensor([1]*20+[0]*6),
-                  padding_velocity=torch.zeros(1, 32, 26), prefix_cache=None,
-                  position_ids=torch.arange(20, 52), prefix_len=60)
+    prefix_len = 442 if profile is CES_V1010_PROFILE else 60
+    bucket = 448 if profile is CES_V1010_PROFILE else 64
+    inputs = dict(action=torch.zeros(1, horizon, 26), dof_mask=torch.tensor([1]*20+[0]*6),
+                  padding_velocity=torch.zeros(1, horizon, 26), prefix_cache=None,
+                  position_ids=torch.arange(20, 20 + horizon), prefix_len=prefix_len)
     first = wall.run_wall_qwen35_action_loop(expert, **inputs, rtc_prefix_actions=torch.ones(8, 26), inference_delay=8)
     zero = wall.run_wall_qwen35_action_loop(expert, **inputs)
     last = wall.run_wall_qwen35_action_loop(expert, **inputs, rtc_prefix_actions=torch.full((8, 26), 2.), inference_delay=8)
-    assert contexts == [(60, 64, 8), (60, 64, 0), (60, 64, 8)]
+    assert contexts == [(prefix_len, bucket, 8), (prefix_len, bucket, 0), (prefix_len, bucket, 8)]
     assert len(entries) == 2
     assert payloads[0].data_ptr() != payloads[-1].data_ptr()
     assert first[:, :8].eq(1).all() and last[:, :8].eq(2).all() and zero.eq(0).all()
     assert payloads[-1][:, :8, 26:52].eq(inputs["dof_mask"].half()).all()
+    expected_pinned = torch.tensor([
+        20 + token + (profile.rtc_rope_gap if token >= 8 else 0)
+        for token in range(horizon)
+    ]).expand(3, horizon)
+    expected_plain = torch.arange(20 + profile.rtc_rope_gap,
+                                  20 + profile.rtc_rope_gap + horizon).expand(3, horizon)
+    assert torch.equal(rotary_positions[0], expected_pinned)
+    assert torch.equal(rotary_positions[1], expected_plain)
+    assert torch.equal(rotary_positions[2], expected_pinned)
 
 
 def test_rtc_execution_budget_and_cold_admission(monkeypatch):

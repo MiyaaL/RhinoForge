@@ -37,8 +37,20 @@ inline bool base_enabled(bool action_mode) {
 #endif
 }
 
+// Bounded host dispatch scope belongs to one native handle's forward. It does
+// not change process source selection or another policy's admitted envelope.
+inline thread_local bool v1010_prefill_scope = false;
+class PrefillEnvelopeScope {
+    bool previous_;
+public:
+    explicit PrefillEnvelopeScope(bool enabled) : previous_(v1010_prefill_scope) {
+        v1010_prefill_scope = enabled;
+    }
+    ~PrefillEnvelopeScope() { v1010_prefill_scope = previous_; }
+};
+inline int64_t max_prefill_rows() { return v1010_prefill_scope ? 512 : 384; }
 inline bool prefill_rows(int64_t rows) {
-    return rows >= 64 && rows <= 384 && rows % 64 == 0;
+    return rows >= 64 && rows <= max_prefill_rows() && rows % 64 == 0;
 }
 
 inline bool fusion_enabled(bool action_mode) {
@@ -46,8 +58,13 @@ inline bool fusion_enabled(bool action_mode) {
 }
 
 #ifdef RPU_HAS_SOURCE_LANG_FUSION
-inline std::uint64_t fusion_scratch_bytes() {
+inline std::uint64_t fusion_scratch_bytes(int64_t maximum_rows = 384) {
+#ifdef RPU_HAS_SOURCE_LANG_DYNAMIC_SCRATCH
+    return rpu_ops::fusion::gdr_scratch_bytes_for_rows(static_cast<unsigned>(maximum_rows));
+#else
+    (void)maximum_rows;
     return rpu_ops::fusion::gdr_scratch_bytes;
+#endif
 }
 template <class Kernel>
 inline void reset_fusion_counters(Kernel&,
@@ -76,7 +93,7 @@ inline void launch_fusion(const Plan& plan) {
         {plan.grid[0], plan.grid[1], plan.grid[2]}, {0, 1, 2, 3, 4, 5, 6, 7});
 }
 #else
-inline std::uint64_t fusion_scratch_bytes() { return 0; }
+inline std::uint64_t fusion_scratch_bytes(int64_t maximum_rows = 384) { (void)maximum_rows; return 0; }
 #endif
 
 #ifdef RPU_HAS_SOURCE_LANG
@@ -114,8 +131,8 @@ inline std::uint64_t ddr(const at::Tensor& tensor, const char* operation) {
 }
 
 inline void launch(abi::LaunchPlan plan, const char* operation) {
-    TORCH_CHECK(abi::version == 10,
-                "Wall language source integration requires rpu_ops ABI 10");
+    TORCH_CHECK(abi::version == 10 || abi::version == 11,
+                "Wall language source integration requires rpu_ops ABI 10 or 11");
     TORCH_CHECK(plan.cores == 8,
                 "Wall language source ", operation,
                 " requires an eight-core launch plan");
@@ -170,7 +187,7 @@ inline bool slice_last_gdn(std::uint32_t input, std::uint32_t output,
         input_shape.size() == 2 && output_shape.size() == 2 &&
         start.size() == 2 && start[0] == 0 && start[1] == 0 &&
         input_shape[0] == output_shape[0] &&
-        input_shape[0] >= 64 && input_shape[0] <= 384 &&
+        input_shape[0] >= 64 && input_shape[0] <= max_prefill_rows() &&
         input_shape[0] % 64 == 0 && input_shape[1] == 16 &&
         output_shape[1] == 2;
     const bool chunk_last =
@@ -249,7 +266,7 @@ inline void rmsnorm(std::uint32_t input, std::uint32_t output,
     const bool exact_shape =
         (cols == 2048 && prefill_rows(rows)) ||
         (cols == 256 && prefill_rows(rows)) ||
-        (cols == 128 && rows >= 128 && rows <= 768 && rows % 128 == 0) ||
+        (cols == 128 && rows >= 128 && rows <= 2 * max_prefill_rows() && rows % 128 == 0) ||
         ((rows == 1 || rows == 2) &&
          (cols == 128 || cols == 256 || cols == 2048));
     if (selected(rpu_source_ops::LangOp::RmsNorm, action_mode) && exact_shape) {
@@ -279,7 +296,7 @@ inline void gdn_rmsnorm(std::uint32_t input, std::uint32_t output,
 #ifdef RPU_HAS_SOURCE_LANG
     // Decode has only a few GDN rows and retains the existing release path.
     if (selected(rpu_source_ops::LangOp::RmsNorm, action_mode) &&
-        cols == 128 && rows >= 128 && rows <= 768 &&
+        cols == 128 && rows >= 128 && rows <= 2 * max_prefill_rows() &&
         rows % 128 == 0 && epsilon == 1.0e-6) {
         try {
         launch(abi::rmsnorm_gdn_f16({
@@ -330,7 +347,7 @@ inline void conv_prefill(std::uint32_t pad, std::uint32_t carry,
     // Convolution consumes the real-token length (Lv), not the padded physical
     // prefix bucket. Lv may be any value in this interval; Lv==1 uses step.
     const bool exact_shape = batch == 1 && local_dim == 256 &&
-        kernel_size == 4 && rows >= 2 && rows <= 384;
+        kernel_size == 4 && rows >= 2 && rows <= max_prefill_rows();
     if (selected(rpu_source_ops::LangOp::Conv, action_mode) && exact_shape) {
         TORCH_CHECK(cores == 8,
                     "selected Wall language prefill convolution requires TP8");
@@ -379,7 +396,7 @@ inline void cumsum(std::uint32_t input, std::uint32_t output,
                    std::uint32_t workspace, int64_t rows, int64_t cols,
                    int cores, bool action_mode) {
 #ifdef RPU_HAS_SOURCE_LANG
-    const bool exact_shape = rows >= 2 && rows <= 12 && rows % 2 == 0 &&
+    const bool exact_shape = rows >= 2 && rows <= max_prefill_rows() / 32 && rows % 2 == 0 &&
         cols == 64;
     if (selected(rpu_source_ops::LangOp::Scan, action_mode) && exact_shape) {
         TORCH_CHECK(cores == 8,
@@ -397,7 +414,7 @@ inline void cumsum(std::uint32_t input, std::uint32_t output,
 inline void unit_tril(std::uint32_t input, std::uint32_t output,
                       int64_t blocks, int cores, bool action_mode) {
 #ifdef RPU_HAS_SOURCE_LANG
-    const bool exact_shape = blocks >= 2 && blocks <= 12 &&
+    const bool exact_shape = blocks >= 2 && blocks <= max_prefill_rows() / 32 &&
         blocks % 2 == 0;
     if (selected(rpu_source_ops::LangOp::Tril, action_mode) && exact_shape) {
         TORCH_CHECK(cores == 8,
@@ -417,7 +434,7 @@ inline void bmm(std::uint32_t a, std::uint32_t b, std::uint32_t output,
                 int cores, BmmMode mode, bool action_mode) {
 #ifdef RPU_HAS_SOURCE_LANG
     if (selected(rpu_source_ops::LangOp::Bmm, action_mode) &&
-        batch >= 2 && batch <= 12 && batch % 2 == 0) {
+        batch >= 2 && batch <= max_prefill_rows() / 32 && batch % 2 == 0) {
         const auto orientation =
             static_cast<abi::BmmOrientation>(static_cast<unsigned>(mode));
         abi::BmmArgs args{

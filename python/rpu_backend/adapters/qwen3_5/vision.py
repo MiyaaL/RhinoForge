@@ -563,7 +563,7 @@ def _qwen3_5_vision_runtime_complete(
     if packed_spatial:
         cache = vision_model._rpu_vision_kv_cache
         if (getattr(cache, "batch_size", None) != 3
-                or getattr(cache, "max_seq_len", None) != 196):
+                or getattr(cache, "max_seq_len", None) != (308 if getattr(vision_model, "_wall_qwen35_v1010", False) else 196)):
             return False
     handle = getattr(vision_model, "_rpu_vision_handle", None)
     finalizer = getattr(
@@ -701,7 +701,7 @@ def _ensure_vision_installed(model, vision_model):
                 and state.get("_wall_qwen35_packed_vision", False) == packed
                 and (not packed or (
                     state["_rpu_vision_kv_cache"].batch_size == 3 and
-                    state["_rpu_vision_kv_cache"].max_seq_len == 196))
+                    state["_rpu_vision_kv_cache"].max_seq_len == (308 if state.get("_wall_qwen35_v1010", False) else 196)))
                 and vision_model.blocks is blocks
                 and len(blocks) == state["_rpu_vision_num_layers"]
                 and all(vars(block).get("_rpu_qwen3_5_vision_weights_converted") is True
@@ -794,13 +794,27 @@ def _install_qwen3_5_vision_for_rpu_impl(
     vision_model = _resolve_vision_model(model)
     cfg = vision_config or vision_model.config
     packed_spatial = getattr(vision_model, "_wall_qwen35_packed_vision", False)
+    v1010 = getattr(vision_model, "_wall_qwen35_v1010", False)
+    if type(v1010) is not bool:
+        raise ValueError("CES v1010 Vision mode must be a cold boolean setting")
+    if v1010:
+        from rpu_backend.adapters.wall_qwen35.checkpoint import _admit_manifest
+        from rpu_backend.adapters.wall_qwen35.profile import CES_V1010_PROFILE, require_ces_v1010_runtime
+
+        manifest = getattr(vision_model, "_wall_qwen35_checkpoint_manifest", None)
+        if manifest is None or _admit_manifest(manifest.root, manifest).profile != CES_V1010_PROFILE:
+            raise ValueError("CES v1010 Vision requires the exact checkpoint admission capability")
+        require_ces_v1010_runtime()
+        if not packed_spatial:
+            raise ValueError("CES v1010 Vision requires packed spatial execution")
     if type(packed_spatial) is not bool:
         raise ValueError("Wall packed vision mode must be a cold boolean setting")
     if packed_spatial:
         # Reject an old native extension before transforming any weights.
         _require_packed_spatial_vision_native()
-        if max_seq_len < 588 or max_hw < 14:
-            raise ValueError("Wall packed vision requires capacity for three 14x14 grids")
+        if max_seq_len < (868 if v1010 else 588) or max_hw < (22 if v1010 else 14):
+            raise ValueError("CES v1010 packed vision requires capacity for 868 patches and grid width 22"
+                             if v1010 else "Wall packed vision requires capacity for three 14x14 grids")
 
     num_layers = len(vision_model.blocks)
     num_heads = cfg.num_heads
@@ -886,6 +900,8 @@ def _install_qwen3_5_vision_for_rpu_impl(
     handle_finalizer = weakref.finalize(
         vision_model, _qwen3_5_vision_destroy_handle, h=handle)
     vision_model._rpu_vision_installing_finalizer = handle_finalizer
+    if v1010:
+        torch.ops.rpu.qwen3_5_vision_set_wall_v1010(handle)
 
     # ------------------------------------------------------------------ #
     # Step 2: convert per-block encoder weights (split fused QKV + swizzle)
@@ -1047,7 +1063,7 @@ def _install_qwen3_5_vision_for_rpu_impl(
     # Step 8: allocate dummy KV caches and the optional debug graph.
     # ------------------------------------------------------------------ #
     vision_model._rpu_vision_kv_cache = _make_dummy_vision_kv_caches(
-        num_layers, 196 if packed_spatial else max_seq_len, num_heads, head_dim,
+        num_layers, (308 if v1010 else 196) if packed_spatial else max_seq_len, num_heads, head_dim,
         batch_size=3 if packed_spatial else 1,
         source_alignment=source_vision,
     )
@@ -1126,6 +1142,8 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
     grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.device.type != "cpu" else grid_thw
     grid_rows, patch_counts = _cached_vision_grid(self, grid_thw_cpu, spatial_merge_size)
     bounded_spatial_grid = all(t == 1 and h <= 14 and w <= 14 for t,h,w in grid_rows)
+    if getattr(self, "_wall_qwen35_v1010", False):
+        bounded_spatial_grid = grid_rows == ((1, 14, 22), (1, 14, 20), (1, 14, 20))
     if getattr(self, "_rpu_vision_source", False):
         if (
             not bounded_spatial_grid

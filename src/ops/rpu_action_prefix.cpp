@@ -56,8 +56,10 @@ void rpu_qwen3_5_copy_physical_prefix(
                   destination_k.size() == kWallActionFullLayers &&
                   destination_v.size() == kWallActionFullLayers,
               "qwen3_5_copy_physical_prefix requires exactly six K/V pairs");
-  TORCH_CHECK(prefix_len >= 1 && prefix_len <= 384,
-              "qwen3_5_copy_physical_prefix prefix_len must be in [1,384]");
+  // ABI 11 (CES v1010 448/512 buckets) admits 512 rows; older SDKs keep 384.
+  constexpr int64_t kMaxPrefix = rpu_ops::abi::version >= 11 ? 512 : 384;
+  TORCH_CHECK(prefix_len >= 1 && prefix_len <= kMaxPrefix,
+              "qwen3_5_copy_physical_prefix prefix_len must be in [1,", kMaxPrefix, "]");
   const int64_t rounded_bucket = ((prefix_len + 63) / 64) * 64;
   TORCH_CHECK(bucket_len == prefix_len || bucket_len == rounded_bucket,
               "qwen3_5_copy_physical_prefix bucket must be exact or ceil64(prefix)");

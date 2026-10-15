@@ -190,7 +190,10 @@ def _wall_qwen35_padded_embedding(text_model, input_ids, *, defer_to_vision=Fals
 
     valid_rows = int(input_ids.shape[1])
     buckets = tuple(int(value) for value in state.wall_embedding_buckets)
-    if buckets != _WALL_QWEN35_PREFIX_BUCKETS:
+    v1010 = getattr(state, "wall_v1010_profile", False) is True
+    maximum = 512 if v1010 else _WALL_QWEN35_MAX_PREFIX_ROWS
+    expected_buckets = tuple(range(64, maximum + 1, 64))
+    if buckets != expected_buckets:
         raise RuntimeError(
             "Wall Qwen3.5 embedding buckets drifted from the exact profile: "
             f"{buckets}"
@@ -199,7 +202,7 @@ def _wall_qwen35_padded_embedding(text_model, input_ids, *, defer_to_vision=Fals
     if valid_rows < 1 or output_rows is None:
         raise ValueError(
             "Wall Qwen3.5 prefix length must satisfy "
-            f"1 <= N <= {_WALL_QWEN35_MAX_PREFIX_ROWS}, got {valid_rows}"
+            f"1 <= N <= {maximum}, got {valid_rows}"
         )
 
     vocab = state.wall_embedding_vocab
@@ -221,12 +224,12 @@ def _wall_qwen35_padded_embedding(text_model, input_ids, *, defer_to_vision=Fals
     if (
         staging.dtype != torch.int32
         or staging.dim() != 1
-        or int(staging.numel()) != _WALL_QWEN35_MAX_PREFIX_ROWS
+        or int(staging.numel()) != maximum
         or not staging.is_contiguous()
         or staging.device != vocab.device
     ):
         raise RuntimeError(
-            "Wall Qwen3.5 embedding ID staging must be contiguous int32 [384] "
+            f"Wall Qwen3.5 embedding ID staging must be contiguous int32 [{maximum}] "
             "on the vocabulary device"
         )
 
@@ -247,6 +250,8 @@ def _wall_qwen35_padded_embedding(text_model, input_ids, *, defer_to_vision=Fals
         ids = staging.narrow(0, 0, output_rows)
         ids.copy_(staged)
     else:
+        if v1010:
+            raise ValueError("CES v1010 requires the admitted in-Graph source embedding boundary")
         ids = staging.narrow(0, 0, valid_rows)
         ids.copy_(ids_cpu.to(dtype=torch.int32))
     if defer_to_vision:
@@ -821,10 +826,12 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
             mm_token_type_ids=mm_token_type_ids,
             past_key_values=cache, embedding=vision_embedding)
 
-    # 3. text decoder (RPU): returns [B, real_len, hidden].
+    # 3. text decoder (RPU): returns [B, real_len, hidden]. Cache-only reads
+    # only its shape, so it skips the device snapshot of the stable buffer.
     out = run_qwen3_5_text(
         inner, hidden, cache, attention_mask=attention_mask,
-        position_ids=position_ids, valid_input_len=valid_input_len)
+        position_ids=position_ids, valid_input_len=valid_input_len,
+        snapshot=not cache_only)
 
     # 4. lm_head runs on RPU with the swizzled weight. The exact Wall flow
     # cache-only exception returns an explicit empty-logit sentinel after the

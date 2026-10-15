@@ -2545,6 +2545,9 @@ at::Tensor rpu_qwen3_5_vision_forward(
 int64_t rpu_qwen3_5_vision_get_resolved_chunk_size(int64_t handle);
 // Cold per-handle vision chunk cap.
 void rpu_qwen3_5_vision_set_chunk_size_cap(int64_t handle, int64_t cap);
+// Exact controlled CES envelope setters are cold, before any weight install.
+void rpu_qwen3_5_vision_set_wall_v1010(int64_t handle);
+void rpu_qwen3_5_set_wall_v1010(int64_t handle);
 
 // Debug snapshots (empty until a get_debug_export() forward). dbg_step0 = [N, hidden];
 // dbg_hidden = [num_layers, N, hidden] Phase-2 output;

@@ -16,6 +16,20 @@ PYBIND11_MODULE(rpu_backend, m) {
   m.def("_source_vision_enabled", []() {
     return rpu_source_ops::configuration().vision;
   });
+  m.def("_wall_v1010_ready", []() {
+#if defined(RPU_HAS_SOURCE_VISION) && defined(RPU_HAS_SOURCE_LANG) && defined(RPU_HAS_SOURCE_ACTION) && defined(RPU_HAS_SOURCE_LANG_DYNAMIC_SCRATCH) && defined(RPU_HAS_SOURCE_EMBEDDING)
+    // Unfused source Vision gathers the 512-row prefix embedding with the
+    // compiled source kernel; the diagnostic "embedding" selector is unrelated.
+    const auto& selection = rpu_source_ops::configuration();
+    return rpu_ops::abi::version == 11 &&
+        rpu_ops::library_abi_version() == rpu_ops::abi::version &&
+        selection.vision && selection.lang && selection.action &&
+        selection.action_prefix &&
+        rpu_source_ops::lang_fusion_enabled();
+#else
+    return false;
+#endif
+  });
   m.def("_source_action_prefix_enabled", []() {
     return rpu_source_ops::configuration().action_prefix;
   });

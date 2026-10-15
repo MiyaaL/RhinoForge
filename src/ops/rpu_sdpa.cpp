@@ -422,10 +422,13 @@ PreparedMask sdpa_prepare_mask(
 
     // Route B: copy into the shape-keyed stable slot so graph-mode DMA can
     // bake its address at BUILD and have it stay valid across REPLAYs.
-    at::Tensor mask_rpu_fresh = mask_padded.to(at::kPrivateUse1);
+    // Write the host mask straight into the slot: the same bytes as staging an
+    // RPU copy first, and a host write need not wait for a deferred batch of
+    // another model (the slot belongs to this model's cache).
     at::Tensor slot = stable_cache.stable_slot(
-        seq_q, seq_k_aligned, mask_rpu_fresh.options(), ordinal);
-    slot.copy_(mask_rpu_fresh);
+        seq_q, seq_k_aligned, mask_padded.options().device(c10::DeviceType::PrivateUse1),
+        ordinal);
+    slot.copy_(mask_padded);
     return {slot, 4};  // MASK_2D, stable slot
 }
 

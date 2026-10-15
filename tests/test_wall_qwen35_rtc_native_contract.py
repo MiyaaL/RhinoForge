@@ -26,16 +26,18 @@ def test_rtc_admission_is_cold_bounded_and_d0_has_original_modulation():
     assert "rtc_delay == 0 && loop_active && adaptive_mod.dim() == 3" in step
     assert "rtc_delay > 0 && adaptive_mod.dim() == 4" in step
     assert "adaptive_mod.size(2) == 2" in step
-    assert "num_steps == 10" in step
+    assert "num_steps == 8 || num_steps == 10" in step
     loop = CPP[CPP.index("at::Tensor rpu_qwen3_5_wall_action_rtc_loop("):]
-    assert "rtc_delay >= 1 && rtc_delay <= 8 && num_steps == 10" in loop
+    assert "rtc_delay >= 1 && rtc_delay <= 8" in loop
+    assert "num_steps == 8 || num_steps == 10" in loop
 
 
 def test_rtc_uses_request_mutable_prefix_and_preserves_euler_entry_exit_pin():
     step = section("at::Tensor Qwen3_5Model::forward_action_step(", "// ── forward: stash GDN state")
     assert "wall_action_rtc_prefix_ref_ = rtc_prefix" in step
     assert "RpuGetDevAddr(rtc_prefix.data_ptr<c10::Half>())" in step
-    assert "rpu_ddr_flush_force(rtc_prefix.data_ptr<c10::Half>())" in step
+    assert "rpu_ddr_flush_force_sized(" in step
+    assert "rtc_prefix.data_ptr<c10::Half>(), rtc_prefix.nbytes()" in step
     pin = section("void Qwen3_5Model::pin_wall_rtc_prefix()", "void Qwen3_5Model::emit_action_input_projection()")
     assert "rpu_launch_ddr_broadcast_spm_dma_mutable" in pin
     assert "&wall_action_rtc_prefix_live_base_" in pin
@@ -52,12 +54,16 @@ def test_rtc_uses_request_mutable_prefix_and_preserves_euler_entry_exit_pin():
 
 def test_clean_and_step_modulation_reach_all_ada_sites_without_small_gemms():
     load = section("void Qwen3_5Model::load_adaptive_mod_row(", "void Qwen3_5Model::apply_adaptive_norm(")
-    assert "(2 * step_row) * width" in load
-    assert "(2 * step_row + 1) * width" in load
+    # One broadcast per Euler step loads every [clean, step] row pair.
+    assert "if (row != 0) return;" in load
+    assert "step * rows * row_elems * static_cast<int64_t>(sizeof(c10::Half))" in load
+    assert 'rows * row_elems, addr(0, "adaptive_mod_step"), NUM_CORES' in load
+    assert "return wall_action_rtc_delay_ > 0 ? 2 : 1;" in load
+    assert "adaptive_mod_row_ * pair + (pair == 2 && !clean ? 1 : 0)" in load
     norm = section("void Qwen3_5Model::apply_adaptive_norm(", "void Qwen3_5Model::apply_adaptive_residual_gate(")
     gate = section("void Qwen3_5Model::apply_wall_residual_gate(", "void Qwen3_5Model::emit_wall_mlp_pipeline(")
     for body in (norm, gate):
-        assert body.index('addr(0, "adaptive_mod_clean")') < body.index('addr(0, "adaptive_mod"), output')
+        assert body.index("adaptive_mod_addr(/*clean=*/true)") < body.index("adaptive_mod_addr(), output")
         assert "rpu_launch_spm_local_copy_dma(" in body
         assert "wall_action_rtc_delay_ * h" in body
         assert "launch_linear(" not in body
@@ -65,7 +71,8 @@ def test_clean_and_step_modulation_reach_all_ada_sites_without_small_gemms():
     assert "qwen35_action_source::residual_gate(" in gate
     buffers = section("std::vector<BufferDecl> Qwen3_5Model::declare_buffers(", "ModelStaticConfig Qwen3_5Model::static_config()")
     assert '"action_rtc_scratch", A(action_len_ * h * DWIDTH), 1, 8' in buffers
-    assert '"adaptive_mod_clean", A(3 * h * DWIDTH), 1, 8' in buffers
+    assert '"adaptive_mod_step", A((2 * nl + 1) * 2 * 3 * h * DWIDTH), 0, 9' in buffers
+    assert "if (action_mode_ && !wall_action_rtc_enabled_) {" in buffers
     assert "if (wall_action_rtc_enabled_) hash = detail::layout_mix" in buffers
 
 

@@ -143,14 +143,15 @@ def test_occupied_port_fails_without_spawning_or_stopping_its_owner(service):
         assert not list(state.glob("*.json"))
 
 
-@pytest.mark.parametrize("rtc,opt", [(False, "0"), (False, "1"), (True, "1")])
-def test_shell_check_preserves_explicit_runtime_and_never_uses_sudo(tmp_path, rtc, opt):
+@pytest.mark.parametrize("rtc,opt,steps", [(False, "0", 10), (False, "1", 8), (True, "1", 8)])
+def test_shell_check_preserves_explicit_runtime_and_never_uses_sudo(tmp_path, rtc, opt, steps):
     env_file = tmp_path / "env.sh"
     prefix = tmp_path / "env"
     (prefix / "bin").mkdir(parents=True)
     env_file.write_text(
         f'export CONDA_PREFIX="{prefix}"\n'
         'export RPU_SOURCE_OPS=0\nexport WALL_QWEN35_OPT=0\n'
+        'export RPU_QWEN35_VISION_FUSION=1\n'
         'export RPU_KERNEL_LIB_PATH=/incorrect/from/activation.ref\n'
         'export PYTHONPATH=/activation/python\n'
     )
@@ -181,9 +182,10 @@ else:
                RHINO_LAUNCH_LIB_DIR=str(assets), PYTHONPATH="/caller/python",
                RPU_SOURCE_OPS="1", WALL_QWEN35_OPT=opt, RUN_WITH_SUDO="1",
                WALL_QWEN35_SERVER_PYTHON_ROOT=str(stage),
+               RPU_QWEN35_VISION_FUSION="0",
                RPU_QWEN35_ACTION_FUSION="1", RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE="1")
     command = ["bash", str(ROOT / "start_server_wrc_qwen35_2B.sh"), "--check",
-               "--checkpoint", str(checkpoint)]
+               "--checkpoint", str(checkpoint), "--num-flow-steps", str(steps)]
     if rtc:
         command.append("--rtc")
     result = subprocess.run(
@@ -193,6 +195,7 @@ else:
     captured = json.loads(output.read_text())
     assert ("--rtc" in captured["argv"]) == rtc
     assert "--check-config" in captured["argv"]
+    assert captured["argv"][captured["argv"].index("--num-flow-steps") + 1] == str(steps)
     assert captured["env"]["RPU_SOURCE_OPS"] == "1"
     assert captured["env"]["WALL_QWEN35_OPT"] == opt
     assert captured["env"]["RPU_KERNEL_LIB_PATH"] == str(ref)
@@ -207,6 +210,7 @@ else:
              "LKN_KD_BUF_MB", "LKN_INSTR_BUF_MB")
     assert tuple(captured["env"][name] for name in names) == expected_budgets
     assert captured["env"]["RPU_QWEN35_ACTION_FUSION"] == ("0" if rtc else "1")
+    assert captured["env"]["RPU_QWEN35_VISION_FUSION"] == "0"
     assert captured["env"]["RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE"] == ("0" if rtc else "1")
 
 

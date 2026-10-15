@@ -22,6 +22,7 @@ import urllib.request
 import msgpack
 import numpy as np
 from PIL import Image
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,14 +50,19 @@ class FakeActions:
     def numpy(self): return self.value
 
 class FakePolicy:
+    action_horizon = int(sys.argv[3])
+    action_dim = 26
+    num_flow_steps = int(sys.argv[4])
+    checkpoint_profile = SimpleNamespace(rtc_max_delay=8)
+
     def predict_action_chunk(self, **kwargs):
         assert tuple(kwargs["images"]) == ("face_view", "left_wrist_view", "right_wrist_view")
         assert all(image.mode == "RGB" and image.size == (64, 48)
                    for image in kwargs["images"].values())
         assert kwargs["instruction"] == "Pick a package, flip it to show the barcode, then pass it."
-        result = np.zeros((1, 32, 26), dtype=np.float32)
-        result[0, :, 0] = np.arange(1, 33, dtype=np.float32) / 1000
-        result[0, :, 10] = -np.arange(1, 33, dtype=np.float32) / 1000
+        result = np.zeros((1, self.action_horizon, 26), dtype=np.float32)
+        result[0, :, 0] = np.arange(1, self.action_horizon + 1, dtype=np.float32) / 1000
+        result[0, :, 10] = -np.arange(1, self.action_horizon + 1, dtype=np.float32) / 1000
         result[0, :, 3:9] = [1, 0, 0, 0, 1, 0]
         result[0, :, 13:19] = [1, 0, 0, 0, 1, 0]
         result[0, :, 9] = kwargs["proprioception"][9]
@@ -100,13 +106,14 @@ def _decode(payload):
     return msgpack.unpackb(payload, raw=False, object_hook=_decode_array)
 
 
-async def _exercise_client(port):
+async def _exercise_client(port, horizon, steps):
     from websockets.asyncio.client import connect
 
     async with connect(f"ws://127.0.0.1:{port}", proxy=None, open_timeout=5) as websocket:
         metadata = _decode(await asyncio.wait_for(websocket.recv(), timeout=5))
-        assert metadata["action_horizon"] == 32
-        assert metadata["response_rows"] == 33
+        assert metadata["action_horizon"] == horizon
+        assert metadata["response_rows"] == horizon + 1
+        assert metadata["num_flow_steps"] == steps
         assert metadata["dataset_key"] == "x2_normal" and metadata["robot_id"] == "10070"
         assert metadata["rtc"] is True and metadata["max_inference_delay"] == 8
 
@@ -118,8 +125,8 @@ async def _exercise_client(port):
         ordinary = await exchange(request)
         assert "error" not in ordinary, ordinary
         predicted = ordinary["action_pred"]
-        assert predicted.shape == (33, 14)
-        assert ordinary["follow1_pos"].shape == ordinary["follow2_pos"].shape == (33, 7)
+        assert predicted.shape == (horizon + 1, 14)
+        assert ordinary["follow1_pos"].shape == ordinary["follow2_pos"].shape == (horizon + 1, 7)
         sensor = np.concatenate((request["state"]["follow1_pos"], request["state"]["follow2_pos"])).astype(np.float32)
         np.testing.assert_array_equal(predicted[0], sensor)
         np.testing.assert_array_equal(np.concatenate((ordinary["follow1_pos"], ordinary["follow2_pos"]), axis=1), predicted)
@@ -135,7 +142,7 @@ async def _exercise_client(port):
         request["state"]["follow1_pos"][0] += .017
         request["state"]["follow1_pos"][3:6] = [-.4, .1, -.6]
         request.update(use_rtc=True, inference_delay=20, rtc_mode="training_time",
-                       num_flow_steps=10, prev_action_chunk=shifted_previous.tolist(),
+                       num_flow_steps=steps, prev_action_chunk=shifted_previous.tolist(),
                        request_id="rtc-2", capture_timestamp_ns=123456999)
         rtc = await exchange(request)
         assert "error" not in rtc, rtc
@@ -158,7 +165,8 @@ async def _exercise_client(port):
         np.testing.assert_array_equal(recovered["action_pred"], predicted)
 
 
-def test_real_websocket_fake_policy_rtc_error_recovery_and_health():
+@pytest.mark.parametrize("horizon,steps", [(32, 10), (16, 8)])
+def test_real_websocket_fake_policy_rtc_error_recovery_and_health(horizon, steps):
     # No sudo or RPU access. The bound socket is only a loopback ephemeral-port
     # reservation; close it before the child opens its actual listener.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
@@ -166,7 +174,8 @@ def test_real_websocket_fake_policy_rtc_error_recovery_and_health():
         port = reservation.getsockname()[1]
     environment = dict(os.environ)
     environment.pop("WALL_QWEN35_SERVER_PYTHON_ROOT", None)
-    child = subprocess.Popen([sys.executable, "-c", CHILD_PROGRAM, str(ROOT / "examples"), str(port)],
+    child = subprocess.Popen([sys.executable, "-c", CHILD_PROGRAM, str(ROOT / "examples"), str(port),
+                              str(horizon), str(steps)],
                              env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         deadline = time.monotonic() + 10
@@ -187,7 +196,7 @@ def test_real_websocket_fake_policy_rtc_error_recovery_and_health():
         assert health is not None, "fake server did not become ready"
         assert health["ready"] is True and health["pid"] == child.pid
         assert health["readiness"] == "policy-installed"
-        asyncio.run(_exercise_client(port))
+        asyncio.run(_exercise_client(port, horizon, steps))
     finally:
         if child.poll() is None:
             child.terminate()

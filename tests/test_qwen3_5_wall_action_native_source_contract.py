@@ -119,7 +119,8 @@ def test_wall_fp16_io_is_exact_and_set_weights_clears_mode():
         "// ── forward: stash GDN state",
     )
     assert "Wall identity layers require zero prefix" in action_step
-    assert "euler_scale == c10::Half(0.0999f)" in action_step
+    assert "euler_scale == c10::Half(0.999f / 8.0f)" in action_step
+    assert "euler_scale == c10::Half(0.999f / 10.0f)" in action_step
     assert "padding_velocity.sizes() == action.sizes()" in action_step
     assert "wall_action_mode_ ? delta_t : -delta_t" in action_step
 
@@ -137,7 +138,8 @@ def test_wall_prefix_and_kv_cache_envelope_is_exact():
         "at::Tensor Qwen3_5Model::forward_action_step(",
     )
     assert "wall_full_prefix = -1" in forward
-    assert "prefix <= 384" in forward
+    assert "prefix <= wall_max_prefix_rows()" in forward
+    assert "int64_t wall_max_prefix_rows() const { return wall_v1010_profile_ ? 512 : 384; }" in HEADER
     assert "prefix == wall_full_prefix" in forward
     for topology_guard in (
         "kc.sizes() == vc.sizes()",

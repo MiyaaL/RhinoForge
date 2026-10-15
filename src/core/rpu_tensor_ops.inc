@@ -418,6 +418,8 @@ static at::Tensor rpu_to_cpu_zerocopy_impl(const at::Tensor &rpu_tensor,
                                            bool graph_sync) {
   TORCH_CHECK(rpu_tensor.device().type() == c10::DeviceType::PrivateUse1,
               "rpu_to_cpu_zerocopy: input must be on RPU device");
+  // The host may read the view: a deferred Graph batch must complete first.
+  rpu_inflight::wait();
   // Defensive sync: callers that invoke this helper directly (for example,
   // rpu_linear CPU fallback / rpu_eltwise_binary CPU fallback) 期望立即拿到
   // 有效 DDR data。RECORDING + pending nodes 时 sync_point() 把已录前缀 oneshot
@@ -724,6 +726,13 @@ at::Tensor &rpu_copy_impl(at::Tensor &self, const at::Tensor &src,
   // Early exit: same underlying data
   if (self.is_same(src)) {
     return self;
+  }
+
+  // A host read of RPU memory (RPU->CPU or RPU->RPU memcpy) may observe a
+  // deferred Graph batch's results: complete that batch first. Host writes
+  // (CPU->RPU) do not wait; see rpu_inflight.h.
+  if (src.device().type() == c10::DeviceType::PrivateUse1) {
+    rpu_inflight::wait();
   }
 
   const bool same_dtype = (self.dtype() == src.dtype());

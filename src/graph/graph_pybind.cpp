@@ -5,6 +5,10 @@
 
 #include "graph/graph_infra.h"
 #include "graph/graph_runtime.h"
+#include "rpu_inflight.h"
+#if defined(RPU_HAS_SOURCE_LANG) || defined(RPU_HAS_SOURCE_VISION)
+#include <rpu_ops/kernel_abi.hpp>
+#endif
 
 #include <pybind11/stl.h>
 #include <pybind11/pybind11.h>
@@ -23,6 +27,19 @@ void add_bindings(py::module_& m) {
     m.attr("action_prefix_graph_abi") = py::int_(1);
     // Exact H32/D<=8 training-time RTC: clean-token modulation and hard pin.
     m.attr("wall_action_rtc_abi") = py::int_(1);
+    // Bounded cold 8/10-step Wall loops, including clean/suffix RTC modulation.
+    m.attr("wall_action_steps_abi") = py::int_(1);
+    // New envelopes are guarded separately from the legacy 384/588 profile.
+#if defined(RPU_HAS_SOURCE_LANG) && defined(RPU_HAS_SOURCE_ACTION) && defined(RPU_HAS_SOURCE_LANG_DYNAMIC_SCRATCH)
+    m.attr("wall_v1010_envelope_abi") = py::int_(rpu_ops::abi::version == 11 ? 1 : 0);
+#else
+    m.attr("wall_v1010_envelope_abi") = py::int_(0);
+#endif
+#if defined(RPU_HAS_SOURCE_VISION)
+    m.attr("wall_v1010_vision_abi") = py::int_(rpu_ops::abi::version == 11 ? 1 : 0);
+#else
+    m.attr("wall_v1010_vision_abi") = py::int_(0);
+#endif
     // GraphSignature admission-key fields.
     py::class_<GraphSignature>(m, "GraphSignature")
         .def(py::init<>())
@@ -78,6 +95,25 @@ void add_bindings(py::module_& m) {
           },
           py::arg("layer"));
     m.def("layered_from", &layered_from, py::arg("signature"));
+
+    // Opt-in deferred REPLAY completion (core/rpu_inflight.h). The request is
+    // thread-local; every submission and device read still waits first.
+    m.def("graph_set_deferred_completion",
+          &rpu_inflight::set_deferred_completion_requested,
+          py::arg("requested"));
+    m.def("graph_deferred_completion_requested",
+          &rpu_inflight::deferred_completion_requested);
+    m.def("graph_wait_inflight", [] { rpu_inflight::wait(); },
+          py::call_guard<py::gil_scoped_release>());
+    m.def("graph_inflight_stats", [] {
+        const auto stats = rpu_inflight::stats();
+        py::dict out;
+        out["deferred_batches"] = stats.deferred_batches;
+        out["completed_waits"] = stats.completed_waits;
+        out["deferred_frees"] = stats.deferred_frees;
+        out["wait_ns"] = stats.wait_ns;
+        return out;
+    });
 
     // Graph objects are shared with cache entries.
     py::class_<RpuKernelGraph, std::shared_ptr<RpuKernelGraph>>(m, "Graph")

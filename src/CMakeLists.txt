@@ -10,6 +10,7 @@ set(RPU_CORE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/core/fmb_three_stage_chunk_plan.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_backend.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_caching_allocator.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_inflight.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_runtime_extras.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_runtime_state.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_spm_allocator.cpp"
@@ -170,6 +171,7 @@ if(TARGET rpu_ops::rpu_ops)
     unset(RPU_OPS_HAS_LANG_FEATURES CACHE)
     unset(RPU_OPS_HAS_LANG_PLANAR_GEMM CACHE)
     unset(RPU_OPS_HAS_LANG_COMPACT_QKV CACHE)
+    unset(RPU_OPS_HAS_LANG_DYNAMIC_SCRATCH CACHE)
     unset(RPU_OPS_HAS_ACTION_FUSION CACHE)
     unset(RPU_OPS_HAS_VISION_FUSION CACHE)
     unset(RPU_OPS_HAS_VISION_SMALL_ITEMS_FUSION CACHE)
@@ -268,6 +270,11 @@ int main() {
   auto gdr = &rpu_ops::fusion::gdr_prefill;
   return conv && gdr ? 0 : 1;
 }" RPU_OPS_HAS_LANG_FUSION)
+    check_cxx_source_compiles("#include <rpu_ops/lang_gdr_prefill_abi.hpp>
+static_assert(rpu_ops::fusion::gdr_scratch_bytes_for_rows(384) == 1185792);
+static_assert(rpu_ops::fusion::gdr_scratch_bytes_for_rows(512) == 1581056);
+int main() { return 0; }
+" RPU_OPS_HAS_LANG_DYNAMIC_SCRATCH)
     check_cxx_source_compiles("#include <rpu_ops/action_fusion_abi.hpp>
 int main() {
   rpu_ops::action_fusion::DownAllReduceNormArgs down{};
@@ -323,6 +330,10 @@ int main() {
     if(RPU_OPS_HAS_LANG_FUSION)
         target_compile_definitions(rpu_backend PRIVATE
             RPU_HAS_SOURCE_LANG_FUSION=1)
+        if(RPU_OPS_HAS_LANG_DYNAMIC_SCRATCH)
+            target_compile_definitions(rpu_backend PRIVATE
+                RPU_HAS_SOURCE_LANG_DYNAMIC_SCRATCH=1)
+        endif()
     endif()
     if(RPU_OPS_HAS_VISION_ABI6 AND RPU_OPS_HAS_VISION_FUSION)
         target_compile_definitions(rpu_backend PRIVATE

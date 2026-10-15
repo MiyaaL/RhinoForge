@@ -1,6 +1,6 @@
 """Exact-checkpoint Wall Qwen3.5 action decoder.
 
-The FP16 loop moves action I/O and all ten Euler updates onto RPU, using FP16
+The FP16 loop moves action I/O and the cold-bound Euler updates onto RPU, using FP16
 operands/results with ACC32 GEMMs. Time/Ada conditioning is precomputed once
 in host FP32 and uploaded in FP16. Both Graph arms use these same semantics;
 the host FP32 helpers below remain numerical references only. The shell uses the existing
@@ -37,7 +37,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .profile import LEGACY_PROFILE
+from .profile import LEGACY_PROFILE, CES_V1010_PROFILE, require_ces_v1010_runtime
 
 from .checkpoint import (
     WallQwen35CheckpointManifest,
@@ -482,6 +482,8 @@ def load_wall_qwen35_action_module(
     """
 
     admitted = _admit_manifest(checkpoint, manifest)
+    if admitted.profile == CES_V1010_PROFILE:
+        require_ces_v1010_runtime()
     try:
         from safetensors import safe_open
     except ImportError as error:
@@ -545,13 +547,15 @@ def load_wall_qwen35_action_module(
             gate, up = gate_up.chunk(2, dim=0)
             _set_weight(layer.mlp.gate_proj, gate.contiguous())
             _set_weight(layer.mlp.up_proj, up.contiguous())
+            # Power-of-two layout scale; the MLP residual gate restores it.
+            down_scale = admitted.profile.fp16_action_down_scale
             _set_weight(
                 layer.mlp.down_proj,
-                _cpu_tensor(
+                (_cpu_tensor(
                     handle,
                     f"{stem}.mlp_action_expert.down_proj.weight",
-                    dtype=torch.float16,
-                ),
+                    dtype=torch.float32,
+                ) / down_scale).to(torch.float16).contiguous(),
             )
 
             attention = layer.self_attn
@@ -717,6 +721,7 @@ def patch_wall_qwen35_action_for_rpu(
     max_seq_len: int = ACTION_MAX_SEQ_LEN,
     one_graph: bool = True,
     rtc_enabled: bool = False,
+    num_flow_steps: int | None = None,
 ) -> WallQwen35ActionModule:
     """Install the exact decoder shell and select native Wall action mode."""
 
@@ -724,7 +729,12 @@ def patch_wall_qwen35_action_for_rpu(
         raise TypeError("Wall action patch requires WallQwen35ActionModule")
     if type(one_graph) is not bool:
         raise ValueError("one_graph must be bool")
-    require_wall_fp16_loop_runtime(expert.action_horizon)
+    num_flow_steps = validate_wall_num_flow_steps(
+        expert.profile.default_num_flow_steps if num_flow_steps is None else num_flow_steps
+    )
+    require_wall_fp16_loop_runtime(expert.action_horizon, **(
+        {"num_flow_steps": num_flow_steps} if num_flow_steps != ACTION_NUM_STEPS else {}
+    ))
     if expert.action_horizon == 16 and not one_graph:
         raise ValueError("Wall horizon 16 requires the optimized bucketed Action graph")
     if type(rtc_enabled) is not bool:
@@ -741,6 +751,8 @@ def patch_wall_qwen35_action_for_rpu(
                 raise RuntimeError("Action execution cannot change after installation")
             if state.action_rtc_enabled != rtc_enabled:
                 raise RuntimeError("RTC cannot change after installation")
+            if getattr(state, "action_num_flow_steps", ACTION_NUM_STEPS) != num_flow_steps:
+                raise RuntimeError("Action flow step count cannot change after installation")
             return expert
         raise RuntimeError("Wall action ready marker has incomplete runtime state")
     if getattr(expert, "_wall_qwen35_install_started", False):
@@ -788,7 +800,9 @@ def patch_wall_qwen35_action_for_rpu(
 
         state = expert._rpu_qwen3_5
         state.action_horizon = expert.action_horizon
+        state.action_max_prefix_length = expert.profile.max_prefix_length
         state.action_one_graph = one_graph
+        state.action_num_flow_steps = num_flow_steps
         state.action_rtc_enabled = rtc_enabled
         state.action_prefix_source = source_action_prefix
         from rpu_backend.runtime.weights import tp_col_swizzle_mc_weight
@@ -808,13 +822,15 @@ def patch_wall_qwen35_action_for_rpu(
             torch.ops.rpu.qwen3_5_set_wall_action_residual_scale(
                 handle, expert.profile.fp16_residual_scale,
             )
+        if expert.profile.name == "ces-v1010-h16":
+            torch.ops.rpu.qwen3_5_set_wall_v1010(handle)
         if rtc_enabled:
             torch.ops.rpu.qwen3_5_enable_wall_action_rtc(handle)
         # Optimized Action fixes KV insertion/SDPA lengths per 64-row bucket.
         # Real prefix visibility and RoPE are refreshed before every capture.
         # Keep all six buckets: returning to an earlier bucket must REPLAY.
         state.action_graph_cache = rpu_backend.graph.GraphCache(
-            max_entries=(54 if rtc_enabled else 6) if one_graph else 1,
+            max_entries=((9 if rtc_enabled else 1) * len(expert.profile.prefix_buckets)) if one_graph else 1,
             require_single_segment=True,
         )
         state.action_cache = Qwen3_5Cache.from_config(
@@ -955,6 +971,14 @@ def wall_qwen35_host_velocity(
         return F.linear(hidden, processor.action_proj_back.weight).contiguous()
 
 
+def validate_wall_num_flow_steps(num_steps: int) -> int:
+    """Bound a cold execution override without changing checkpoint admission."""
+    if (isinstance(num_steps, bool) or not isinstance(num_steps, Integral)
+            or int(num_steps) not in (8, ACTION_NUM_STEPS)):
+        raise ValueError("Wall num_flow_steps must be an integer: 8 or 10")
+    return int(num_steps)
+
+
 def validate_wall_qwen35_euler_profile(
     action: torch.Tensor,
     dof_mask: torch.Tensor,
@@ -962,10 +986,7 @@ def validate_wall_qwen35_euler_profile(
     *,
     num_steps: int = ACTION_NUM_STEPS,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if isinstance(num_steps, bool) or not isinstance(num_steps, Integral):
-        raise ValueError("Wall Euler num_steps must be an integer")
-    if int(num_steps) != ACTION_NUM_STEPS:
-        raise ValueError("Wall Euler profile requires exactly 10 steps")
+    validate_wall_num_flow_steps(num_steps)
     horizon = int(action.shape[1]) if isinstance(action, torch.Tensor) and action.ndim == 3 else 0
     if horizon not in (16, 32):
         raise ValueError("Wall Euler action horizon must be 16 or 32")
@@ -1007,9 +1028,12 @@ def _adaptive_modulation_cpu(
     )
     rows: list[torch.Tensor] = []
     with torch.inference_mode(), torch.autocast("cpu", enabled=False):
-        for projection in expert._wall_ada_rows:
+        for index, projection in enumerate(expert._wall_ada_rows):
             raw = F.linear(cond, projection.weight, projection.bias)
             scale, shift, gate = raw.chunk(3, dim=-1)
+            # Odd rows gate the MLP branch, whose down_proj is stored /D.
+            if index % 2:
+                gate = gate * expert.profile.fp16_action_down_scale
             # Pack the physical row completely in FP32.  There is exactly one
             # dtype boundary for the full [49, 3072] schedule below.
             rows.append(torch.cat((scale + 1.0, shift,
@@ -1079,10 +1103,16 @@ def _source_action_prefix_selected() -> bool:
     return selected
 
 
-def require_wall_fp16_loop_runtime(action_horizon: int = ACTION_HORIZON) -> None:
+def require_wall_fp16_loop_runtime(
+    action_horizon: int = ACTION_HORIZON, *, num_flow_steps: int = ACTION_NUM_STEPS,
+) -> None:
     """Reject stale native packages before loading/transforming model weights."""
     import rpu_backend
 
+    num_flow_steps = validate_wall_num_flow_steps(num_flow_steps)
+    if (num_flow_steps == 8 and getattr(
+            getattr(rpu_backend, "_cpp_ext", None), "wall_action_steps_abi", 0) != 1):
+        raise RuntimeError("Wall eight-step execution requires a rebuilt native extension with wall_action_steps_abi=1")
     source_action_prefix = _source_action_prefix_selected()
     if action_horizon == 16:
         native = getattr(rpu_backend, "_cpp_ext", None)
@@ -1210,8 +1240,9 @@ def _pack_wall_fp16_loop_inputs(action, dof_mask, padding_velocity):
     return packed.contiguous(), keep.contiguous(), padding.contiguous()
 
 
-def _wall_fp16_times() -> tuple[torch.Tensor, float]:
-    times = torch.linspace(0.0, 1.0, 11, dtype=torch.float32) * 0.999
+def _wall_fp16_times(num_steps: int = ACTION_NUM_STEPS) -> tuple[torch.Tensor, float]:
+    num_steps = validate_wall_num_flow_steps(num_steps)
+    times = torch.linspace(0.0, 1.0, num_steps + 1, dtype=torch.float32) * 0.999
     steps = (times[1:] - times[:-1]).half()
     if not bool(steps.eq(steps[0]).all()) or float(steps[0]) <= 0:
         raise RuntimeError("Wall FP16 Euler schedule is not a uniform positive dt")
@@ -1221,10 +1252,11 @@ def _wall_fp16_times() -> tuple[torch.Tensor, float]:
 def _wall_loop_modulation(expert):
     state = expert._rpu_qwen3_5
     if state.action_loop_modulation is None:
-        times, _ = _wall_fp16_times()
+        num_steps = getattr(state, "action_num_flow_steps", ACTION_NUM_STEPS)
+        times, _ = _wall_fp16_times(num_steps)
         rows = [_adaptive_modulation_cpu(
             expert, wall_qwen35_host_time_condition(expert, times[i:i + 1])
-        ) for i in range(ACTION_NUM_STEPS)]
+        ) for i in range(num_steps)]
         state.action_loop_modulation = _finite_half(
             torch.stack(rows), "Wall time/Ada modulation"
         ).to("rpu")
@@ -1233,14 +1265,15 @@ def _wall_loop_modulation(expert):
 
 def _wall_rtc_modulation_cpu(expert):
     """Pair 0 is clean tau=1; pair 1 is the ordinary noisy suffix time."""
-    times, _ = _wall_fp16_times()
+    num_steps = getattr(getattr(expert, "_rpu_qwen3_5", None), "action_num_flow_steps", ACTION_NUM_STEPS)
+    times, _ = _wall_fp16_times(num_steps)
     clean = _adaptive_modulation_cpu(
         expert, wall_qwen35_host_time_condition(expert, torch.ones(1))
     )
     return _finite_half(torch.stack([
         torch.stack((clean, _adaptive_modulation_cpu(
             expert, wall_qwen35_host_time_condition(expert, times[i:i + 1])
-        )), dim=1) for i in range(ACTION_NUM_STEPS)
+        )), dim=1) for i in range(num_steps)
     ]), "Wall RTC time/Ada modulation")
 
 
@@ -1251,12 +1284,26 @@ def _wall_rtc_loop_modulation(expert):
     return state.action_rtc_loop_modulation
 
 
+def _wall_action_rope_positions(position_ids, *, inference_delay: int, rope_gap: int):
+    """Apply the checkpoint gap to every unpinned action token, including D0.
+
+    The input contains only the H flow tokens. A plain request has no pinned
+    rows, so the training-compatible gap applies to its complete postfix too.
+    Gap zero preserves the legacy positions and their storage unchanged.
+    """
+    if rope_gap == 0:
+        return position_ids
+    positions = position_ids.clone()
+    positions[:, inference_delay:] += rope_gap
+    return positions
+
+
 def run_wall_qwen35_action_loop(
     expert, *, action, dof_mask, padding_velocity, position_ids, prefix_cache,
     prefix_len: int,
     rtc_prefix_actions=None, inference_delay: int = 0,
 ) -> torch.Tensor:
-    """Ten FP16 steps in one Graph or ten one-step calls; fresh CPU FP32 result.
+    """Cold-bound 8/10 FP16 steps; return a fresh CPU FP32 result.
 
     Time/Ada projections are precomputed in CPU FP32 once and uploaded in FP16.
     GEMMs use half inputs/weights, ACC32, and half outputs. Euler uses separate
@@ -1271,17 +1318,20 @@ def run_wall_qwen35_action_loop(
         enabled=getattr(state, "action_rtc_enabled", False),
         action_horizon=expert.action_horizon,
     )
-    steps_per_graph = ACTION_NUM_STEPS if state.action_one_graph else 1
+    num_flow_steps = validate_wall_num_flow_steps(
+        getattr(state, "action_num_flow_steps", ACTION_NUM_STEPS)
+    )
+    steps_per_graph = num_flow_steps if state.action_one_graph else 1
+    max_prefix_length = getattr(state, "action_max_prefix_length", ACTION_MAX_PREFIX_LEN)
     if (isinstance(prefix_len, bool) or not isinstance(prefix_len, Integral)
-            or not 1 <= prefix_len <= ACTION_MAX_PREFIX_LEN):
-        raise ValueError("Wall action prefix_len must be an integer in [1,384]")
-    positions = _canonical_action_positions(position_ids, prefix_len, action_horizon=expert.action_horizon)
-    if delay and expert.profile.rtc_rope_gap:
-        # vla_mixin.adjust_ar_position_ids shifts only the free postfix after
-        # the clean RTC prefix. D0 and the clean prefix retain original RoPE.
-        positions = positions.clone()
-        positions[:, delay:] += expert.profile.rtc_rope_gap
-    bucket_len = _action_prefix_bucket(prefix_len) if state.action_one_graph else int(prefix_len)
+            or not 1 <= prefix_len <= max_prefix_length):
+        raise ValueError(f"Wall action prefix_len must be an integer in [1,{max_prefix_length}]")
+    positions = _canonical_action_positions(position_ids, prefix_len, action_horizon=expert.action_horizon,
+                                             max_prefix_length=max_prefix_length)
+    positions = _wall_action_rope_positions(
+        positions, inference_delay=delay, rope_gap=getattr(expert, "profile", LEGACY_PROFILE).rtc_rope_gap,
+    )
+    bucket_len = _action_prefix_bucket(prefix_len, max_prefix_length=max_prefix_length) if state.action_one_graph else int(prefix_len)
     if tuple(action.shape) != (1, expert.action_horizon, ACTION_DIM):
         raise ValueError("Wall action input horizon does not match its checkpoint")
     packed, keep, padding = _pack_wall_fp16_loop_inputs(action, dof_mask, padding_velocity)
@@ -1296,7 +1346,7 @@ def run_wall_qwen35_action_loop(
     signature = rpu_backend.graph.GraphSignature(
         op_id="rpu_wall_qwen35_action",
         shapes=[1, expert.action_horizon, 64, bucket_len],
-        dyn_dims=[steps_per_graph, 24, *_FULL_LAYERS, *([delay] if delay else []),
+        dyn_dims=[steps_per_graph, num_flow_steps, 24, *_FULL_LAYERS, *([delay] if delay else []),
                   *([0x41444247] if torch.rpu.get_debug_export() else [])],
         dtypes=[torch.float16],
     )
@@ -1341,49 +1391,62 @@ def run_wall_qwen35_action_loop(
     packed, keep, padding = (t.to("rpu") for t in (packed, keep, padding))
     if delay:
         rtc_packed = rtc_packed.to("rpu")
-    _, dt = _wall_fp16_times()
-    for step in range(0, ACTION_NUM_STEPS, steps_per_graph):
-        # Keep the evolving x on RPU in both arms. The split arm refreshes the
-        # modulation DMA view on each replay, without recomputing host math.
-        step_modulation = modulation if state.action_one_graph else modulation[step].contiguous()
-        output = torch.empty_like(packed)
+    _, dt = _wall_fp16_times(num_flow_steps)
+    # A device task that the driver kills on timeout leaves its output
+    # unwritten. The NaN sentinel turns that into a detectable failure instead
+    # of returning whatever an earlier request left in the reused buffer.
+    sentinel = torch.full(tuple(packed.shape), float("nan"), dtype=torch.float16)
+    inputs = packed
+    for attempt in range(2 if state.action_one_graph else 1):
+        packed = inputs
+        for step in range(0, num_flow_steps, steps_per_graph):
+            # Keep the evolving x on RPU in both arms. The split arm refreshes
+            # the modulation DMA view on each replay, without recomputing host math.
+            step_modulation = modulation if state.action_one_graph else modulation[step].contiguous()
+            output = torch.empty_like(packed)
+            output.copy_(sentinel)  # host write: no device work, no wait
 
-        def forward():
-            if prefix_plan is not None:
-                _execute_physical_prefix(state, prefix_plan)
-            if delay:
-                return torch.ops.rpu.qwen3_5_wall_action_rtc_loop(
+            def forward():
+                if prefix_plan is not None:
+                    _execute_physical_prefix(state, prefix_plan)
+                if delay:
+                    return torch.ops.rpu.qwen3_5_wall_action_rtc_loop(
+                        state.handle, packed, keep, padding, output, dt, step_modulation,
+                        state.action_k_caches, state.action_v_caches, prefix_lens,
+                        steps_per_graph, rtc_packed, delay,
+                    )
+                return torch.ops.rpu.qwen3_5_wall_action_loop(
                     state.handle, packed, keep, padding, output, dt, step_modulation,
-                    state.action_k_caches, state.action_v_caches, prefix_lens,
-                    steps_per_graph, rtc_packed, delay,
+                    state.action_k_caches, state.action_v_caches, prefix_lens, steps_per_graph,
                 )
-            return torch.ops.rpu.qwen3_5_wall_action_loop(
-                state.handle, packed, keep, padding, output, dt, step_modulation,
-                state.action_k_caches, state.action_v_caches, prefix_lens, steps_per_graph,
-            )
 
-        if cold and step == 0:
-            # Prime persistent buffers before BUILD. This is outside READY;
-            # replay/capture reloads the original packed x, not the prime result.
-            forward()
-        with cache.capture(signature):
-            forward()
-        if prefix_plan is not None:
-            _commit_physical_prefix(state, prefix_plan)
-        else:
-            state.action_prefix_bucket = bucket_len
-        packed = output
-    state.action_graph_signature = signature
-    result = output.to(device="cpu", dtype=torch.float32)[..., :26].contiguous().clone()
-    if not bool(torch.isfinite(result).all()):
-        raise RuntimeError("Wall FP16 loop returned non-finite actions")
-    return result
+            if cold and step == 0 and attempt == 0:
+                # Prime persistent buffers before BUILD. This is outside READY;
+                # replay/capture reloads the original packed x, not the prime
+                # result.
+                forward()
+            with cache.capture(signature):
+                forward()
+            if prefix_plan is not None:
+                _commit_physical_prefix(state, prefix_plan)
+            else:
+                state.action_prefix_bucket = bucket_len
+            packed = output
+        state.action_graph_signature = signature
+        result = output.to(device="cpu", dtype=torch.float32)[..., :26].contiguous().clone()
+        if bool(torch.isfinite(result).all()):
+            return result
+        # One-Graph inputs are untouched by a replay: repeat it once, so a
+        # killed device task costs a retry rather than a failed request.
+        state.action_retry_count = getattr(state, "action_retry_count", 0) + 1
+    raise RuntimeError("Wall FP16 loop returned non-finite actions")
 
 
 def _canonical_action_positions(
     position_ids: torch.Tensor | None,
     prefix_len: int,
     *, action_horizon: int = ACTION_HORIZON,
+    max_prefix_length: int = ACTION_MAX_PREFIX_LEN,
 ) -> torch.Tensor:
     """Return the reference action RoPE lanes as CPU int64 ``[3, 32]``.
 
@@ -1425,8 +1488,8 @@ def _canonical_action_positions(
         raise ValueError("Wall action M-RoPE lanes must coincide for text actions")
     if not bool((lanes[:, 1:] - lanes[:, :-1]).eq(1).all()):
         raise ValueError("Wall action position_ids must be contiguous")
-    if prefix_len < 1:
-        raise ValueError("Wall action prefix_len must be positive")
+    if not 1 <= prefix_len <= max_prefix_length:
+        raise ValueError(f"Wall action prefix_len must be in [1,{max_prefix_length}]")
     if int(lanes[0, 0]) < 0 or int(lanes[0, 0]) > prefix_len:
         raise ValueError(
             "Wall action position_ids must start within the physical prefix"
@@ -1468,10 +1531,10 @@ def _ensure_action_rope(state, position_ids: torch.Tensor) -> None:
     state.action_rope_cache = (key, cos, sin)
 
 
-def _action_prefix_bucket(prefix_len: int) -> int:
+def _action_prefix_bucket(prefix_len: int, *, max_prefix_length: int = ACTION_MAX_PREFIX_LEN) -> int:
     if (isinstance(prefix_len, bool) or not isinstance(prefix_len, Integral)
-            or not 1 <= prefix_len <= ACTION_MAX_PREFIX_LEN):
-        raise ValueError("Wall action prefix_len must be an integer in [1,384]")
+            or not 1 <= prefix_len <= max_prefix_length):
+        raise ValueError(f"Wall action prefix_len must be an integer in [1,{max_prefix_length}]")
     return ((int(prefix_len) + 63) // 64) * 64
 
 
@@ -1505,7 +1568,8 @@ def _prepare_physical_prefix(
 ) -> _PhysicalPrefixPlan:
     if bucket_len is None:
         bucket_len = prefix_len
-    if bucket_len not in (prefix_len, _action_prefix_bucket(prefix_len)):
+    if bucket_len not in (prefix_len, _action_prefix_bucket(
+            prefix_len, max_prefix_length=getattr(state, "action_max_prefix_length", ACTION_MAX_PREFIX_LEN))):
         raise ValueError("Wall action physical prefix must be exact or its 64-row bucket")
     if prefix_cache is None:
         raise TypeError("Wall action requires a base physical prefix cache")
@@ -1670,9 +1734,10 @@ def run_wall_qwen35_action(
     if isinstance(prefix_len, bool) or not isinstance(prefix_len, Integral):
         raise ValueError("Wall action prefix_len must be an integer")
     prefix_len = int(prefix_len)
-    if not 1 <= prefix_len <= ACTION_MAX_PREFIX_LEN:
+    max_prefix_length = expert.profile.max_prefix_length
+    if not 1 <= prefix_len <= max_prefix_length:
         raise ValueError(
-            f"Wall action prefix_len must be in [1, {ACTION_MAX_PREFIX_LEN}]"
+            f"Wall action prefix_len must be in [1, {max_prefix_length}]"
         )
 
     hidden_cpu = _cpu_fp32(

@@ -129,6 +129,7 @@ class WallQwen35Policy:
         max_seq_len: int = _MAX_SEQ_LEN,
         allow_numeric_blocked_vision: bool = False,
         rtc_enabled: bool = False,
+        num_flow_steps: int | None = None,
     ) -> "WallQwen35Policy":
         """Validate and bind an admitted checkpoint without loading weights."""
         if not isinstance(dataset_key, str) or dataset_key not in _DATASET_KEYS:
@@ -165,6 +166,9 @@ class WallQwen35Policy:
             raise ValueError("rtc_enabled must be bool")
         if rtc_enabled and not opt:
             raise ValueError("RTC requires WALL_QWEN35_OPT=1")
+        from rpu_backend.adapters.wall_qwen35.action import validate_wall_num_flow_steps
+        if num_flow_steps is not None:
+            num_flow_steps = validate_wall_num_flow_steps(num_flow_steps)
 
         checkpoint_path = Path(checkpoint).expanduser().resolve()
         from rpu_backend.adapters.wall_qwen35.checkpoint import (
@@ -184,6 +188,8 @@ class WallQwen35Policy:
         instance._allow_numeric_blocked_vision = allow_numeric_blocked_vision
         instance._wall_qwen35_opt = opt
         instance._rtc_enabled = rtc_enabled
+        instance._num_flow_steps = (num_flow_steps if num_flow_steps is not None
+                                   else getattr(getattr(profile, "profile", None), "default_num_flow_steps", 10))
         instance._runtime = None
         instance._install_started = False
         instance._closed = False
@@ -200,6 +206,10 @@ class WallQwen35Policy:
     @property
     def action_horizon(self) -> int:
         return self.checkpoint_profile.action_horizon
+
+    @property
+    def num_flow_steps(self) -> int:
+        return getattr(self, "_num_flow_steps", self.checkpoint_profile.inference_steps)
 
     @property
     def checkpoint_profile(self):
@@ -235,8 +245,12 @@ class WallQwen35Policy:
             self._wall_qwen35_opt,
             **({"rtc_enabled": True} if self._rtc_enabled else {}),
         )
-        require_wall_fp16_loop_runtime(self.action_horizon)
+        require_wall_fp16_loop_runtime(self.action_horizon, **(
+            {"num_flow_steps": self.num_flow_steps} if self.num_flow_steps != 10 else {}
+        ))
         rtc_options = {}
+        if self.num_flow_steps != 10:
+            rtc_options["num_flow_steps"] = self.num_flow_steps
         if self._rtc_enabled:
             from rpu_backend.adapters.wall_qwen35.action import require_wall_rtc_runtime
             require_wall_rtc_runtime()

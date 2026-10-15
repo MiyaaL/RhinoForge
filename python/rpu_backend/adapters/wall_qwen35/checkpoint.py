@@ -20,7 +20,9 @@ from typing import Any
 
 import torch
 
-from .profile import LEGACY_PROFILE, MIDTRAIN_PROFILE, WallQwen35Profile, read_wall_qwen35_profile
+from .profile import (CES_V1010_PROFILE, LEGACY_PROFILE, MIDTRAIN_PROFILE,
+                      WallQwen35Profile, read_wall_qwen35_profile,
+                      require_ces_v1010_runtime)
 
 
 CHECKPOINT_VOCAB_SIZE = 256_277
@@ -95,11 +97,16 @@ _MIDTRAIN_FILE_SHA256 = {
     "normalizer_action.pth": "2bc21dec0617215b9afeefe3f7713f5e9045f33756d7b9e651a572947ebbe967",
     "normalizer_propri.pth": "1930950a3c9e2ca4356f6879d06adaeff732ff1d16d8da1c43d9233491f8254e",
 }
+_CES_V1010_FILE_SHA256 = {
+    **_MIDTRAIN_FILE_SHA256,
+    "model.safetensors": "db2997acfee5ac867c6b398c52b72dd5d68bf56fb8be3db022458d932f7f60b3",
+    "config.yml": "e9afe295772145f0132caeee80a73b24c8fb6977cdcc56a3eb13547e2c3f795b",
+}
 
 
 def _expected_assets(profile):
-    if profile == MIDTRAIN_PROFILE:
-        return _MIDTRAIN_FILE_SHA256, (
+    if profile in (MIDTRAIN_PROFILE, CES_V1010_PROFILE):
+        return (_CES_V1010_FILE_SHA256 if profile == CES_V1010_PROFILE else _MIDTRAIN_FILE_SHA256), (
             785, "06106f99f876fefb38b6a3eef7161c4ed9bf8c75b9c788b9266d190833a1688e",
             192, "0d211e9fd1c5306f2f13ae4bd110fdb20b2d92ea59d9fa453a0f8d43c6819db8",
             _EXPECTED_BASE_TENSOR_COUNT, _EXPECTED_BASE_MANIFEST_SHA256,
@@ -648,6 +655,8 @@ def stream_load_wall_qwen35_base_model(
     if dtype is not torch.float16:
         raise ValueError("Wall Qwen3.5 base execution supports only torch.float16")
     admitted = _admit_manifest(checkpoint, manifest)
+    if admitted.profile == CES_V1010_PROFILE:
+        require_ces_v1010_runtime()
     root = admitted.root
     if config is None:
         from transformers import AutoConfig

@@ -71,14 +71,16 @@ def test_stage1_contains_only_layout_compatible_language_gemms():
 def test_stage1_exact_shape_guards_cover_the_wall_prefill_profile():
     source = _text(HEADER)
 
-    assert "rows >= 64 && rows <= 384 && rows % 64 == 0" in source
+    # 384 rows by default; the cold CES v1010 scope admits 512.
+    assert "max_prefill_rows() { return v1010_prefill_scope ? 512 : 384; }" in source
+    assert "rows >= 64 && rows <= max_prefill_rows() && rows % 64 == 0" in source
     assert "cols == 2048 && prefill_rows(rows)" in source
     assert "cols == 256 && prefill_rows(rows)" in source
-    assert "cols == 128 && rows >= 128 && rows <= 768 && rows % 128 == 0" in source
+    assert "cols == 128 && rows >= 128 && rows <= 2 * max_prefill_rows() && rows % 128 == 0" in source
     assert "batch == 1 && local_dim == 256" in source
-    assert "kernel_size == 4 && rows >= 2 && rows <= 384" in source
-    assert "rows >= 2 && rows <= 12 && rows % 2 == 0" in source
-    assert "blocks >= 2 && blocks <= 12" in source
+    assert "kernel_size == 4 && rows >= 2 && rows <= max_prefill_rows()" in source
+    assert "rows >= 2 && rows <= max_prefill_rows() / 32 && rows % 2 == 0" in source
+    assert "blocks >= 2 && blocks <= max_prefill_rows() / 32" in source
     assert "m == 64 && n == 64 && k == 128" in source
     assert "m == 64 && n == 128 && k == 64" in source
     assert "m == 64 && n == 128 && k == 128 && batch == 2" in source

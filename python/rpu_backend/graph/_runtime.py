@@ -6,6 +6,7 @@ the native queue/runtime lifecycle.
 """
 from __future__ import annotations
 
+import contextlib
 import threading
 import types
 import warnings
@@ -197,6 +198,44 @@ class _GraphCaptureScope:
             if self._prof_ctx is not None:
                 self._prof_ctx.__exit__(exc_type, exc_val, exc_tb)
                 self._prof_ctx = None
+
+
+@contextlib.contextmanager
+def deferred_completion():
+    """Let retained-Graph REPLAYs ended in this thread return after enqueue.
+
+    An eligible single-segment REPLAY then runs on the device while the host
+    continues; the next submission, RPU->CPU copy, zero-copy view or teardown
+    waits for it, and device frees are deferred until it completes. Inside the
+    scope the caller must not host-write memory that an in-flight Graph reads
+    or writes. Ineligible Graphs (BUILD, multi-segment, hardware trace) still
+    complete synchronously.
+    """
+    if not _cpp_loaded or not hasattr(_cpp_ext, "graph_set_deferred_completion"):
+        raise RuntimeError("deferred Graph completion requires the C++ backend")
+    previous = bool(_cpp_ext.graph_deferred_completion_requested())
+    _cpp_ext.graph_set_deferred_completion(True)
+    try:
+        yield
+    except BaseException:
+        # Do not let a batch outlive a failed scope.
+        _cpp_ext.graph_wait_inflight()
+        raise
+    finally:
+        _cpp_ext.graph_set_deferred_completion(previous)
+
+
+def wait_inflight() -> None:
+    """Complete a deferred Graph batch, if one is in flight."""
+    if _cpp_loaded and hasattr(_cpp_ext, "graph_wait_inflight"):
+        _cpp_ext.graph_wait_inflight()
+
+
+def inflight_stats() -> dict:
+    """Return deferred-completion counters for diagnostics."""
+    if not _cpp_loaded or not hasattr(_cpp_ext, "graph_inflight_stats"):
+        return {}
+    return dict(_cpp_ext.graph_inflight_stats())
 
 
 class GraphCache:

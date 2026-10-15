@@ -64,8 +64,20 @@ def test_loop_refreshes_semantic_inputs_before_capture_and_checks_ready_first():
     assert src.count("_copy_physical_prefix(") == 1
     assert src.index("_ensure_action_rope") < src.index("with cache.capture")
     assert 'op_id="rpu_wall_qwen35_action"' in src
-    assert "int(prefix_len)" in src and "dyn_dims=[steps_per_graph, 24" in src
+    assert "int(prefix_len)" in src and "dyn_dims=[steps_per_graph, num_flow_steps, 24" in src
     assert 'torch.empty_like(packed)' in src and '.contiguous().clone()' in src
+
+
+def test_killed_device_task_cannot_return_a_stale_chunk():
+    src = inspect.getsource(wall.run_wall_qwen35_action_loop)
+    # Every output starts as a host-written NaN sentinel before its replay.
+    assert 'torch.full(tuple(packed.shape), float("nan"), dtype=torch.float16)' in src
+    assert src.index("output.copy_(sentinel)") < src.index("with cache.capture")
+    # Only the one-Graph arm retries, once, from its untouched inputs; the
+    # cold prime runs on the first attempt only and a repeat failure raises.
+    assert "for attempt in range(2 if state.action_one_graph else 1):" in src
+    assert "packed = inputs" in src and "if cold and step == 0 and attempt == 0:" in src
+    assert src.index("return result") < src.index('raise RuntimeError("Wall FP16 loop returned non-finite actions")')
 
 
 def test_physical_single_segment_policy_is_per_cache_and_fail_closed():
@@ -135,6 +147,6 @@ def test_sdk_budget_guard_rejects_before_install(monkeypatch):
 def test_direct_runtime_checks_native_before_processor_or_model_loading():
     from rpu_backend.adapters.wall_qwen35.runtime import WallQwen35Runtime
     source = inspect.getsource(WallQwen35Runtime.install)
-    assert source.index("require_wall_fp16_loop_runtime(self.action_horizon)") < source.index("_load_processor(")
+    assert source.index("require_wall_fp16_loop_runtime(self.action_horizon") < source.index("_load_processor(")
     patch = inspect.getsource(wall.patch_wall_qwen35_action_for_rpu)
     assert patch.index("io_weights = _wall_fp16_io_weights") < patch.index("install_qwen3_5_text_for_rpu(")

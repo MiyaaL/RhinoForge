@@ -11,6 +11,7 @@
 #include "rhino_launch_kernel.h"
 #include "rhino_launch_queue.h"
 #include "rpu_dma_endpoint.h"
+#include "rpu_inflight.h"
 
 // =============================================================================
 // Kernel ID 枚举 - 用于 O(1) 数组索引访问 (比 unordered_map 快 10x+)
@@ -553,6 +554,8 @@ public:
     // false 表示命中 cache 复用。graph runtime 用它做 "实际 Queue_t allocated"
     // 计数，用于限制 BufferPool 压力。
     inline ::rhino_lkn::Queue_t* get(uint8_t core_num, bool* fresh = nullptr) {
+        // Every caller submits on the returned queue: finish a deferred batch first.
+        rpu_inflight::wait();
         uint8_t idx = core_num - 1;
         if (__builtin_expect(queues_[idx] != nullptr, 1)) {
             if (fresh) *fresh = false;

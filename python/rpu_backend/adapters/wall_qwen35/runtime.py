@@ -8,6 +8,8 @@ and normalization remain CPU FP32. WALL_QWEN35_OPT binds the cold graph plan.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -40,13 +42,40 @@ _VISION_OPT_IN = "QWEN3_5_VISION_ALLOW_NUMERIC_BLOCKED"
 _VISION_GRAPH_MAX_ENTRIES = "QWEN3_5_VISION_GRAPH_MAX_ENTRIES"
 _COEXIST_PERSISTENT_ENV = "RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN"
 _TRUE_ENV_VALUES = frozenset({"1", "true", "True", "on"})
+# Cold opt-in: Vision and Prefill REPLAYs return after enqueue so the next
+# stage's host preparation overlaps device execution (rpu_backend.graph).
+_DEFERRED_GRAPHS_ENV = "RPU_WALL_QWEN35_DEFERRED_GRAPHS"
 
 
-def _configure_prefill_chunks(text_state, *, optimized: bool) -> None:
+def _complete_deferred_on_error(method):
+    """Wait for a deferred Prefill batch before an error leaves the request."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except BaseException:
+            if getattr(self, "_deferred_graphs", False):
+                from rpu_backend.graph import wait_inflight
+
+                wait_inflight()
+            raise
+
+    return wrapper
+
+
+def _deferred_graphs_requested() -> bool:
+    value = os.environ.get(_DEFERRED_GRAPHS_ENV, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{_DEFERRED_GRAPHS_ENV} accepts only 0 or 1")
+    return value == "1"
+
+
+def _configure_prefill_chunks(text_state, *, optimized: bool, max_prefix_length: int = 384) -> None:
     """Cold Wall prefill envelope with whole-bucket co-resident SPM admission."""
     if not optimized:
         return
-    maximum = max(WALL_PREFIX_BUCKETS)
+    maximum = max_prefix_length
     handle = text_state.handle
     torch.ops.rpu.qwen3_5_set_chunk_size_cap(handle, 0)
     torch.ops.rpu.qwen3_5_set_chunk_envelope(handle, maximum, maximum)
@@ -59,7 +88,7 @@ def _configure_prefill_chunks(text_state, *, optimized: bool) -> None:
     text_state.prefill_require_whole_bucket = True
 
 
-def _configure_padded_embedding(text_owner, text_state) -> None:
+def _configure_padded_embedding(text_owner, text_state, *, max_prefix_length: int = 384) -> None:
     """Bind the exact Wall vocabulary and stable per-request ID staging."""
 
     try:
@@ -89,9 +118,9 @@ def _configure_padded_embedding(text_owner, text_state) -> None:
         )
     text_state.wall_embedding_vocab = vocab
     text_state.wall_embedding_ids = torch.empty(
-        max(WALL_PREFIX_BUCKETS), dtype=torch.int32, device="rpu"
+        max_prefix_length, dtype=torch.int32, device="rpu"
     )
-    text_state.wall_embedding_buckets = WALL_PREFIX_BUCKETS
+    text_state.wall_embedding_buckets = tuple(range(64, max_prefix_length + 1, 64))
 
 
 def _profile_scope(name: str):
@@ -217,6 +246,7 @@ class WallQwen35Runtime:
         allow_numeric_blocked_vision: bool = False,
         wall_qwen35_opt: bool | None = None,
         rtc_enabled: bool = False,
+        num_flow_steps: int | None = None,
         profile: Any | None = None,
     ):
         self.checkpoint = Path(checkpoint).expanduser().resolve()
@@ -246,6 +276,12 @@ class WallQwen35Runtime:
         if rtc_enabled and not wall_qwen35_opt:
             raise ValueError("RTC requires WALL_QWEN35_OPT=1")
         self.rtc_enabled = rtc_enabled
+        self._deferred_graphs = _deferred_graphs_requested()
+        if self._deferred_graphs and not wall_qwen35_opt:
+            raise ValueError(f"{_DEFERRED_GRAPHS_ENV}=1 requires WALL_QWEN35_OPT=1")
+        from .action import validate_wall_num_flow_steps
+        if num_flow_steps is not None:
+            num_flow_steps = validate_wall_num_flow_steps(num_flow_steps)
         self._closed = False
         self._installed = False
         self._owned_vision_env = False
@@ -271,6 +307,8 @@ class WallQwen35Runtime:
                 checkpoint_module, "_admit_manifest"
             )(self.checkpoint, self._manifest)
         self.profile = self._manifest.profile
+        self.num_flow_steps = (self.profile.default_num_flow_steps if num_flow_steps is None
+                               else num_flow_steps)
         self.action_horizon = self.profile.action_horizon
         if self.action_horizon == 16 and not self.wall_qwen35_opt:
             raise ValueError("Wall horizon 16 requires WALL_QWEN35_OPT=1")
@@ -300,6 +338,10 @@ class WallQwen35Runtime:
             raise RuntimeError("another Wall Qwen3.5 installation is in progress")
         checkpoint_module, action_module = _wall_modules()
         try:
+            from .profile import CES_V1010_PROFILE, require_ces_v1010_runtime
+
+            if self.profile == CES_V1010_PROFILE:
+                require_ces_v1010_runtime()
             from .execution import configure_wall_qwen35_execution
             configure_wall_qwen35_execution(
                 self.wall_qwen35_opt,
@@ -349,7 +391,9 @@ class WallQwen35Runtime:
             )
 
             _require_packed_spatial_vision_native()
-            action_module.require_wall_fp16_loop_runtime(self.action_horizon)
+            num_flow_steps = getattr(self, "num_flow_steps", self.profile.inference_steps)
+            step_options = ({"num_flow_steps": num_flow_steps} if num_flow_steps != 10 else {})
+            action_module.require_wall_fp16_loop_runtime(self.action_horizon, **step_options)
             if self.rtc_enabled:
                 action_module.require_wall_rtc_runtime()
             # The source image-preprocess Graph stays out of the public runner:
@@ -369,6 +413,11 @@ class WallQwen35Runtime:
             _text_config(self.base_model.config)._attn_implementation = "eager"
             self.base_model.eval()
             self.base_model.model.visual._wall_qwen35_packed_vision = self.wall_qwen35_opt
+            from .profile import CES_V1010_PROFILE
+            is_ces = self.profile == CES_V1010_PROFILE
+            if is_ces:
+                self.base_model.model.visual._wall_qwen35_v1010 = True
+                self.base_model.model.visual._wall_qwen35_checkpoint_manifest = self._manifest
             # Cold, policy-owned label for both packed and per-image Graphs.
             # Keep generic Qwen3.5 naming unchanged outside the Wall runtime.
             # Do not use _rpu_*: preinstall reserves that namespace for public
@@ -398,18 +447,23 @@ class WallQwen35Runtime:
                 raise RuntimeError(
                     "Wall Qwen3.5 base install did not publish text runtime state"
                 )
+            if is_ces:
+                torch.ops.rpu.qwen3_5_set_wall_v1010(text_state.handle)
+                text_state.wall_v1010_profile = True
+            prefix_limit = getattr(self.profile, "max_prefix_length", 384)
             if self.wall_qwen35_opt:
-                _configure_padded_embedding(text_owner, text_state)
-            _configure_prefill_chunks(text_state, optimized=self.wall_qwen35_opt)
+                _configure_padded_embedding(text_owner, text_state, **({"max_prefix_length": prefix_limit} if is_ces else {}))
+            _configure_prefill_chunks(text_state, optimized=self.wall_qwen35_opt,
+                                      **({"max_prefix_length": prefix_limit} if is_ces else {}))
             # A bucket's final GDN chunk has three possible native node/grid
             # envelopes (1, 2..31, or 32+ valid rows). Capacity covers the
             # finite cross-product; entries remain allocated lazily.
             text_state.prefill_graph_cache = _rb.graph.GraphCache(
-                max_entries=WALL_PREFILL_GRAPH_MAX_ENTRIES,
+                max_entries=(len(self.profile.prefix_buckets) * 3 if is_ces else WALL_PREFILL_GRAPH_MAX_ENTRIES),
                 require_single_segment=self.wall_qwen35_opt,
             )
             text_state.prefill_graph_sig = None
-            text_state.prefill_bucket_sizes = WALL_PREFIX_BUCKETS
+            text_state.prefill_bucket_sizes = self.profile.prefix_buckets if is_ces else WALL_PREFIX_BUCKETS
             text_state.prefill_graph_op_id = "rpu_wall_qwen35_prefill"
             # Enable exact same-shape M-RoPE table reuse where the prompt
             # position tensor repeats; tables are still refreshed outside graph
@@ -436,6 +490,7 @@ class WallQwen35Runtime:
                 self.action_expert,
                 max_seq_len=self.max_seq_len,
                 one_graph=self.wall_qwen35_opt,
+                **step_options,
                 **({"rtc_enabled": True} if self.rtc_enabled else {}),
             )
             if patched is not None:
@@ -444,6 +499,16 @@ class WallQwen35Runtime:
             if action_state is None:
                 raise RuntimeError(
                     "Wall Qwen3.5 action install did not publish runtime state"
+                )
+            if getattr(self, "_deferred_graphs", False) and not (
+                getattr(action_state, "action_one_graph", False)
+                and getattr(action_state, "action_prefix_source", False)
+            ):
+                # The host prefix copy reads the base KV cache that an
+                # in-flight Prefill writes; only the in-Graph copy may overlap.
+                raise RuntimeError(
+                    f"{_DEFERRED_GRAPHS_ENV}=1 requires the one-Graph Action "
+                    "with the in-Graph source prefix copy"
                 )
             worker_count = 6
             self._image_executor = ThreadPoolExecutor(
@@ -514,7 +579,7 @@ class WallQwen35Runtime:
             # DDR clearing here only repeats that work and flushes unused rows.
             # Keep the general Qwen3_5Cache.reset() clearing contract unchanged.
             if not 1 < prepared.prefix_length <= min(
-                max(WALL_PREFIX_BUCKETS), self.base_cache.max_seq_len
+                getattr(self.profile, "max_prefix_length", max(WALL_PREFIX_BUCKETS)), self.base_cache.max_seq_len
             ):
                 raise ValueError("Wall cache restart requires a complete multi-token prefix")
             if not getattr(self, "_prefix_cache_initialized", False):
@@ -527,9 +592,18 @@ class WallQwen35Runtime:
             pixel_values = prepared.pixel_values.detach().to(
                 device="cpu", dtype=torch.float16
             ).contiguous()
+            # Opt-in: Vision and Prefill REPLAYs return after enqueue, so the
+            # Prefill and Action host preparation overlap the device. Every
+            # later submission or device read waits (rpu_backend.graph).
+            if getattr(self, "_deferred_graphs", False):
+                from rpu_backend.graph import deferred_completion
+
+                deferred = deferred_completion()
+            else:
+                deferred = contextlib.nullcontext()
             with torch.inference_mode(), _profile_scope(
                 "wall_qwen35_vision_text_prefill"
-            ):
+            ), deferred:
                 output = self.base_model(
                     input_ids=prepared.prefix_input_ids,
                     attention_mask=prepared.prefix_attention_mask,
@@ -563,6 +637,7 @@ class WallQwen35Runtime:
             # Text -> Action boundary even on failure; KV/GDN state is not Temp.
             torch.ops.rpu.spm_alloc_reset_temporary()
 
+    @_complete_deferred_on_error
     def predict_action_chunk(
         self,
         *,
@@ -686,7 +761,8 @@ class WallQwen35Runtime:
                 "noise_source": noise_source,
                 "wall_qwen35_opt": self.wall_qwen35_opt,
                 "action_execution": "fp16_one_graph" if self.wall_qwen35_opt else "fp16_steps",
-                "action_graph_calls": 1 if self.wall_qwen35_opt else 10,
+                "num_flow_steps": getattr(self, "num_flow_steps", self.profile.inference_steps),
+                "action_graph_calls": 1 if self.wall_qwen35_opt else getattr(self, "num_flow_steps", self.profile.inference_steps),
                 "action_prefix_bucket": self.action_expert._rpu_qwen3_5.action_prefix_bucket,
                 "vision_graph_calls": 1 if self.wall_qwen35_opt else 3,
                 "prefix_bucket": plan_extra.pop("bucket_len", None),

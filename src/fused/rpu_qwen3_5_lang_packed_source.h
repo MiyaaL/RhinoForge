@@ -42,8 +42,8 @@ inline std::uint64_t ddr(const at::Tensor& tensor) {
 }
 
 inline void launch(abi::LaunchPlan plan, bool initialize_core_counter = false) {
-    TORCH_CHECK(abi::version == 10,
-                "Wall packed language source GEMM requires rpu_ops ABI 10");
+    TORCH_CHECK(abi::version == 10 || abi::version == 11,
+                "Wall packed language source GEMM requires rpu_ops ABI 10 or 11");
     auto* kernel = GET_KERNEL(std::string(abi::name(plan.entry)));
     TORCH_CHECK(kernel, "Wall language source program is unavailable: ",
                 abi::name(plan.entry));

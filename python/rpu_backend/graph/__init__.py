@@ -12,7 +12,10 @@ from ._runtime import (
     GraphCache,
     GraphSignature,
     configure_backend as _configure_runtime_backend,
+    deferred_completion,
     get_default_graph_cache,
+    inflight_stats,
+    wait_inflight,
 )
 
 
@@ -194,6 +197,9 @@ __all__ = [
     "Graph",
     "GraphCache",
     "GraphSignature",
+    "deferred_completion",
     "get_default_graph_cache",
+    "inflight_stats",
     "layered_from",
+    "wait_inflight",
 ]

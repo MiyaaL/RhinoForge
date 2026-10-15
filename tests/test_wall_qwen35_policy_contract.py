@@ -8,7 +8,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from rpu_backend.adapters.wall_qwen35.profile import LEGACY_PROFILE, MIDTRAIN_PROFILE
+from rpu_backend.adapters.wall_qwen35.profile import LEGACY_PROFILE, MIDTRAIN_PROFILE, CES_V1010_PROFILE
 from rpu_backend.adapters.wall_qwen35 import checkpoint as wall_checkpoint
 from rpu_backend.api import WallQwen35ActionOutput, WallQwen35Policy
 
@@ -73,11 +73,43 @@ def test_public_policy_constructor_and_profile_are_fail_closed(
         {"max_seq_len": 384},
         {"max_seq_len": True},
         {"allow_numeric_blocked_vision": 1},
+        {"num_flow_steps": 7},
+        {"num_flow_steps": 9},
+        {"num_flow_steps": True},
+        {"num_flow_steps": 8.0},
     )
     for kwargs in invalid:
         with pytest.raises(ValueError):
             WallQwen35Policy.from_checkpoint(tmp_path, **kwargs)
     assert calls == 0
+
+
+@pytest.mark.parametrize("requested,resolved", [(None, 10), (8, 8), (10, 10)])
+@pytest.mark.parametrize("profile", [MIDTRAIN_PROFILE, CES_V1010_PROFILE])
+def test_flow_step_override_preserves_checkpoint_profile(tmp_path, monkeypatch, requested, resolved, profile):
+    manifest = SimpleNamespace(profile=profile)
+    monkeypatch.setattr(wall_checkpoint, "preflight_wall_qwen35_checkpoint", lambda _: manifest)
+    monkeypatch.setenv("WALL_QWEN35_OPT", "1")
+    policy = WallQwen35Policy.from_checkpoint(tmp_path, num_flow_steps=requested)
+    assert policy.num_flow_steps == (profile.default_num_flow_steps if requested is None else resolved)
+    assert policy.checkpoint_profile is profile
+    assert policy.checkpoint_profile.inference_steps == 10
+    with pytest.raises(AttributeError):
+        policy.num_flow_steps = 10
+
+
+def test_eight_step_stale_native_rejects_before_install(tmp_path, monkeypatch):
+    import rpu_backend
+    from rpu_backend.adapters.wall_qwen35 import execution
+    manifest = SimpleNamespace(profile=MIDTRAIN_PROFILE)
+    monkeypatch.setattr(wall_checkpoint, "preflight_wall_qwen35_checkpoint", lambda _: manifest)
+    monkeypatch.setenv("WALL_QWEN35_OPT", "1")
+    monkeypatch.setattr(execution, "configure_wall_qwen35_execution", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rpu_backend, "_cpp_ext", SimpleNamespace(), raising=False)
+    policy = WallQwen35Policy.from_checkpoint(tmp_path, num_flow_steps=8, allow_numeric_blocked_vision=True)
+    with pytest.raises(RuntimeError, match="wall_action_steps_abi=1"):
+        policy.to("rpu")
+    assert policy._install_started is False
 
 
 @pytest.mark.parametrize("profile", [LEGACY_PROFILE, MIDTRAIN_PROFILE])

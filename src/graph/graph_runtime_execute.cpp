@@ -7,6 +7,7 @@
 #include "graph/graph_runtime_internal.h"
 #include "graph/graph_segment_budget.h"
 #include "rpu_copy_safety.h"
+#include "rpu_inflight.h"
 #include "rpu_profile.h"        // debug-level log_at(N) gate
 
 #include <ATen/record_function.h>
@@ -83,6 +84,7 @@ PassthroughKernelQueue& passthrough_kernel_queue_state() {
     TORCH_CHECK(core_num >= 1 && core_num <= 8,
                 "PASSTHROUGH kernel core count must be in [1, 8], got ",
                 core_num);
+    rpu_inflight::wait();
     auto& state = passthrough_kernel_queue_state();
     if (!state.queue || state.core_num != core_num) {
         state.queue.reset();
@@ -1311,6 +1313,7 @@ void RpuKernelGraph::release_prepared_queues() {
 }
 
 ::rhino_lkn::Queue_t* RpuKernelGraph::ensure_private_queue(size_t num_cores) {
+    rpu_inflight::wait();
     const uint8_t want = static_cast<uint8_t>(num_cores);
     if (!private_queue_ || private_queue_core_num_ != want) {
         // 不同 segment 最大 core 域时丢掉旧 queue 重建(RAII)。段内混核不走
@@ -1446,6 +1449,9 @@ void RpuKernelGraph::prepare_segment_queue(
 
 void RpuKernelGraph::launch_segment_for_replay(Segment& seg) {
     RECORD_FUNCTION("rpu_graph::segment_launch", {});
+    // The SDK serializes submissions: complete any deferred batch (including
+    // this Graph's previous one) before touching this queue's kd_buf.
+    rpu_inflight::wait();
 
     // segment fingerprint = (segments_ 中的指针位置,core_num)。后续判定 sync-only
     // 资格,以及为 fallback 路径写新值时用。指针算术安全:segments_ 在 BUILT 期
@@ -1467,6 +1473,10 @@ void RpuKernelGraph::launch_segment_for_replay(Segment& seg) {
                     "launch_segment_sync_only: SDK rc=", rc,
                     " on segment idx=", seg_idx,
                     " (mutable_dmas.size=", seg.mutable_dmas.size(), ")");
+        if (defer_replay_completion_) {
+            rpu_inflight::begin(private_queue_.get(),
+                                built_signature_.op_id_str.c_str());
+        }
         if (auto path = rpu_reserve_hw_perf_trace_path(
                 built_signature_.op_id_str, "replay",
                 static_cast<size_t>(seg_idx))) {
@@ -1487,10 +1497,14 @@ void RpuKernelGraph::launch_segment_for_replay(Segment& seg) {
     ::rhino_lkn::Queue_t* wq = ensure_private_queue(seg.core_ids.size());
     private_queue_built_segment_idx_ = -1;
     prepare_segment_queue(seg, *wq);
-    const uint32_t rc_fallback = wq->enqueu_batch(/*wait_finish=*/true);
+    const uint32_t rc_fallback =
+        wq->enqueu_batch(/*wait_finish=*/!defer_replay_completion_);
     TORCH_CHECK(rc_fallback == 0,
                 "launch_segment_for_replay(fallback): enqueu_batch SDK rc=",
                 rc_fallback, " on segment idx=", seg_idx);
+    if (defer_replay_completion_) {
+        rpu_inflight::begin(wq, built_signature_.op_id_str.c_str());
+    }
     if (auto path = rpu_reserve_hw_perf_trace_path(
             built_signature_.op_id_str, "replay",
             static_cast<size_t>(seg_idx))) {
@@ -1566,7 +1580,20 @@ uint32_t RpuKernelGraph::launch_segment_sync_only(Segment& seg) {
         const uint32_t rc_sync = private_queue_->sync_mutable_params();
         if (rc_sync != 0) return rc_sync;
     }
-    return private_queue_->enqueu_batch(/*wait_finish=*/true);
+    return private_queue_->enqueu_batch(
+        /*wait_finish=*/!defer_replay_completion_);
+}
+
+bool RpuKernelGraph::deferred_replay_completion_eligible() const {
+    // Host data nodes after the segment would read device results before the
+    // batch completes; post-batch flushes and trace dumps also need completion.
+    return segments_.size() == 1 &&
+           segments_.front().start_idx == 0 &&
+           segments_.front().end_idx == nodes_.size() &&
+           !force_oneshot_on_replay_enabled() &&
+           !rpu_hw_perf_trace_enabled() &&
+           !kernel_register_outer_fast_build_state_.staged &&
+           (boundary_flush_ptrs_.empty() || !g_rpu_ddr_flush_enabled);
 }
 
 static void mirror_per_segment_replay_count(
@@ -2115,6 +2142,8 @@ std::string kernel_summary_string(const std::vector<GraphNode>& nodes,
 // 上一 segment kernel 已完成，保持 RECORDING 期 push 顺序等价性。
 
 void RpuKernelGraph::execute_graph_for_recording() {
+    // Host data nodes may run before the first segment launch.
+    rpu_inflight::wait();
     build_segments_from_nodes();
     // Kernel / data node 计数 + segment 数 + HostCallback tier 分桶 + Tier2
     // stable output 字节数 + non_replayable_reason mirror。Hoisted above the
@@ -2256,6 +2285,8 @@ void RpuKernelGraph::execute_graph_for_recording() {
 // REPLAYING 期覆写过各 data node 的 dst/src)。
 
 void RpuKernelGraph::execute_graph_for_replaying() {
+    // Host data nodes may run before the first segment launch.
+    rpu_inflight::wait();
     verify_semantic_spm_producer_yield_replay_arm(
         "execute_graph_for_replaying");
     RECORD_FUNCTION("rpu_graph::execute_replay", {});
@@ -2321,6 +2352,8 @@ void RpuKernelGraph::execute_graph_for_replaying() {
 // =============================================================================
 
 void RpuKernelGraph::execute_graph_oneshot() {
+    // Host data nodes may run before the first segment launch.
+    rpu_inflight::wait();
     if (nodes_.empty()) return;
 
     build_segments_from_nodes();

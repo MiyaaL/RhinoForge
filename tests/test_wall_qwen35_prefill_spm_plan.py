@@ -68,11 +68,11 @@ struct Tensor {
 }
 class FusedModelBase {};
 struct LayoutContext { int64_t chunk_size=0; };
-bool source_enabled=true, fusion_enabled=true, debug_export=false;
+bool source_enabled=true, fusion_enabled=true, debug_export=false, ces_profile=false;
 bool get_debug_export() { return debug_export; }
 namespace rpu_source_ops { enum class LangOp { Rope, Cache, ResidentAttention, CompactQkv }; }
 namespace qwen35_lang_attention_source {
- bool physical_prefill_bucket(int64_t n) { return n>=64 && n<=384 && n%64==0; }
+ bool physical_prefill_bucket(int64_t n, int64_t maximum=384) { return n>=64 && n<=maximum && n%64==0; }
  bool selected(rpu_source_ops::LangOp, bool action) { return source_enabled && !action; }
 }
 namespace qwen35_lang_packed_source {
@@ -80,7 +80,7 @@ namespace qwen35_lang_packed_source {
 }
 namespace qwen35_lang_source {
  bool fusion_enabled(bool action) { return ::fusion_enabled && !action; }
- uint64_t fusion_scratch_bytes() { return 1185792; }
+ uint64_t fusion_scratch_bytes(int64_t maximum=384) { return maximum==512 ? 1581056 : 1185792; }
 }
 template<class... Args> void rpu_launch_ddr_broadcast_spm_dma(Args...) {}
 '''
@@ -100,6 +100,8 @@ public:
    return {SdpaKernelType::FLASH_ATTN_SPM,256,8,8,8,mask};
  }
  bool action_mode_=false, wall_action_mode_=false, wall_action_fusion_=false;
+ bool wall_v1010_profile_=false;
+ int64_t wall_max_prefix_rows() const { return wall_v1010_profile_ ? 512 : 384; }
  bool wall_action_rtc_enabled_=false, has_mrope_=true, has_qk_norm_=true, has_gdn_=true;
  int64_t rotary_dim_=64, action_len_=16, action_dim_pad_=64;
  int64_t gdn_nvh_=16, gdn_dk_=128, gdn_dv_=128, gdn_conv_dim_=6144, gdn_kc_=4;
@@ -140,6 +142,7 @@ void legacy_carry(std::vector<BufferDecl>& decls) {
 int main(int argc,char** argv) {
  const int rows=std::stoi(argv[1]); const std::string mode=argv[2];
  Qwen3_5Model m;
+ if(mode=="ces") { ces_profile=true; m.wall_v1010_profile_=true; }
  if(mode=="unfused") fusion_enabled=false;
  if(mode=="reference") { fusion_enabled=false; source_enabled=false; }
  if(mode=="action") {
@@ -150,6 +153,26 @@ int main(int argc,char** argv) {
  auto decls=m.declare_buffers({rows}); Slots slots;
  auto peak=planned(decls,&slots);
  std::cout<<peak;
+ if(mode=="ces") {
+   int64_t persistent=0;
+   for(const auto& d:decls) {
+     if(d.storage==StorageClass::Persistent) persistent+=d.size;
+     if(d.storage==StorageClass::PersistentPerLayer) persistent+=d.size*d.per_layer;
+   }
+   assert(rows<=512);
+   if(rows>384) {
+     const auto scratch=std::find_if(decls.begin(),decls.end(),[](const BufferDecl& d) {
+       return std::string(d.name)=="gdn_c_fused_scratch"; });
+     const auto output=std::find_if(decls.begin(),decls.end(),[](const BufferDecl& d) {
+       return std::string(d.name)=="output"; });
+     assert(scratch->alias_of && std::string(scratch->alias_of)=="input_norm");
+     assert(output->alias_of && std::string(output->alias_of)=="input_norm");
+     assert(qwen35_lang_source::fusion_scratch_bytes(512)<=uint64_t(rows*2048*2));
+     assert(scratch->phase_start==13 && scratch->phase_end==15);
+     assert(output->phase_start==3 && output->phase_end==6);
+   }
+   std::cout<<" "<<persistent;
+ }
  if(mode=="fused" && rows>128) {
    const auto carry=slots.at("gdn_c_fused_cs");
    assert(carry.first.phase_start==11 && carry.first.phase_end==16);
@@ -187,6 +210,15 @@ int main(int argc,char** argv) {
                                    check=True, capture_output=True, text=True)
         return tuple(map(int, completed.stdout.split()))
     return run
+
+
+@pytest.mark.parametrize("rows,peak", [(448, 6_193_152), (512, 7_077_888)])
+def test_ces_envelope_real_planner_fits_all_three_component_owners(planner_probe, rows, peak):
+    assert planner_probe(rows, "ces") == (peak, 290_816)
+    # The target Vision path uses temporary residual + persistent DDR handoff.
+    # This is the exact documented co-resident H16 persistent budget.
+    available = 8_387_584 - (501_760 + 290_816 + 188_672) - 65_536
+    assert available - peak >= 65_536
 
 
 @pytest.mark.parametrize("rows,new_peak,old_peak", [

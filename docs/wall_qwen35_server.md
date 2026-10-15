@@ -7,18 +7,19 @@ evaluation entry point; the checkpoint's existing source-only status and
 numeric-blocked vision opt-in still apply. A successful start does not certify
 parcel-sorting task quality.
 
-The WRC wire adapter described here retains its H32 contract. The policy and
-open-loop runner also admit the exact H16 `2606mid-v0929-all-direction/1_76693`
-checkpoint. The server rejects H16 after checkpoint admission and before
-weight loading or listener startup, because its observation-anchor response
-requires 33 rows. `--check` inspects dependencies, paths and stage file formats;
-it reports the required wire envelope separately and defers checkpoint/profile
+The WRC wire adapter derives its horizon from the exactly admitted policy:
+H32 returns the observation anchor plus 32 actions (33 rows), and the exact H16
+`2606mid-v0929-all-direction/1_76693` checkpoint returns the anchor plus 16
+actions (17 rows). Metadata advertises the actual response length and execution
+step count. `--check` inspects dependencies, paths and stage file formats; it
+reports the allowed wire envelope separately and defers checkpoint/profile
 admission to startup. A successful `--check` does not admit a checkpoint.
 
 ```bash
 # Check dependencies/configuration without loading weights or using the board.
 bash start_server_wrc_qwen35_2B.sh --check
 bash start_server_wrc_qwen35_2B.sh --rtc --check
+bash start_server_wrc_qwen35_2B.sh --num-flow-steps 8 --check
 
 # Start in the background, waiting for model installation and the HTTP listener.
 bash start_server_wrc_qwen35_2B.sh
@@ -35,6 +36,24 @@ to change explicit launch settings. Both scripts accept `--state-dir`; use the
 same directory for start and stop. Changing RTC requires stopping and starting
 the process. `--rtc` enables support; each request's `use_rtc` selects whether
 to use a prefix. An ordinary first request is valid in an RTC-enabled service.
+`--num-flow-steps 8` binds an eight-step execution candidate at startup;
+the default remains ten steps and the saved checkpoint is not modified.
+Changing this count also requires a fresh process. An eight-step execution
+does not inherit the ten-step numerical or Graph evidence. New checkpoint
+identities, including CES v1010, still require separate exact admission and
+validation; the H16 wire extension does not bypass those guards.
+
+The separate `start_server_wrc_qwen35_v1010.sh` wrapper binds CES 30k, H16,
+eight steps, training-time RTC and the full task instruction on port 43001.
+It selects the isolated ABI-11 diagnostic package, unfused Vision and fused
+Language. It waits for the board to become idle before importing the native
+backend; `--check` performs host checks without waiting or using the board.
+This candidate has not completed whole-policy numerical or Graph validation.
+
+`start_server_shunfeng.sh` is the local twin of the 5090 SF sorting service
+(same CES deployment and port, optional `--dump` in the 5090 format). It
+defaults to fused Vision and `RPU_WALL_QWEN35_DEFERRED_GRAPHS=1`; set either
+variable to `0` before launch to restore the unfused or synchronous arm.
 
 The environment activation and runtime assets follow the existing open-loop
 wrapper. Install the `vla` and `serving` extras in that environment if missing.
@@ -54,6 +73,10 @@ are not replaced. Rebuild and refresh the native library and identity sidecar
 together after changing C++ code; source links do not rebuild native code.
 
 `WALL_QWEN35_OPT=1` and `RPU_SOURCE_OPS=1` remain the launch defaults. The shell
+preserves explicit `RPU_QWEN35_VISION_FUSION`, `RPU_QWEN35_LANG_FUSION`, and
+`RPU_QWEN35_ACTION_FUSION` values across environment activation and forwards
+them to the child; otherwise each defaults to `RPU_SOURCE_OPS`.
+The shell
 sets all six Graph/SDK budgets before Python starts because Rhino Launch fixes
 its buffer-pool limits when the native extension loads. The optimized values
 are Graph 32768 entries / 8 MiB commands / 64 MiB instructions and SDK 65536 /
@@ -93,10 +116,10 @@ defaults, training constraints, open-loop differences, and validation status.
 | Normalizer / robot | `x2_normal` / `10070` | Keep checkpoint admission; do not substitute old `ex_normal` |
 | State/action | Relative26, first 20 dimensions active | Same geometry and active joints |
 | Images | Original RGB JPEG decoded once; policy Dataset-V2 resize | Keep Qwen3.5 preprocessing, not old forced 448×252 |
-| Horizon / flow steps | 32 / 10 | Keep trained Qwen3.5 profile, not old 20 / 6 |
+| Horizon / flow steps | Checkpoint H32 or H16 / startup-selected 10 or 8 | Default remains H32 / 10; metadata reports the bound settings |
 | Control frequency | Metadata 32 Hz | Client owns robot scheduling; server does not resample actions |
-| RTC | Optional training-time hard prefix, delay 0..8, RoPE gap 0 | New checkpoint limits, not old max delay 10 / gap 10 |
-| Returned actions | Absolute EE14, observation anchor + 32 generated rows | Same anchor convention, new total length 33 |
+| RTC | Optional training-time hard prefix, delay 0..8; checkpoint gap H32=0, H16=10 | Keep checkpoint limits and free-token RoPE semantics |
+| Returned actions | Absolute EE14, observation anchor + H generated rows | Same anchor convention; H32=33 rows, H16=17 rows |
 | Initial noise | CPU seed 0 unless request supplies `noise_seed` | Reproducible policy default; old realized noise is unavailable |
 
 No original August 12 request images/states were recovered. These settings
@@ -106,9 +129,13 @@ observation or prove that updated weights complete the same robot task.
 ## Request and response
 
 Requests are dictionaries encoded as msgpack. NumPy numeric/string arrays use
-the msgpack-numpy wire representation. Object arrays/pickles and msgpack
-extensions are rejected; send the instruction as a string or a one-element
-list/string array.
+the msgpack-numpy wire representation. Msgpack extensions and structured arrays
+are rejected. The deployed x2robot client pickles its instruction as a
+one-element object array; the server rebuilds only that shape through a
+whitelisted unpickler (NumPy array reconstruction and `str` only) and rejects
+any other object payload. A string or one-element list/string array is also
+accepted. As in Harrix serving, a missing or blank instruction uses the
+server's `--instruction` default; a non-blank client task always wins.
 
 ```python
 request = {
@@ -132,8 +159,10 @@ Canonical camera aliases `face_view`, `left_wrist_view`, and
 the checkpoint; RPY angles are radians, rotation is `Rz(yaw) Ry(pitch) Rx(roll)`,
 and the relative rotation is `R_absolute @ R_sensor.T`. Grippers are absolute.
 The response includes `follow1_pos`, `follow2_pos`, and `action_pred` with
-33 rows, physical-unit flags, echoed request identifiers, and server timing.
-Row zero is the current observation; the next 32 are generated actions.
+H+1 rows, physical-unit flags, echoed request identifiers, and server timing.
+Row zero is the current observation; the next H are generated actions.
+Clients must consume `action_horizon` and `response_rows` from metadata instead
+of assuming a fixed H32 response.
 
 For RTC, the client owns history and execution progress. Shift the preceding
 `action_pred` according to actual execution and send the remaining chunk,
@@ -150,10 +179,15 @@ request.update({
 
 The server discards chunk row zero, converts the next rows relative to the
 **current sensor state**, and clamps effective delay to the requested value,
-available prefix length, and checkpoint maximum 8. Alternatively send
+available prefix length, and checkpoint maximum 8. When the request carries
+`s_model` (the desktop H+1 wire, Harrix `legacy_fixed_shift`), the chunk must
+have exactly H+1 rows and its last `s_model` rows are tail padding: only the
+unshifted rows after the anchor can be pinned, and a fully shifted chunk is
+served as one plain (delay 0) step. Alternatively send
 `rtc_prefix_actions` as physical relative26 rows with no anchor. The response
-reports the actual delay. Unsupported modes and flow-step counts other than
-10 are rejected. Prefix values are normalized without clipping and condition
+reports the actual delay. Unsupported modes and request flow-step counts that
+differ from the process's bound count (default 10, or explicit 8) are rejected
+before inference. A request cannot change the process count. Prefix values are normalized without clipping and condition
 every denoising step; this is not inference-time guidance.
 
 ## Validation boundary

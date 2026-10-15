@@ -19,11 +19,18 @@ namespace qwen35_vision_source {
 inline bool enabled() { return rpu_source_ops::configuration().vision; }
 // Fused Q/K/V+RoPE, in-place SPM attention and fc1+GELU (bit-identical).
 inline bool fusion() { return enabled() && rpu_source_ops::vision_fusion_enabled(); }
+inline int64_t sdk_max_rows() {
+#ifdef RPU_HAS_SOURCE_VISION
+    return rpu_ops::abi::version >= 11 ? 868 : 588;
+#else
+    return 588;
+#endif
+}
 // all_reduce_residual + LayerNorm in one sequence-parallel program: each core
 // keeps only its own shard of the residual stream and receives the
 // replicated LayerNorm output. Its envelope is the packed Vision one.
 inline bool fused_reduce_norm(int64_t rows) {
-    return fusion() && rows >= 128 && rows <= 588 && rows % 4 == 0;
+    return fusion() && rows >= 128 && rows <= sdk_max_rows() && rows % 4 == 0;
 }
 
 #ifdef RPU_HAS_SOURCE_VISION
@@ -67,7 +74,7 @@ inline void layernorm(std::uint32_t input, std::uint32_t output,
                       bool skip, std::uint32_t skip_address, int cores) {
 #ifdef RPU_HAS_SOURCE_VISION
     if (enabled()) {
-        TORCH_CHECK(cores == 8 && !skip && rows > 0 && rows <= 588 && cols == 1024,
+        TORCH_CHECK(cores == 8 && !skip && rows > 0 && rows <= sdk_max_rows() && cols == 1024,
                     "unsupported Vision source LayerNorm profile");
         launch(abi::layernorm({offset(output), offset(input), offset(weight), offset(bias),
             static_cast<unsigned>(rows), static_cast<unsigned>(cols), true, static_cast<float>(eps)}));
@@ -83,7 +90,7 @@ inline void linear(std::uint32_t input, const at::Tensor& weight,
                    int partition, int cores, std::uint32_t bias) {
 #ifdef RPU_HAS_SOURCE_VISION
     if (enabled()) {
-        TORCH_CHECK(cores == 8 && rows > 0 && rows <= 588,
+        TORCH_CHECK(cores == 8 && rows > 0 && rows <= sdk_max_rows(),
                     "unsupported Vision source linear core/row geometry");
         abi::Entry entry;
         if (partition == 1 && n == 1024 && k == 1536) entry = abi::Entry::PatchEmbedding;
@@ -110,7 +117,7 @@ inline void gelu(std::uint32_t input, std::uint32_t output, int64_t elements,
                  ValuOpType op, GeluMode mode, int cores) {
 #ifdef RPU_HAS_SOURCE_VISION
     if (enabled()) {
-        TORCH_CHECK(cores == 8 && elements > 0 && elements <= 588 * 512 &&
+        TORCH_CHECK(cores == 8 && elements > 0 && elements <= sdk_max_rows() * 512 &&
                     (mode == GeluMode::TANH || mode == GeluMode::ERF),
                     "unsupported Vision source GELU profile");
         launch(abi::gelu({offset(output), offset(input), static_cast<unsigned>(elements),
@@ -138,7 +145,7 @@ inline void add(std::uint32_t x, std::uint32_t position, std::uint32_t output,
 #ifdef RPU_HAS_SOURCE_VISION
     if (enabled()) {
         TORCH_CHECK(cores == 8 && op == ValuOpType::ADD && float(alpha) == 1.0F &&
-                    elements > 0 && elements <= 588 * 1024,
+                    elements > 0 && elements <= sdk_max_rows() * 1024,
                     "unsupported Vision source ADD profile");
         launch(abi::vision_add({offset(output), offset(x), offset(position), static_cast<unsigned>(elements)}));
         return;
@@ -151,7 +158,7 @@ inline void gather(std::uint32_t input, std::uint32_t output, int64_t rows,
                    int64_t cols, int dwidth, int cores) {
 #ifdef RPU_HAS_SOURCE_VISION
     if (enabled()) {
-        TORCH_CHECK(cores == 8 && cols == 128 && dwidth == 2 && rows > 0 && rows <= 588,
+        TORCH_CHECK(cores == 8 && cols == 128 && dwidth == 2 && rows > 0 && rows <= sdk_max_rows(),
                     "unsupported Vision source all-gather profile");
         launch(abi::all_gather({offset(output), offset(input), static_cast<unsigned>(rows)}));
         return;

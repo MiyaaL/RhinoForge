@@ -332,7 +332,7 @@ def test_prefill_only_fail_closed_and_graph_identity_contracts():
         CPP.index("void Qwen3_5Model::set_source_lang_weights(")
     ]
     for exact in (
-        "rows >= 64 && rows <= 384 && rows % 64 == 0",
+        "rows >= 64 && rows <= wall_max_prefix_rows() && rows % 64 == 0",
         "num_layers() == 24",
         "hidden_size() == 2048",
         "intermediate_size() == 6144",

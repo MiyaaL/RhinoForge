@@ -7,6 +7,7 @@ ENV_SH="${ENV_SH:-/mnt/nvme/miyaa/work/env.sh}"
 CHECKPOINT_PATH="${CHECKPOINT_PATH:-/mnt/nvme/miyaa/work/ckpt/qwen35_2B_0_200000}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-43009}"
+NUM_FLOW_STEPS="${NUM_FLOW_STEPS:-10}"
 INSTRUCTION="${INSTRUCTION:-Pick a package, flip it to show the barcode, then pass it.}"
 SERVER_STATE_DIR="${SERVER_STATE_DIR:-$SCRIPT_DIR/logs/wrc_qwen35_2B}"
 SERVER_PYTHON_ROOT="${WALL_QWEN35_SERVER_PYTHON_ROOT:-$SCRIPT_DIR/.local/wall-qwen35-server/python}"
@@ -27,6 +28,7 @@ Start the local WRC Qwen3.5 2B WebSocket inference service; wait for readiness.
   --checkpoint PATH      Local checkpoint (default: qwen35_2B_0_200000).
   --host HOST            Listen address (default: 0.0.0.0).
   --port PORT            Listen port (default: 43009).
+  --num-flow-steps N      Cold execution count: 8 or 10 (default: 10).
   --instruction TEXT     Default package-sorting instruction.
   --check                Board-free configuration check; does not start a service.
   --foreground           Keep this command attached after startup; Ctrl-C stops it.
@@ -57,12 +59,13 @@ while (($#)); do
         --check|--check-config) check_only=1; shift ;;
         --no-sudo) RUN_WITH_SUDO=0; shift ;;
         --sudo) RUN_WITH_SUDO=1; shift ;;
-        --checkpoint|--host|--port|--instruction|--state-dir|--start-timeout)
+        --checkpoint|--host|--port|--num-flow-steps|--instruction|--state-dir|--start-timeout)
             [[ $# -ge 2 && -n "$2" ]] || fatal "$1 requires a value"
             case "$1" in
                 --checkpoint) CHECKPOINT_PATH="$2" ;;
                 --host) HOST="$2" ;;
                 --port) PORT="$2" ;;
+                --num-flow-steps) NUM_FLOW_STEPS="$2" ;;
                 --instruction) INSTRUCTION="$2" ;;
                 --state-dir) SERVER_STATE_DIR="$2" ;;
                 --start-timeout) START_TIMEOUT="$2" ;;
@@ -78,6 +81,7 @@ done
 [[ "$PORT" =~ ^[0-9]+$ ]] && ((10#$PORT >= 1 && 10#$PORT <= 65535)) \
     || fatal 'port must be between 1 and 65535'
 [[ "$START_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || fatal 'start timeout must be positive seconds'
+[[ "$NUM_FLOW_STEPS" == 8 || "$NUM_FLOW_STEPS" == 10 ]] || fatal 'num flow steps must be 8 or 10'
 [[ -f "$ENV_SH" ]] || fatal "environment script is missing: $ENV_SH"
 
 # Preserve artifact selection across activation without changing the open-loop runner.
@@ -89,8 +93,9 @@ input_ld="${LD_LIBRARY_PATH:-}"
 input_pythonpath="${PYTHONPATH:-}"
 lang_fusion="${RPU_QWEN35_LANG_FUSION:-$RPU_SOURCE_OPS}"
 action_fusion="${RPU_QWEN35_ACTION_FUSION:-$RPU_SOURCE_OPS}"
+vision_fusion="${RPU_QWEN35_VISION_FUSION:-$RPU_SOURCE_OPS}"
 source_wall_environment() {
-    local RPU_SOURCE_OPS WALL_QWEN35_OPT
+    local RPU_SOURCE_OPS WALL_QWEN35_OPT NUM_FLOW_STEPS
     # shellcheck disable=SC1090
     source "$ENV_SH"
 }
@@ -119,7 +124,7 @@ fi
 for required in "$RPU_KERNEL_LIB_PATH" "$RPU_KERNEL_LIB_PATH.kernels" "$RHINO_LAUNCH_LIB_DIR/librhino_launch.so"; do
     [[ -f "$required" && -r "$required" ]] || fatal "runtime asset is missing: $required"
 done
-for fusion in "$lang_fusion" "$action_fusion"; do
+for fusion in "$lang_fusion" "$action_fusion" "$vision_fusion"; do
     [[ "$fusion" == 0 || "$fusion" == 1 ]] || fatal 'fusion selectors must be 0 or 1'
     [[ "$fusion" != 1 || "$RPU_SOURCE_OPS" == 1 ]] || fatal 'source fusion requires RPU_SOURCE_OPS=1'
 done
@@ -149,12 +154,14 @@ env_args=(
     "RHINO_LAUNCH_LIB_DIR=$RHINO_LAUNCH_LIB_DIR" "RPU_SOURCE_OPS=$RPU_SOURCE_OPS"
     "WALL_QWEN35_OPT=$WALL_QWEN35_OPT" "RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN=1"
     "WALL_QWEN35_SERVER_PYTHON_ROOT=$SERVER_PYTHON_ROOT"
+    "WALL_QWEN35_WAIT_BOARD_IDLE=${WALL_QWEN35_WAIT_BOARD_IDLE:-0}"
     "RPU_GRAPH_MAX_SEGMENT_ENTRIES=$graph_entries"
     "RPU_GRAPH_MAX_SEGMENT_COMMAND_MB=$graph_command_mb"
     "RPU_GRAPH_MAX_SEGMENT_INSTRUCTION_MB=$graph_instruction_mb"
     "LKN_MAX_BATCH_ENTRIES=$sdk_entries" "LKN_KD_BUF_MB=$sdk_command_mb"
     "LKN_INSTR_BUF_MB=$sdk_instruction_mb"
     "RPU_QWEN35_LANG_FUSION=$lang_fusion" "RPU_QWEN35_ACTION_FUSION=$action_fusion"
+    "RPU_QWEN35_VISION_FUSION=$vision_fusion"
     "RPU_QWEN35_WALL_FUSED_SILU_MUL=${RPU_QWEN35_WALL_FUSED_SILU_MUL:-0}"
     "RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE=$prereduce_gate"
     "PYTHONUNBUFFERED=1" "TOKENIZERS_PARALLELISM=false"
@@ -163,7 +170,8 @@ env_args=(
 [[ -z "$RPU_OPS_LIBRARY" ]] || env_args+=("RPU_OPS_LIBRARY=$RPU_OPS_LIBRARY")
 printf '[wrc-qwen35-server] staged Python/native package: %s/rpu_backend\n' "$SERVER_PYTHON_ROOT"
 server_args=("$PYTHON_BIN" "$SCRIPT_DIR/examples/wall_qwen35_server.py"
-    --checkpoint "$CHECKPOINT_PATH" --host "$HOST" --port "$PORT" --instruction "$INSTRUCTION")
+    --checkpoint "$CHECKPOINT_PATH" --host "$HOST" --port "$PORT" --instruction "$INSTRUCTION"
+    --num-flow-steps "$NUM_FLOW_STEPS")
 ((rtc == 0)) || server_args+=(--rtc)
 if ((check_only)); then
     exec /usr/bin/env "${env_args[@]}" "${server_args[@]}" --check-config

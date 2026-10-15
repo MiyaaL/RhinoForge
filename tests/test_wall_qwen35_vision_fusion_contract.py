@@ -82,7 +82,9 @@ def test_attention_reads_k_and_v_in_place_and_they_stay_live():
 def test_reduce_layernorm_sites_and_buffer_roles():
     assert "inline bool fused_reduce_norm(int64_t rows)" in SOURCE
     envelope = _section("inline bool fused_reduce_norm(int64_t rows)", "}", SOURCE)
-    assert "rows >= 128 && rows <= 588 && rows % 4 == 0" in envelope
+    # 588 rows on ABI < 11; the ABI 11 (CES v1010) envelope admits 868.
+    assert "rows >= 128 && rows <= sdk_max_rows() && rows % 4 == 0" in envelope
+    assert "return rpu_ops::abi::version >= 11 ? 868 : 588;" in SOURCE
     compute = _section("void Qwen3_5VisionModel::build_layer_subgraph(", "// SPM LAYOUT")
     attention = compute[compute.index("Phase 5: LayerNorm2"):]
     attention = attention[: attention.index("} else")]
@@ -114,7 +116,7 @@ def test_fused_debug_export_rejects_before_forward_state_or_dma():
     )
     assert guard < forward.index("dbg_step0_ready_ = false;")
     assert guard < forward.index("dbg_hidden_ = at::empty(")
-    assert guard < forward.index("rpu_ddr_flush_force(")
+    assert guard < forward.index("rpu_ddr_flush_force_sized(")
     message = forward[guard:guard + 500]
     assert "start a fresh " in message
     assert "RPU_QWEN35_VISION_FUSION=0" in message
@@ -164,7 +166,10 @@ def test_tp8_embedding_gather_and_eight_channel_scatter():
 def test_direct_fusion_skips_the_unread_tower_output():
     assert "bool Qwen3_5VisionModel::skip_tower_output() const {" in CPP
     skip = _section("bool Qwen3_5VisionModel::skip_tower_output() const {", "}")
-    assert "qwen35_vision_source::enabled() && merger_wrote_fusion_target_" in skip
+    # CES v1010 keeps its tower output: its source residual scratch is temporary.
+    assert "source_persistent_scratch() && merger_wrote_fusion_target_" in skip
+    assert "return qwen35_vision_source::enabled() && !wall_v1010_profile_;" in _section(
+        "bool Qwen3_5VisionModel::source_persistent_scratch() const {", "}")
     compute = _section("void Qwen3_5VisionModel::build_layer_subgraph(", "// SPM LAYOUT")
     assert "if (!ctx().output_to_spm && !skip_tower_output()) {" in compute
     assert "skip_tower_output()" in _section("int64_t Qwen3_5VisionModel::subclass_layout_hash(", "// SETUP")

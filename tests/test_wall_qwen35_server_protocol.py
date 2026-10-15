@@ -102,6 +102,42 @@ def test_object_and_structured_array_payloads_never_unpickle(dtype, kind, monkey
         protocol.pack_message(np.asarray(["unsafe"], dtype=object))
 
 
+def _object_array_wire(value):
+    import pickle
+
+    return {b"nd": True, b"type": [["", "|O"]], b"kind": b"O", b"shape": [len(value)],
+            b"data": pickle.dumps(np.asarray(value, dtype=object), protocol=2)}
+
+
+def test_client_pickled_instruction_array_decodes_to_text(wire_request):
+    # The deployed x2robot client (msgpack-numpy) pickles its instruction as a
+    # one-element object array; it must decode without arbitrary unpickling.
+    wire_request["instruction"] = _object_array_wire(["Pick a package."])
+    raw = msgpack.packb(wire_request, default=protocol._array_encode, use_bin_type=True)
+    decoded = protocol.unpack_message(raw)
+    assert decoded["instruction"].dtype.kind == "U"
+    prepared = protocol.prepare_request(decoded, rtc_enabled=False)
+    assert prepared.instruction == "Pick a package."
+
+
+class _Exploit:
+    def __reduce__(self):
+        return (os.system, ("touch /tmp/rhinoforge-wire-pickle-pwned",))
+
+
+@pytest.mark.parametrize("value", [
+    [_Exploit()], ["one", "two"], [b"bytes"], [3],
+])
+def test_object_array_whitelist_rejects_non_text_and_foreign_globals(value):
+    import pickle
+
+    payload = {b"nd": True, b"type": [["", "|O"]], b"kind": b"O", b"shape": [len(value)],
+               b"data": pickle.dumps(np.asarray(value + [None], dtype=object)[:-1], protocol=2)}
+    with pytest.raises(ValueError):
+        protocol.unpack_message(msgpack.packb({"instruction": payload}, use_bin_type=True))
+    assert not Path("/tmp/rhinoforge-wire-pickle-pwned").exists()
+
+
 @pytest.mark.parametrize("payload", [
     {b"nd": True, b"type": "<f4", b"shape": [-1], b"data": b""},
     {b"nd": True, b"type": "<f4", b"shape": [1024], b"data": b"bad"},
@@ -124,6 +160,15 @@ def test_legacy_request_uses_default_geometry_without_old_resize(wire_request):
     assert prepared.request_id == "wire_request-1"
 
 
+@pytest.mark.parametrize("blank", ["", "   ", [""], np.asarray([" "])])
+def test_blank_client_instruction_uses_server_default(wire_request, blank):
+    wire_request["instruction"] = blank
+    prepared = protocol.prepare_request(wire_request, rtc_enabled=False, default_instruction="Sort it.")
+    assert prepared.instruction == "Sort it."
+    with pytest.raises(ValueError, match="non-empty"):
+        protocol.instruction_text(blank)
+
+
 def test_canonical_camera_alias_and_single_string_array(wire_request):
     wire_request["views"] = {name: value for name, value in zip(protocol.CAMERAS, wire_request["views"].values())}
     wire_request["instruction"] = np.asarray(["Pick a package."])
@@ -131,13 +176,15 @@ def test_canonical_camera_alias_and_single_string_array(wire_request):
     assert prepared.instruction == "Pick a package."
 
 
-def test_rtc_discards_anchor_clamps_and_uses_live_sensor(wire_request):
+@pytest.mark.parametrize("horizon,steps", [(32, 10), (16, 8)])
+def test_rtc_discards_anchor_clamps_and_uses_live_sensor(wire_request, horizon, steps):
     sensor, _ = protocol.sensor_state(wire_request["state"])
     previous = np.repeat(sensor[None], 12, axis=0)
     previous[:, 0] += np.arange(12) / 100
     previous[0, :3] = 999  # Not a valid sensor reference; must be discarded.
-    wire_request.update(use_rtc=True, inference_delay=20, prev_action_chunk=previous)
-    prepared = protocol.prepare_request(wire_request, rtc_enabled=True)
+    wire_request.update(use_rtc=True, inference_delay=20, prev_action_chunk=previous, num_flow_steps=steps)
+    profile = protocol.WireProfile(action_horizon=horizon, num_flow_steps=steps)
+    prepared = protocol.prepare_request(wire_request, rtc_enabled=True, profile=profile)
     assert prepared.delay == 8 and prepared.requested_delay == 20
     assert prepared.prefix.shape == (8, 26)
     np.testing.assert_allclose(prepared.prefix[:, 0], np.arange(1, 9) / 100, atol=1e-7)
@@ -159,6 +206,26 @@ def test_rtc_short_chunk_clamp_and_direct_prefix_no_anchor(wire_request):
     np.testing.assert_array_equal(prepared.prefix[:, 0], [10, 20, 30, 40])
 
 
+@pytest.mark.parametrize("shift,delay,expected", [(8, 4, 4), (13, 4, 3), (15, 4, 1), (16, 4, 0)])
+def test_desktop_rtc_s_model_never_pins_shifted_padding(wire_request, shift, delay, expected):
+    # Harrix legacy_fixed_shift: H+1 rows, the last s_model rows are padding.
+    sensor, _ = protocol.sensor_state(wire_request["state"])
+    previous = np.repeat(sensor[None], 17, axis=0)
+    previous[:, 0] += np.arange(17) / 100
+    wire_request.update(use_rtc=True, inference_delay=delay, prev_action_chunk=previous,
+                        s_model=shift, num_flow_steps=8)
+    profile = protocol.WireProfile(action_horizon=16, num_flow_steps=8)
+    prepared = protocol.prepare_request(wire_request, rtc_enabled=True, profile=profile)
+    assert prepared.delay == expected and prepared.requested_delay == delay
+    if expected:
+        np.testing.assert_allclose(prepared.prefix[:, 0], np.arange(1, expected + 1) / 100, atol=1e-7)
+    else:
+        assert prepared.prefix is None
+    wire_request["prev_action_chunk"] = previous[:16]
+    with pytest.raises(ValueError, match="17 rows"):
+        protocol.prepare_request(wire_request, rtc_enabled=True, profile=profile)
+
+
 @pytest.mark.parametrize("fields,enabled", [
     ({"use_rtc": True}, False),
     ({"use_rtc": True, "inference_delay": 1}, True),
@@ -176,22 +243,33 @@ def test_invalid_rtc_and_step_contracts_fail_before_policy(wire_request, fields,
         protocol.prepare_request(wire_request, rtc_enabled=enabled)
 
 
-def test_response_has_exact_sensor_anchor_and_owned_physical_arrays(wire_request):
-    prepared = protocol.prepare_request(wire_request, rtc_enabled=False)
-    absolute = np.repeat(prepared.sensor_ee14[None], 32, axis=0)
+@pytest.mark.parametrize("horizon,steps", [(32, 10), (16, 10), (16, 8)])
+def test_response_has_exact_sensor_anchor_and_owned_physical_arrays(wire_request, horizon, steps):
+    profile = protocol.WireProfile(action_horizon=horizon, num_flow_steps=steps)
+    prepared = protocol.prepare_request(wire_request, rtc_enabled=False, profile=profile)
+    absolute = np.repeat(prepared.sensor_ee14[None], horizon, axis=0)
     absolute[:, 0] += 0.05
     physical = protocol.absolute14_to_relative26(absolute, prepared.sensor_ee14)
     response = protocol.action_response(physical[None], prepared, infer_ms=25)
-    assert response["action_pred"].shape == (33, 14)
+    assert response["action_pred"].shape == (horizon + 1, 14)
     np.testing.assert_array_equal(response["action_pred"][0], prepared.sensor_ee14)
     np.testing.assert_allclose(response["action_pred"][1:], absolute, atol=1e-7)
     assert response["action_meta"]["already_denormalized"] is True
     assert response["actual_delay"] == 0
+    assert response["action_meta"]["action_horizon"] == horizon
     response["follow1_pos"][:] = 100
     assert response["action_pred"][0, 0] != 100
+    metadata = protocol.server_metadata(rtc_enabled=True, profile=profile)
+    assert metadata["action_horizon"] == horizon
+    assert metadata["response_rows"] == horizon + 1
+    assert metadata["num_flow_steps"] == steps
+    other_horizon = 16 if horizon == 32 else 32
+    with pytest.raises(ValueError, match="policy output"):
+        protocol.action_response(np.zeros((1, other_horizon, 26)), prepared, infer_ms=0)
 
 
-def test_predict_boundary_forwards_physical_prefix_and_d0_omits_it(wire_request):
+@pytest.mark.parametrize("horizon,steps", [(32, 10), (16, 8)])
+def test_predict_boundary_forwards_physical_prefix_and_d0_omits_it(wire_request, horizon, steps):
     calls = []
 
     class FakeActions:
@@ -205,15 +283,21 @@ def test_predict_boundary_forwards_physical_prefix_and_d0_omits_it(wire_request)
             return self.value
 
     class FakePolicy:
+        action_horizon = horizon
+        action_dim = 26
+        num_flow_steps = steps
+        checkpoint_profile = SimpleNamespace(rtc_max_delay=8)
+
         def predict_action_chunk(self, **kwargs):
             calls.append(kwargs)
             sensor, _ = protocol.sensor_state(wire_request["state"])
-            result = protocol.absolute14_to_relative26(np.repeat(sensor[None], 32, axis=0), sensor)
+            result = protocol.absolute14_to_relative26(np.repeat(sensor[None], horizon, axis=0), sensor)
             if "rtc_prefix_actions" in kwargs:
                 result[:kwargs["inference_delay"]] = kwargs["rtc_prefix_actions"]
             return SimpleNamespace(actions=FakeActions(result[None]))
 
     policy = FakePolicy()
+    wire_request["num_flow_steps"] = steps
     server.predict_response(policy, wire_request, rtc_enabled=False, default_instruction=protocol.DEFAULT_INSTRUCTION)
     assert "rtc_prefix_actions" not in calls[0] and "inference_delay" not in calls[0]
     sensor, _ = protocol.sensor_state(wire_request["state"])
@@ -224,6 +308,12 @@ def test_predict_boundary_forwards_physical_prefix_and_d0_omits_it(wire_request)
     assert calls[-1]["inference_delay"] == 3
     np.testing.assert_allclose(calls[-1]["rtc_prefix_actions"][:, 0], .02, atol=1e-7)
     np.testing.assert_allclose(response["action_pred"][1:4], previous[1:4], atol=1e-7)
+    count = len(calls)
+    wire_request["num_flow_steps"] = 10 if steps == 8 else 8
+    with pytest.raises(ValueError, match=f"exactly {steps}"):
+        server.predict_response(policy, wire_request, rtc_enabled=True,
+                                default_instruction=protocol.DEFAULT_INSTRUCTION)
+    assert len(calls) == count
 
 
 def test_check_config_never_imports_backend_or_torch(tmp_path):
@@ -242,7 +332,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     report = json.loads(result.stdout)
     assert report["rtc"] is True
     assert report["required_wire_profile"] == {
-        "action_horizon": 32, "action_dim": 26, "response_rows": 33,
+        "action_horizons": [16, 32], "action_dim": 26, "response_rows": [17, 33],
     }
     assert report["profile_validation"].startswith("not checked;")
     assert "action_horizon" not in report  # The checkpoint has not been inspected.
@@ -251,17 +341,21 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 @pytest.mark.parametrize("fail_install", [False, True])
-def test_single_policy_install_precedes_listener_and_always_closes(tmp_path, monkeypatch, fail_install):
+@pytest.mark.parametrize("horizon,steps", [(32, 10), (16, 8)])
+def test_single_policy_install_precedes_listener_and_always_closes(tmp_path, monkeypatch, fail_install, horizon, steps):
     events = []
     monkeypatch.delenv("WALL_QWEN35_SERVER_PYTHON_ROOT", raising=False)
 
     class Policy:
-        action_horizon = 32
+        action_horizon = horizon
         action_dim = 26
+        num_flow_steps = steps
+        checkpoint_profile = SimpleNamespace(rtc_max_delay=8)
 
         @classmethod
         def from_checkpoint(cls, checkpoint, **kwargs):
             assert kwargs["rtc_enabled"] is True
+            assert kwargs["num_flow_steps"] == steps
             events.append("bind")
             return cls()
 
@@ -288,14 +382,14 @@ def test_single_policy_install_precedes_listener_and_always_closes(tmp_path, mon
     monkeypatch.setattr(server, "serve_policy", fake_serve)
     if fail_install:
         with pytest.raises(RuntimeError, match="installation failed"):
-            server.main(["--checkpoint", str(tmp_path), "--rtc"])
+            server.main(["--checkpoint", str(tmp_path), "--rtc", "--num-flow-steps", str(steps)])
         assert events == ["bind", "install", "close"]
     else:
-        assert server.main(["--checkpoint", str(tmp_path), "--rtc"]) == 0
+        assert server.main(["--checkpoint", str(tmp_path), "--rtc", "--num-flow-steps", str(steps)]) == 0
         assert events == ["bind", "install", "serve", "close"]
 
 
-@pytest.mark.parametrize("horizon,dimension", [(16, 26), (32, 14)])
+@pytest.mark.parametrize("horizon,dimension", [(20, 26), (32, 14)])
 def test_incompatible_wire_profile_rejected_before_weight_load_or_listener(
     tmp_path, monkeypatch, horizon, dimension,
 ):
@@ -305,6 +399,8 @@ def test_incompatible_wire_profile_rejected_before_weight_load_or_listener(
     class Policy:
         action_horizon = horizon
         action_dim = dimension
+        num_flow_steps = 10
+        checkpoint_profile = SimpleNamespace(rtc_max_delay=8)
 
         @classmethod
         def from_checkpoint(cls, checkpoint, **kwargs):
@@ -326,7 +422,7 @@ def test_incompatible_wire_profile_rejected_before_weight_load_or_listener(
     monkeypatch.setitem(sys.modules, "rpu_backend.api", api)
     monkeypatch.setattr(server, "dependency_status", lambda: {"test": {"available": True}})
     monkeypatch.setattr(server, "serve_policy", forbidden_serve)
-    with pytest.raises(ValueError, match="WRC server requires H32"):
+    with pytest.raises(ValueError, match="WRC"):
         server.main(["--checkpoint", str(tmp_path)])
     assert events == ["admit", "close"]
 

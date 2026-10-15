@@ -109,6 +109,8 @@ def parse_args(argv=None):
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=43009)
     parser.add_argument("--rtc", action="store_true", help="allow training_time RTC requests with delay <=8")
+    parser.add_argument("--num-flow-steps", type=int, choices=(8, 10), default=10,
+                        help="cold execution step count (default: 10); saved checkpoint remains unchanged")
     parser.add_argument("--check-config", action="store_true", help="check host dependencies/configuration without loading weights or RPU")
     parser.add_argument("--instruction", default=DEFAULT_INSTRUCTION)
     args = parser.parse_args(argv)
@@ -120,10 +122,24 @@ def parse_args(argv=None):
     return args
 
 
-def predict_response(policy, request, *, rtc_enabled, default_instruction):
+def wire_profile_for_policy(policy):
+    """Bind wire shapes/counts only after the policy's exact checkpoint guard."""
+    from wall_qwen35_protocol import ACTION_DIM, WireProfile
+
+    if policy.action_dim != ACTION_DIM:
+        raise ValueError(f"WRC server requires action width {ACTION_DIM}; got {policy.action_dim}")
+    return WireProfile(action_horizon=policy.action_horizon,
+                       num_flow_steps=policy.num_flow_steps,
+                       max_inference_delay=policy.checkpoint_profile.rtc_max_delay)
+
+
+def predict_response(policy, request, *, rtc_enabled, default_instruction, wire_profile=None):
     from wall_qwen35_protocol import MASK26, action_response, prepare_request
 
-    prepared = prepare_request(request, rtc_enabled=rtc_enabled, default_instruction=default_instruction)
+    if wire_profile is None:
+        wire_profile = wire_profile_for_policy(policy)
+    prepared = prepare_request(request, rtc_enabled=rtc_enabled, default_instruction=default_instruction,
+                               profile=wire_profile)
     kwargs = dict(images=prepared.images, instruction=prepared.instruction,
                   proprioception=prepared.state26, agent_pos_mask=MASK26.copy(),
                   dof_mask=MASK26.copy(), noise_seed=prepared.noise_seed)
@@ -141,7 +157,8 @@ async def serve_policy(policy, args):
     from websockets.exceptions import ConnectionClosed
     from wall_qwen35_protocol import MAX_MESSAGE_BYTES, pack_message, server_metadata, unpack_message
 
-    metadata = server_metadata(rtc_enabled=args.rtc)
+    wire_profile = wire_profile_for_policy(policy)
+    metadata = server_metadata(rtc_enabled=args.rtc, profile=wire_profile)
     stopping = asyncio.Event()
     inference_lock = asyncio.Lock()
     loop = asyncio.get_running_loop()
@@ -160,7 +177,8 @@ async def serve_policy(policy, args):
                         # Keep construction, model calls and teardown on the
                         # same thread. The single process owns one RPU policy.
                         response = predict_response(policy, request, rtc_enabled=args.rtc,
-                                                    default_instruction=args.instruction)
+                                                    default_instruction=args.instruction,
+                                                    wire_profile=wire_profile)
                 except Exception as exc:
                     LOG.exception("request failed")
                     response = {"error": {"type": type(exc).__name__, "message": str(exc)},
@@ -210,12 +228,12 @@ def main(argv=None) -> int:
     report = {"checkpoint": str(args.checkpoint), "checkpoint_exists": checkpoint_exists,
               "host": args.host, "port": args.port, "rtc": args.rtc,
               "instruction": args.instruction.strip(), "dataset_key": "x2_normal",
-              "robot_id": "10070", "num_flow_steps": 10,
-              "required_wire_profile": {"action_horizon": 32, "action_dim": 26,
-                                        "response_rows": 33},
+              "robot_id": "10070", "num_flow_steps": args.num_flow_steps,
+              "required_wire_profile": {"action_horizons": [16, 32], "action_dim": 26,
+                                        "response_rows": [17, 33]},
               "max_inference_delay": 8, "dependencies": dependencies,
               "backend_stage": stage,
-              "profile_validation": "not checked; exact checkpoint admission and H32 wire guard run before weight loading",
+              "profile_validation": "not checked; exact checkpoint admission and checkpoint-derived wire guard run before weight loading",
               "native_wall_action_rtc_abi_required": 1 if args.rtc else None,
               "native_abi_validation": "deferred to policy installation",
               "weights_loaded": False, "board_accessed": False}
@@ -225,6 +243,12 @@ def main(argv=None) -> int:
         return 0 if valid else 1
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if os.environ.get("WALL_QWEN35_WAIT_BOARD_IDLE") == "1":
+        # Native import initializes the board runtime. A diagnostic service
+        # must wait before that import when another policy owns the board.
+        from wall_openloop_board import wait_for_board_idle
+
+        wait_for_board_idle()
     if stage["enabled"]:
         install_backend_import_root(stage["python_root"])
     from rpu_backend.api import WallQwen35Policy
@@ -232,18 +256,13 @@ def main(argv=None) -> int:
     policy = WallQwen35Policy.from_checkpoint(
         args.checkpoint, dataset_key="x2_normal", robot_id="10070",
         allow_numeric_blocked_vision=True, rtc_enabled=args.rtc,
+        num_flow_steps=args.num_flow_steps,
     )
     try:
         # from_checkpoint admits metadata/assets without materializing weights;
-        # to('rpu') performs the load. The legacy wire always returns 33 rows.
-        from wall_qwen35_protocol import ACTION_DIM, ACTION_HORIZON
-
-        if policy.action_horizon != ACTION_HORIZON or policy.action_dim != ACTION_DIM:
-            raise ValueError(
-                f"WRC server requires H32 actions [1,{ACTION_HORIZON},{ACTION_DIM}]; "
-                f"checkpoint produces [1,{policy.action_horizon},{policy.action_dim}]. "
-                "Use the policy API or open-loop runner for the H16 checkpoint."
-            )
+        # to('rpu') performs the load. Bind H16/H32 wire settings without
+        # changing or bypassing that policy admission.
+        wire_profile_for_policy(policy)
         policy.to("rpu")
         asyncio.run(serve_policy(policy, args))
     finally:

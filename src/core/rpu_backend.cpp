@@ -369,6 +369,8 @@ void rpu_shutdown() {
     if (g_rpu_backend_lifecycle != RpuBackendLifecycleState::kReady) {
         return;
     }
+    // Teardown releases queues and DDR: a deferred Graph batch must finish.
+    rpu_inflight::wait();
     RpuExecutionCleanupGuard cleanup("rpu_shutdown", /*shutting_down=*/true);
     // Mark first so a repeated/manual+atexit call is idempotent even if one of
     // the best-effort cleanup operations below reports an exception.

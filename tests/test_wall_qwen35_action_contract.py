@@ -45,6 +45,7 @@ def test_action_helper_signatures_are_exact_and_have_no_kwargs_escape_hatch() ->
         ("max_seq_len", keyword),
         ("one_graph", keyword),
         ("rtc_enabled", keyword),
+        ("num_flow_steps", keyword),
     ]
     assert _parameter_contract(wall_action.run_wall_qwen35_action) == [
         ("expert", positional),
@@ -95,7 +96,9 @@ def test_action_fast_replay_signature_keeps_exact_real_prefix() -> None:
     install = inspect.getsource(wall_action.patch_wall_qwen35_action_for_rpu)
     decoder = inspect.getsource(wall_action.run_wall_qwen35_action)
 
-    assert 'max_entries=(54 if rtc_enabled else 6) if one_graph else 1' in install
+    # Nine RTC delays (0..8) per profile-owned 64-row prefix bucket.
+    assert ('max_entries=((9 if rtc_enabled else 1) * len(expert.profile.prefix_buckets))'
+            ' if one_graph else 1') in install
     assert 'require_single_segment=True' in install
     assert "ACTION_HIDDEN_SIZE, prefix_len" in decoder
     assert "_select_prefill_bucket" not in decoder
@@ -199,7 +202,7 @@ def test_host_euler_step_uses_masked_padding_velocity_in_fp32() -> None:
     assert result.dtype is torch.float32
     torch.testing.assert_close(result[..., :20], torch.full((1, 32, 20), 0.1))
     torch.testing.assert_close(result[..., 20:], torch.full((1, 32, 6), 0.2))
-    with pytest.raises(ValueError, match="exactly 10 steps"):
+    with pytest.raises(ValueError, match="8 or 10"):
         wall_action.validate_wall_qwen35_euler_profile(
             action, dof_mask, padding_velocity, num_steps=9
         )
@@ -215,6 +218,28 @@ def test_action_constants_freeze_certified_target_profile() -> None:
     assert wall_action.ACTION_MAX_SEQ_LEN == 780
     assert wall_action.ACTION_MAX_PREFIX_LEN == 384
     assert wall_action.ACTION_NUM_STEPS == 10
+
+
+def test_ces_action_loader_rejects_stale_cold_source_before_tensor_materialization(tmp_path, monkeypatch):
+    import rpu_backend
+    import safetensors
+    from rpu_backend.adapters.wall_qwen35.profile import CES_V1010_PROFILE
+
+    admitted = SimpleNamespace(root=tmp_path, profile=CES_V1010_PROFILE)
+    monkeypatch.setattr(wall_action, "_admit_manifest", lambda *_args: admitted)
+    monkeypatch.setenv("RPU_SOURCE_OPS", "1")
+    monkeypatch.setenv("RPU_QWEN35_VISION_FUSION", "0")
+    monkeypatch.setenv("RPU_QWEN35_LANG_FUSION", "1")
+    # Environment says ready, but the already imported native selector was
+    # frozen with an incompatible source/fusion choice.
+    monkeypatch.setattr(rpu_backend, "_cpp_ext", SimpleNamespace(
+        wall_v1010_vision_abi=1, wall_v1010_envelope_abi=1,
+        _wall_v1010_ready=lambda: False,
+    ))
+    monkeypatch.setattr(safetensors, "safe_open", lambda *_a, **_kw: pytest.fail("must reject before opening weight tensors"))
+    monkeypatch.setattr(wall_action, "WallQwen35ActionModule", lambda *_a, **_kw: pytest.fail("must reject before constructing the model"))
+    with pytest.raises(RuntimeError, match="selected before native import"):
+        wall_action.load_wall_qwen35_action_module(tmp_path, manifest=admitted)
 
 
 def test_wall_base_decoder_uses_explicit_cache_only_no_lm_head_contract() -> None:

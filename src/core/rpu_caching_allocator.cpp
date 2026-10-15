@@ -4,6 +4,7 @@
 #include "rpu_caching_allocator.h"
 #include "rpu_ops.h"
 #include "rpu_dma_endpoint.h"
+#include "rpu_inflight.h"
 #include "rpu_spm_allocator.h"
 
 #include <algorithm>
@@ -52,9 +53,18 @@ void rpu_unregister_ddr_dma_allocation(void* cpu_base) {
     g_managed_ddr_by_device.erase(device_base);
 }
 
-void rpu_free_registered_ddr(void* cpu_base) {
+namespace {
+void free_registered_ddr_now(void* cpu_base) {
     rpu_unregister_ddr_dma_allocation(cpu_base);
     ::rhino_lkn::RpuDdrFree(cpu_base);
+}
+
+void caching_free_now(void* ptr) { rpu::RPUCachingAllocator::get().free(ptr); }
+}  // namespace
+
+void rpu_free_registered_ddr(void* cpu_base) {
+    // A deferred Graph batch may still access this storage.
+    rpu_inflight::free_or_defer(&free_registered_ddr_now, cpu_base);
 }
 
 RpuDmaEndpoint rpu_resolve_cpu_dma_endpoint(
@@ -324,6 +334,8 @@ void* RPUCachingAllocator::malloc(size_t orig_size) {
                 // First allocation attempt failed, try to release cached blocks and retry
                 stats_.num_alloc_retries++;
 
+                // Deferred frees reclaim nothing until a deferred batch completes.
+                rpu_inflight::wait();
                 // Release cached blocks
                 release_blocks(small_blocks_);
                 release_blocks(large_blocks_);
@@ -709,8 +721,10 @@ at::DataPtr RPUCachingAllocatorAdapter::allocate(size_t nbytes) {
     }
 
     // Create custom deleter that uses our caching allocator
+    // A deferred Graph batch may still access this block: keep it out of
+    // the cache until the batch completes.
     auto deleter = [](void* p) {
-        RPUCachingAllocator::get().free(p);
+        rpu_inflight::free_or_defer(&caching_free_now, p);
     };
 
     return {ptr, ptr, deleter, at::Device(c10::DeviceType::PrivateUse1, 0)};

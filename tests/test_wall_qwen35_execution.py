@@ -17,6 +17,32 @@ KEYS = ("WALL_QWEN35_OPT", "RPU_GRAPH_MAX_SEGMENT_ENTRIES",
         "LKN_MAX_BATCH_ENTRIES", "LKN_KD_BUF_MB", "LKN_INSTR_BUF_MB")
 
 
+@pytest.mark.parametrize("num_steps", [8, 10])
+def test_euler_times_follow_reference_fp32_schedule_and_preserve_legacy_dt(num_steps):
+    times, dt = action._wall_fp16_times(num_steps)
+    # Independent scalar oracle: step times, not a hard-coded device delta.
+    expected = torch.tensor([i / num_steps for i in range(num_steps + 1)], dtype=torch.float32) * .999
+    torch.testing.assert_close(times, expected, rtol=0, atol=6e-8)
+    deltas = (times[1:] - times[:-1]).half()
+    assert deltas.eq(dt).all() and dt > 0
+    if num_steps == 10:
+        assert dt == float(torch.tensor(.0999, dtype=torch.float16))
+    else:
+        assert dt == float(torch.tensor(.999 / 8, dtype=torch.float16))
+
+
+def test_installed_flow_step_count_is_cold(monkeypatch):
+    expert = action.WallQwen35ActionModule()
+    expert._wall_qwen35_action_ready = True
+    expert._rpu_qwen3_5 = SimpleNamespace(action_graph_cache=object(), action_one_graph=True,
+                                         action_rtc_enabled=False, action_num_flow_steps=8)
+    monkeypatch.setattr(action, "require_wall_fp16_loop_runtime", lambda *_a, **_kw: None)
+    monkeypatch.setattr(action, "_source_action_prefix_selected", lambda: False)
+    assert action.patch_wall_qwen35_action_for_rpu(expert, num_flow_steps=8) is expert
+    with pytest.raises(RuntimeError, match="flow step count cannot change"):
+        action.patch_wall_qwen35_action_for_rpu(expert, num_flow_steps=10)
+
+
 @pytest.mark.parametrize("value,opt", [(None, True), ("1", True), ("ON", True),
                                       ("0", False), ("false", False)])
 def test_switch_defaults_and_owns_all_budgets(monkeypatch, value, opt):
@@ -88,7 +114,8 @@ def test_shell_forwards_unified_preset_to_python(tmp_path, opt):
 
 
 @pytest.mark.parametrize("one_graph", [True, False])
-def test_fp16_loop_refreshes_steps_inputs_and_retained_outputs(monkeypatch, one_graph):
+@pytest.mark.parametrize("num_steps", [8, 10])
+def test_fp16_loop_refreshes_steps_inputs_and_retained_outputs(monkeypatch, one_graph, num_steps):
     import rpu_backend
     # Board-free GraphSignature deliberately has no native key payload.
     monkeypatch.setattr(rpu_backend.graph, "GraphSignature", lambda **kw: kw)
@@ -118,7 +145,7 @@ def test_fp16_loop_refreshes_steps_inputs_and_retained_outputs(monkeypatch, one_
             yield
 
     cache = Cache()
-    state = SimpleNamespace(action_one_graph=one_graph, action_graph_cache=cache,
+    state = SimpleNamespace(action_one_graph=one_graph, action_num_flow_steps=num_steps, action_graph_cache=cache,
                             handle=1, action_k_caches=[], action_v_caches=[])
     expert = SimpleNamespace(_wall_qwen35_action_ready=True, training=False,
                              action_horizon=32,
@@ -138,13 +165,13 @@ def test_fp16_loop_refreshes_steps_inputs_and_retained_outputs(monkeypatch, one_
     monkeypatch.setattr(torch.ops.rpu, "qwen3_5_set_wall_action_prefix_bucket",
                         lambda h, p, b: bucket_updates.append((p, b)), raising=False)
     monkeypatch.setattr(action, "_ensure_action_rope", lambda *a: None)
-    mods = torch.arange(10, dtype=torch.float16).view(10, 1, 1).expand(10, 49, 3072).contiguous()
+    mods = torch.arange(num_steps, dtype=torch.float16).view(num_steps, 1, 1).expand(num_steps, 49, 3072).contiguous()
     monkeypatch.setattr(action, "_wall_loop_modulation", lambda _: mods)
     calls = []
 
     def native(handle, x, keep, padding, out, dt, mod, k, v, lens, steps):
         assert x.data_ptr() != out.data_ptr()
-        values = mod[:, 0, 0].tolist() if steps == 10 else [mod[0, 0].item()]
+        values = mod[:, 0, 0].tolist() if steps > 1 else [mod[0, 0].item()]
         calls.append(values)
         out.copy_(x)
         for value in values:
@@ -163,18 +190,19 @@ def test_fp16_loop_refreshes_steps_inputs_and_retained_outputs(monkeypatch, one_
             position_ids=torch.arange(231, 263), prefix_cache=object(), prefix_len=prefix,
         )
         expected, keep, pv = action._pack_wall_fp16_loop_inputs(x, mask, padding)
-        _, dt = action._wall_fp16_times()
-        for i in range(10):
+        _, dt = action._wall_fp16_times(num_steps)
+        for i in range(num_steps):
             expected.add_((torch.full_like(expected, i) * keep + pv) * dt)
         assert torch.equal(result, expected[..., :26].float())
         assert result.dtype == torch.float32 and result.is_contiguous()
         outputs.append(result)
         cache.frozen = True
-    assert cache.builds == 1 and cache.replays == (2 if one_graph else 29)
+    assert cache.builds == 1 and cache.replays == (2 if one_graph else 3 * num_steps - 1)
     assert cache.signature["op_id"] == "rpu_wall_qwen35_action"
     assert prefix_updates == [(p, 320 if one_graph else p) for p in prefixes]
     assert bucket_updates == ([(p, 320) for p in prefixes] if one_graph else [])
-    assert calls == ([list(range(10))] * 4 if one_graph else [[0]] + [[i] for i in range(10)] * 3)
+    assert calls == ([list(range(num_steps))] * 4 if one_graph else [[0]] + [[i] for i in range(num_steps)] * 3)
+    assert cache.signature["dyn_dims"][:2] == [num_steps if one_graph else 1, num_steps]
     assert torch.equal(outputs[0], outputs[2]) and not torch.equal(outputs[0], outputs[1])
     assert len({x.data_ptr() for x in outputs}) == 3
     with pytest.raises(RuntimeError, match="READY miss"):

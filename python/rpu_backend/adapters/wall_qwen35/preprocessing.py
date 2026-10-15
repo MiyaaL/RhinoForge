@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import contextlib
 import math
+import threading
 from collections.abc import Mapping, Sequence
-from concurrent.futures import Executor, wait
+from concurrent.futures import Executor, Future, wait
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -438,14 +439,25 @@ def _configure_prefix_scaffold(processor):
 
 
 def _pack_image_array(image, dtype, output=None):
-    h, w = image.height // 16, image.width // 16
-    if dtype == np.float16:
-        array = np.take(_UINT8_TO_FP16, np.frombuffer(image.tobytes(), dtype=np.uint8),
-                        mode="clip").reshape(image.height, image.width, 3)
+    """Normalize and patch-pack one RGB image (PIL or uint8 HWC array)."""
+    if isinstance(image, np.ndarray):
+        height, width = image.shape[:2]
+        if dtype == np.float16:
+            array = _UINT8_TO_FP16[image]
+        else:
+            array = image.astype(np.float32)
+            array -= np.float32(127.5)
+            array /= np.float32(127.5)
     else:
-        array = np.asarray(image, dtype=np.float32)
-        array -= np.float32(127.5)
-        array /= np.float32(127.5)
+        height, width = image.height, image.width
+        if dtype == np.float16:
+            array = np.take(_UINT8_TO_FP16, np.frombuffer(image.tobytes(), dtype=np.uint8),
+                            mode="clip").reshape(height, width, 3)
+        else:
+            array = np.asarray(image, dtype=np.float32)
+            array -= np.float32(127.5)
+            array /= np.float32(127.5)
+    h, w = height // 16, width // 16
     spatial = array.reshape(h // 2, 2, 16, w // 2, 2, 16, 3)
     spatial = spatial.transpose(0, 3, 1, 4, 6, 2, 5)
     pixels = np.empty((h * w, 1536), dtype=dtype) if output is None else output
@@ -508,6 +520,145 @@ def _submit_image_patches(values, sizes, executor, dtype, output=None):
                     _resize_and_pack, image, (width, height), None, numpy_dtype,
                     output[offset:offset + count]))
                 offset += count
+        return futures
+    except BaseException:
+        for future in futures:
+            future.cancel()
+        wait(futures)
+        raise
+
+
+def _processor_size(height, width, *, factor=32, min_pixels, max_pixels):
+    """Transformers 5.5 Qwen2-VL image-processor size rule (ceil up, floor down)."""
+    height, width = int(height), int(width)
+    if max(height, width) / min(height, width) > 200:
+        raise ValueError("image aspect ratio must not exceed 200")
+    h_bar = round(height / factor) * factor
+    w_bar = round(width / factor) * factor
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((height * width) / max_pixels)
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
+        h_bar = math.ceil(height * beta / factor) * factor
+        w_bar = math.ceil(width * beta / factor) * factor
+    return int(h_bar), int(w_bar)
+
+
+def _processor_bounds(image_processor):
+    size = image_processor.size
+    get = size.get if isinstance(size, Mapping) else lambda key: getattr(size, key, None)
+    return int(get("shortest_edge") or 0), int(get("longest_edge") or 0)
+
+
+def _processor_resize(image: Image.Image, size) -> np.ndarray:
+    """The image processor's Torchvision resize on ``pil_to_tensor`` input, uint8 HWC."""
+    import torchvision.transforms.v2.functional as tvF
+    from torchvision.transforms import InterpolationMode
+
+    resized = tvF.resize(
+        tvF.pil_to_tensor(image), [int(size[0]), int(size[1])],
+        interpolation=InterpolationMode.BICUBIC, antialias=True,
+    )
+    return resized.permute(1, 2, 0).contiguous().numpy()
+
+
+def _stage1_bands(image, height):
+    """Output-row bands that reproduce one full Dataset-V2 PIL resize.
+
+    PIL samples the whole source image around each box. With quarter
+    boundaries on integral source rows and a scale with at most four binary
+    fraction digits, each band row has the same sample center and filter
+    window as the full resize. Other geometries use one full resize.
+    """
+    if (image.mode == "RGB" and height % 4 == 0 and image.height % 4 == 0
+            and (16 * image.height) % height == 0):
+        return [(index * height // 4, (index + 1) * height // 4) for index in range(4)]
+    return [(0, height)]
+
+
+def _resize_band(image, width, height, start, end):
+    if (start, end) == (0, height):
+        return _resize_camera(image)
+    return image.resize(
+        (width, end - start), Image.Resampling.BICUBIC,
+        (0, start * image.height // height, image.width, end * image.height // height),
+    )
+
+
+def _processor_resize_and_pack(parts, size, processor_size, dtype, output):
+    with _worker_profile_scope("wall_qwen35_preprocess_resize"):
+        if len(parts) == 1:
+            image = parts[0]
+        else:
+            image = Image.new("RGB", size)
+            top = 0
+            for part in parts:
+                image.paste(part, (0, top))
+                top += part.height
+        resized = _processor_resize(image, processor_size)
+    with _worker_profile_scope("wall_qwen35_preprocess_fp16_normalize_patch_pack"):
+        return _pack_image_array(resized, dtype, output)
+
+
+def _chain_camera(executor, bands, size, processor_size, dtype, output):
+    """Future for one camera: after its last band, resize and pack it.
+
+    The band that completes the camera schedules the processor resize and
+    packing, so no pool thread blocks on another pool job.
+    """
+    camera = Future()
+    remaining = [len(bands)]
+    lock = threading.Lock()
+
+    def finish(job):
+        if job.cancelled():
+            camera.set_exception(RuntimeError("Wall image job was cancelled"))
+        elif job.exception() is not None:
+            camera.set_exception(job.exception())
+        else:
+            camera.set_result(None)
+
+    def band_done(_):
+        with lock:
+            remaining[0] -= 1
+            if remaining[0]:
+                return
+        if not camera.set_running_or_notify_cancel():
+            return
+        try:
+            parts = [band.result() for band in bands]
+            job = executor.submit(
+                _processor_resize_and_pack, parts, size, processor_size, dtype, output)
+        except BaseException as exc:
+            camera.set_exception(exc)
+            return
+        job.add_done_callback(finish)
+
+    for band in bands:
+        band.add_done_callback(band_done)
+    return camera
+
+
+def _submit_processor_resized_patches(values, sizes, processor_sizes, executor, dtype, output):
+    """Both training resizes plus packing on the pool; returns all futures."""
+    if dtype not in (torch.float16, torch.float32):
+        raise ValueError("Wall pixel dtype must be float32 or float16")
+    numpy_dtype = np.float16 if dtype == torch.float16 else np.float32
+    futures = []
+    offset = 0
+    try:
+        for image, (height, width), processor_size in zip(values, sizes, processor_sizes):
+            count = processor_size[0] * processor_size[1] // 256
+            image.load()  # finish lazy decoding before concurrent reads
+            bands = [executor.submit(_resize_band, image, width, height, start, end)
+                     for start, end in _stage1_bands(image, height)]
+            futures.extend(bands)
+            futures.append(_chain_camera(
+                executor, bands, (width, height), processor_size, numpy_dtype,
+                output[offset:offset + count]))
+            offset += count
         return futures
     except BaseException:
         for future in futures:
@@ -857,9 +1008,50 @@ def prepare_wall_qwen35_input(
             "Wall Qwen3.5 image processor has no do_resize switch; cannot "
             "enforce Dataset-V2 single-stage image resampling"
         )
-    image_processor.do_resize = False
+    second_resize = bool(getattr(profile, "image_processor_resize", False))
+    if not second_resize:
+        image_processor.do_resize = False
     image_futures = None
-    if image_preprocessor is not None:
+    if second_resize:
+        from .profile import CES_V1010_PROFILE
+
+        if profile != CES_V1010_PROFILE or image_preprocessor is not None:
+            raise ValueError("second-stage image resize is private to the exact CES v1010 CPU pipeline")
+        if getattr(image_processor, "do_resize", None) is not True:
+            raise ValueError("CES v1010 image processor must retain do_resize=True")
+        expected_grids = [[1, 14, 22], [1, 14, 20], [1, 14, 20]]
+        if (image_executor is not None
+                and all(isinstance(value, Image.Image) for value in values)
+                and int(getattr(image_processor, "resample", Image.Resampling.BICUBIC))
+                == int(Image.Resampling.BICUBIC)):
+            # Same two resizes as the processor (Dataset-V2 PIL bands, then its
+            # Torchvision bicubic antialias in uint8), packed on the pool while
+            # text and M-RoPE run. Grid metadata depends only on dimensions.
+            min_pixels, max_pixels = _processor_bounds(image_processor)
+            sizes = [_dataset_v2_size(value.size) for value in values]
+            processor_sizes = [_processor_size(h, w, min_pixels=min_pixels, max_pixels=max_pixels)
+                               for h, w in sizes]
+            grids = torch.tensor([(1, h // patch_size, w // patch_size)
+                                  for h, w in processor_sizes], dtype=torch.int64)
+            if grids.tolist() != expected_grids:
+                raise ValueError("CES v1010 source envelope requires camera grids 14x22,14x20,14x20 in canonical order")
+            pixel_tensor = torch.empty(
+                (sum(h * w // 256 for h, w in processor_sizes), 1536), dtype=pixel_dtype)
+            image_futures = _submit_processor_resized_patches(
+                values, sizes, processor_sizes, image_executor, pixel_dtype, pixel_tensor.numpy())
+        else:
+            # Reference: the checkpoint-owned HF processor, serial.
+            with _profile_scope("wall_qwen35_preprocess_resize"):
+                ordered_images = [_resize_camera(value) for value in values]
+            with _profile_scope("wall_qwen35_preprocess_processor_second_resize"):
+                image_inputs = image_processor(
+                    images=ordered_images, do_resize=True, return_tensors="pt"
+                )
+                image_inputs["pixel_values"] = image_inputs["pixel_values"].to(dtype=pixel_dtype)
+            grids = image_inputs["image_grid_thw"]
+            if grids.tolist() != expected_grids:
+                raise ValueError("CES v1010 source envelope requires camera grids 14x22,14x20,14x20 in canonical order")
+    elif image_preprocessor is not None:
         sizes = []
         for value in values:
             if isinstance(value, (str, Path)):
@@ -920,10 +1112,11 @@ def prepare_wall_qwen35_input(
                 merge_length=merge_length,
                 action_horizon=action_horizon,
             )
-        if prefix_length > MAX_ACTION_PREFIX_LENGTH:
+        prefix_limit = int(getattr(profile, "max_prefix_length", MAX_ACTION_PREFIX_LENGTH))
+        if prefix_length > prefix_limit:
             raise ValueError(
                 "Wall Qwen3.5 initial RPU action profile admits at most "
-                f"{MAX_ACTION_PREFIX_LENGTH} prefix tokens, got {prefix_length}"
+                f"{prefix_limit} prefix tokens, got {prefix_length}"
             )
         logical_len = int(full.attention_mask.numpy().sum())
         if logical_len > int(max_seq_length):

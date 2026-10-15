@@ -87,7 +87,7 @@ def test_configure_padded_embedding_binds_original_vocab_and_one_staging(
     assert state.wall_embedding_ids.shape == (384,)
     assert state.wall_embedding_ids.dtype is int32
     assert state.wall_embedding_ids.device.type == "rpu"
-    assert state.wall_embedding_buckets is wall_runtime.WALL_PREFIX_BUCKETS
+    assert state.wall_embedding_buckets == wall_runtime.WALL_PREFIX_BUCKETS
 
 
 def test_wall_embedding_uses_stable_ids_and_returns_fresh_zero_tailed_output(
@@ -221,7 +221,9 @@ def test_wall_top_forward_validates_cache_position_against_logical_length(
 
     def run_text(_inner, hidden, _cache, **kwargs):
         hidden_calls.append((tuple(hidden.shape), kwargs["valid_input_len"]))
-        return hidden[:, : kwargs["valid_input_len"]].clone()
+        # Cache-only reads only the shape: no device snapshot of the output.
+        assert kwargs["snapshot"] is False
+        return hidden[:, : kwargs["valid_input_len"]]
 
     monkeypatch.setattr(qwen3_5, "run_qwen3_5_text", run_text)
     output = qwen3_5._rpu_qwen3_5_forward(

@@ -33,17 +33,17 @@ inline bool selected(rpu_source_ops::LangOp op, bool action_mode) {
 #endif
 }
 
-inline bool physical_prefill_bucket(int64_t rows) {
-    return rows >= 64 && rows <= 384 && rows % 64 == 0;
+inline bool physical_prefill_bucket(int64_t rows, int64_t maximum_rows = 384) {
+    return rows >= 64 && rows <= maximum_rows && rows % 64 == 0;
 }
 
 inline bool rope_exact_profile(
         bool action_mode, int64_t position, int64_t physical_rows,
         int64_t chunk_offset, int64_t chunk_rows, int64_t q_heads,
         int64_t kv_heads, int64_t head_dim, int64_t rotary_dim,
-        int64_t tensor_parallel) {
+        int64_t tensor_parallel, int64_t maximum_rows = 384) {
     return selected(rpu_source_ops::LangOp::Rope, action_mode) &&
-        position == 0 && physical_prefill_bucket(physical_rows) &&
+        position == 0 && physical_prefill_bucket(physical_rows, maximum_rows) &&
         chunk_offset == 0 && chunk_rows == physical_rows &&
         q_heads == 8 && kv_heads == 8 && head_dim == 256 &&
         rotary_dim == 64 && tensor_parallel == 8;
@@ -53,10 +53,10 @@ inline bool resident_attention_exact_profile(
         bool action_mode, int64_t position, int64_t physical_rows,
         int64_t chunk_offset, int64_t chunk_rows, int64_t kv_rows,
         int64_t q_heads, int64_t kv_heads, int64_t head_dim,
-        int64_t tensor_parallel, bool causal) {
+        int64_t tensor_parallel, bool causal, int64_t maximum_rows = 384) {
     return selected(rpu_source_ops::LangOp::ResidentAttention, action_mode) &&
         selected(rpu_source_ops::LangOp::Cache, action_mode) && causal &&
-        position == 0 && physical_prefill_bucket(physical_rows) &&
+        position == 0 && physical_prefill_bucket(physical_rows, maximum_rows) &&
         chunk_offset == 0 && chunk_rows == physical_rows &&
         kv_rows == physical_rows && q_heads == 8 &&
         kv_heads == 8 && head_dim == 256 && tensor_parallel == 8;

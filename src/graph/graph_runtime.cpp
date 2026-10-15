@@ -5,6 +5,7 @@
 // and boundary flush bookkeeping. Kernel execution and replay dispatch are in
 // graph_runtime_execute.cpp.
 #include "graph/graph_runtime.h"
+#include "rpu_inflight.h"
 
 #include <ATen/record_function.h>
 #include <algorithm>
@@ -1305,7 +1306,10 @@ RpuKernelGraph::RpuKernelGraph(bool require_single_segment)
       graph_lifetime_id_(lifetime_retirement_.lifetime_id),
       require_single_segment_(require_single_segment) {}
 
-RpuKernelGraph::~RpuKernelGraph() = default;
+RpuKernelGraph::~RpuKernelGraph() {
+    // Never destroy a queue whose deferred batch is still running.
+    if (rpu_inflight::owns(private_queue_.get())) rpu_inflight::wait();
+}
 
 namespace {
 
@@ -1720,6 +1724,9 @@ RpuExecutionCoordinator::Claim RpuExecutionCoordinator::enter_cleanup(
         const char* owned_graph_diagnostic) {
     TORCH_CHECK(operation != nullptr && *operation != '\0',
                 "runtime cleanup claim requires an operation name");
+    // Destructive cleanup (cache eviction, SPM/arena reset, trace toggles,
+    // shutdown) must not race a deferred batch.
+    rpu_inflight::wait();
     auto& state = process_execution_state();
     const std::thread::id current = std::this_thread::get_id();
     std::lock_guard<std::mutex> lock(state.mutex);
@@ -2760,6 +2767,9 @@ void RpuKernelGraph::check_foreign_graph_execution_allowed(
 }
 
 void RpuKernelGraph::begin_impl(const std::optional<GraphSignature>& sig) {
+    // A REPLAY re-walk refreshes this Graph's host-side inputs: its own
+    // deferred batch must not still be reading them.
+    if (rpu_inflight::owns(private_queue_.get())) rpu_inflight::wait();
     auto execution_claim = RpuExecutionCoordinator::enter_graph(
         "RpuKernelGraph::begin");
     GraphClaimRollback execution_rollback(execution_claim);
@@ -3130,7 +3140,16 @@ void RpuKernelGraph::end() {
                 execute_graph_oneshot();
                 segments_.clear();
             } else {
-                execute_graph_for_replaying();
+                defer_replay_completion_ =
+                    rpu_inflight::deferred_completion_requested() &&
+                    deferred_replay_completion_eligible();
+                try {
+                    execute_graph_for_replaying();
+                } catch (...) {
+                    defer_replay_completion_ = false;
+                    throw;
+                }
+                defer_replay_completion_ = false;
             }
         }
         {
@@ -3223,6 +3242,7 @@ void RpuKernelGraph::abort() {
     // 不能把 owner 的 claim 静默遗留。
     RpuExecutionCoordinator::check_current_thread_execution_allowed(
         "RpuKernelGraph::abort");
+    if (rpu_inflight::owns(private_queue_.get())) rpu_inflight::wait();
     if (!scope_open_) {
         return;
     }
@@ -3274,6 +3294,8 @@ void RpuKernelGraph::invalidate() {
 }
 
 void RpuKernelGraph::invalidate_impl(bool from_abort) {
+    // Kernels, tensor refs and SPM pools below may back a deferred batch.
+    if (rpu_inflight::owns(private_queue_.get())) rpu_inflight::wait();
     TORCH_CHECK(from_abort || !scope_open_,
                 "RpuKernelGraph: invalidate is forbidden while a Graph scope "
                 "is open; use abort for scope cleanup");

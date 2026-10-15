@@ -1,10 +1,11 @@
-"""Checkpoint-owned inference semantics for the two admitted Wall profiles.
+"""Checkpoint-owned inference semantics for the exact admitted Wall profiles.
 
 Reading configuration does not admit weights; checkpoint.py owns exact asset
 hashes and the process-local admission capability.
 """
 
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 
@@ -27,6 +28,18 @@ class WallQwen35Profile:
     max_seq_length: int = 780
     embodiment_name: str = "X2 ex001_desktop"
     frequency_hz: int = 32
+    # The two historical profiles retain their original single-resize contract.
+    image_processor_resize: bool = False
+    max_prefix_length: int = 384
+
+    @property
+    def prefix_buckets(self) -> tuple[int, ...]:
+        return tuple(range(64, self.max_prefix_length + 1, 64))
+
+    @property
+    def default_num_flow_steps(self) -> int:
+        # CES's saved scheduler remains ten; serving overrides it to eight.
+        return 8 if self.name == "ces-v1010-h16" else self.inference_steps
 
     @property
     def fp16_residual_scale(self) -> int:
@@ -37,6 +50,16 @@ class WallQwen35Profile:
         """
         return 256 if self.action_horizon == 16 else 4
 
+    @property
+    def fp16_action_down_scale(self) -> int:
+        """Backend FP16 layout choice: Action down_proj stored /D, MLP gate *D.
+
+        The TP8 reduce writes the full down_proj sum in FP16 before the residual
+        gate. CES v1010 reaches about 96k there in FP32 (layer 23), above the
+        FP16 maximum. Historical profiles keep their certified layout.
+        """
+        return 4 if self.name == "ces-v1010-h16" else 1
+
 
 LEGACY_PROFILE = WallQwen35Profile()
 MIDTRAIN_PROFILE = WallQwen35Profile(
@@ -45,6 +68,37 @@ MIDTRAIN_PROFILE = WallQwen35Profile(
     has_propri_projection=False,
     embodiment_name="X2 EX001 Desktop",
 )
+CES_V1010_CONFIG_SHA256 = "e9afe295772145f0132caeee80a73b24c8fb6977cdcc56a3eb13547e2c3f795b"
+CES_V1010_PROFILE = WallQwen35Profile(
+    name="ces-v1010-h16", action_horizon=16, state_bins=512,
+    rtc_rope_gap=10, action_normalizer_per_step=True,
+    has_propri_projection=False, embodiment_name="X2 EX001 Desktop",
+    image_processor_resize=True, max_prefix_length=512,
+)
+
+
+def require_ces_v1010_runtime() -> None:
+    """Reject an incompatible native/source build before full weight loading.
+
+    This is a controlled diagnostic profile. Its 868-row Vision needs the SDK
+    v4 flash_attention_varlen fix in either arm; the SDK pin is the launcher's.
+    """
+    import os
+    import rpu_backend
+
+    native = getattr(rpu_backend, "_cpp_ext", None)
+    if (getattr(native, "wall_v1010_vision_abi", 0) != 1
+            or getattr(native, "wall_v1010_envelope_abi", 0) != 1):
+        raise RuntimeError("CES v1010 requires a rebuilt native extension with the ABI 11 868/512 source envelope")
+    if os.environ.get("RPU_SOURCE_OPS") != "1":
+        raise RuntimeError("CES v1010 requires RPU_SOURCE_OPS=1 before backend import")
+    if os.environ.get("RPU_QWEN35_VISION_FUSION") not in ("0", "1"):
+        raise RuntimeError("CES v1010 requires an explicit RPU_QWEN35_VISION_FUSION=0|1 before backend import")
+    if os.environ.get("RPU_QWEN35_LANG_FUSION", "1") != "1":
+        raise RuntimeError("CES v1010 requires RPU_QWEN35_LANG_FUSION=1 for the co-resident 512-row SPM plan")
+    ready = getattr(native, "_wall_v1010_ready", None)
+    if not callable(ready) or not ready():
+        raise RuntimeError("CES v1010 requires the matching ABI 11 SDK and source/fusion controls selected before native import")
 
 
 def read_wall_qwen35_profile(checkpoint: str | Path) -> WallQwen35Profile:
@@ -74,7 +128,8 @@ The saved effective pipeline overrides the top-level training data resolution.
         )
         frequency_hz = (text.get("freq_mapping") or {}).get("x2_normal", 32)
         horizon = int(task["action_horizon_flow"])
-        expected = {16: MIDTRAIN_PROFILE, 32: LEGACY_PROFILE}.get(horizon)
+        is_ces = hashlib.sha256((root / "config.yml").read_bytes()).hexdigest() == CES_V1010_CONFIG_SHA256
+        expected = CES_V1010_PROFILE if is_ces else {16: MIDTRAIN_PROFILE, 32: LEGACY_PROFILE}.get(horizon)
         if expected is None:
             raise ValueError(f"unsupported Wall action horizon {horizon}; expected 16 or 32")
         profile = WallQwen35Profile(
@@ -92,6 +147,8 @@ The saved effective pipeline overrides the top-level training data resolution.
             max_seq_length=int(epilogue["max_seq_length"]),
             embodiment_name=embodiment_name,
             frequency_hz=int(frequency_hz),
+            image_processor_resize=expected.image_processor_resize,
+            max_prefix_length=expected.max_prefix_length,
         )
         if (int(task["action_horizon"]) != horizon
                 or int(dataset["window"]["action_horizon"]) != horizon

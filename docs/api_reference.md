@@ -160,8 +160,8 @@ The following classes are exported from `rpu_backend.api`:
 physical-unit action field only means that the configured normalization was
 applied; it is not a robot-safety or coordinate-frame certification.
 
-`WallQwen35Policy` is a Source-only controlled-evaluation API bound to two
-exact locally admitted checkpoints. Its initial envelope is FP16 batch 1 with
+`WallQwen35Policy` is a Source-only controlled-evaluation API. The two
+historical exact checkpoint profiles retain their FP16 batch-1 envelope with
 exactly the three canonical cameras, an initial multimodal prefix no longer
 than 384 tokens, Dataset-V2 single-stage BICUBIC image preprocessing, robot ID
 `10070`, normalizer `x2_normal`, state/action masks `[1]*20+[0]*6`, an action
@@ -175,6 +175,24 @@ exact weight and asset admission. H16 requires `WALL_QWEN35_OPT=1` and a
 matching source SDK with `RPU_OPS_HAS_ACTION_ROWS` and
 `RPU_OPS_HAS_ACTION_NORMALIZATION_SCALE`; native Action dispatch
 executes 16 rows without padding computation to 32. Other horizons are rejected.
+The separately admitted CES v1010 `1_30000` checkpoint has weight SHA-256
+`db2997acfee5ac867c6b398c52b72dd5d68bf56fb8be3db022458d932f7f60b3`.
+Its controlled diagnostic profile retains saved scheduler steps `10` while
+defaulting the cold serving step count to `8`. CPU preprocessing runs
+Dataset-V2 PIL BICUBIC followed by the checkpoint-owned HF processor resize;
+the exact canonical grids are `[[1,14,22],[1,14,20],[1,14,20]]` (868 patches).
+Every other grid set rejects before device execution. Its initial prefix is
+bounded by 512 tokens, with physical buckets `64..512`; action horizon is 16.
+An isolated native build against the matching source SDK ABI 11 is required
+before full weight loading. Use `RPU_SOURCE_OPS=1`,
+`RPU_QWEN35_LANG_FUSION=1` and an explicit `RPU_QWEN35_VISION_FUSION=0|1`
+before import. The earlier fused-Vision 868-row parity failure came from the
+SDK v3 `flash_attention_varlen` miscompile; with the fixed SDK both Vision arms
+produce byte-identical actions on the recorded 170-request replay. Vision uses
+a temporary residual stream with owned DDR handoffs between STEP0, the encoder
+and merger to fit the co-resident SPM budget.
+These source and CPU gates do not establish RPU numerical, Graph-lifecycle,
+maximum-envelope or task-quality admission; those remain pending for CES.
 H16 stores the FP16 Action residual at 1/256 of its logical magnitude; H32
 retains 1/4. This internal layout choice prevents residual overflow with the
 new checkpoint. Input projection, residual gates and normalization compensate
@@ -224,6 +242,16 @@ Euler updates. Time/Ada stays a one-time CPU FP32 precompute uploaded in FP16;
 normalization and public outputs remain CPU FP32. The historical FP32 host
 profile is no longer selectable. This is an intentional precision downgrade,
 not a numerical/task-quality certification.
+`from_checkpoint(..., num_flow_steps=8)` binds an eight-step controlled
+execution override; ten remains available explicitly. The read-only
+`policy.num_flow_steps` reports the bound count, which cannot change on an
+installed policy. Omitting it retains ten for the historical profiles and
+selects eight for exact CES v1010. Saved checkpoint scheduler files remain
+unchanged. FP32 linspace times and differences generate the schedule; native
+Euler still stores each update in FP16. Ordinary and RTC modulation use the
+same selected count, included in Graph identity. Eight-step execution requires
+native `wall_action_steps_abi=1` before weight loading. Board numerical and
+lifecycle gates remain pending for this new execution profile.
 The profile owns the six cold Graph/SDK budgets: enabled 32768/8/64 MiB with SDK
 65536/16/128 MiB, disabled 8192/4/32 with SDK 65536/8/64. Individual overrides
 are replaced; recreate the policy in a fresh process to switch. A matching
@@ -241,10 +269,13 @@ the requested delay and reports the effective value. Normalization is
 unclamped. Native sampling pins the prefix at every step, uses exact clean
 time `tau=1` for those tokens at all adaptive norm/gate sites, zeros their
 velocity, and masks prefix queries from suffix action keys. Logical RoPE uses
-the checkpoint gap (H32: zero; H16: ten) only before the free suffix when
-delay is positive. Public physical prefix rows preserve the supplied FP32 values;
+the checkpoint gap (H32: zero; H16: ten) on every free action token: positive
+delay leaves the pinned rows unchanged, while delay zero offsets the entire
+action postfix. This checkpoint-owned gap also applies to ordinary requests
+with RTC disabled. Public physical prefix rows preserve the supplied FP32 values;
 `actions_norm` records the actual FP16 loop output before that boundary copy.
-Delay zero selects the original loop and signature. RTC admission retains up
+Delay zero selects the ordinary loop and signature with those checkpoint
+positions. RTC admission retains up
 to 54 lazy Action entries (six buckets times delays 0..8), includes positive
 delay in the Graph signature, and refreshes prefix data through mutable DMA.
 The cold controls `RPU_QWEN35_ACTION_FUSION=0` and
@@ -259,8 +290,9 @@ Graph segmentation settings. These are conservative budgets, not measured
 maximum-envelope admission results.
 This source implementation has board-free tests; RTC numerical parity,
 maximum-envelope SPM admission, Graph replay stability, and robot-task quality
-remain pending board validation. The WRC wire adapter requires H32 and rejects
-H16 before loading weights. See [WRC serving](wall_qwen35_server.md).
+remain pending board validation. The WRC wire adapter binds the admitted
+checkpoint's horizon and advertises H16/17 response rows or H32/33 response
+rows, including the observation anchor. See [WRC serving](wall_qwen35_server.md).
 
 Wall packs its three single-frame images into one retained Vision Graph call;
 each even patch grid is bounded by 14x14 (588 total patches maximum). Dense
@@ -374,6 +406,17 @@ runners can reject older extensions that would ignore the budget controls.
 `Graph` is the lower-level capture object and `get_default_graph_cache()`
 returns a thread-local cache. New adapters should normally use a dedicated
 per-model `GraphCache` so ownership and teardown are explicit.
+
+`deferred_completion()` is a context manager (prototype, pending board
+validation) under which an eligible retained-Graph REPLAY ended in the calling
+thread returns after enqueue: one segment, no host data node after it, no
+hardware trace. The launch SDK forbids concurrent submission, so every later
+submission, RPU-to-CPU or RPU-to-RPU host copy, zero-copy view and teardown
+waits for the in-flight batch, and device frees are deferred until it completes.
+Host writes into RPU memory do not wait: inside the scope, write only buffers
+the in-flight Graph does not access. `wait_inflight()` completes the batch and
+`inflight_stats()` returns `deferred_batches`, `completed_waits`,
+`deferred_frees` and `wait_ns` counters.
 
 ## Adapter registry and plugins
 

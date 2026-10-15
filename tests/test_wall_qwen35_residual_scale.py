@@ -96,3 +96,44 @@ def test_h16_rows_only_sdk_rejected_before_weight_loading(monkeypatch):
     ))
     with pytest.raises(RuntimeError, match="range-capable"):
         action.require_wall_fp16_loop_runtime(16)
+
+
+def test_ces_down_scale_restores_mlp_gate_only(monkeypatch):
+    from rpu_backend.adapters.wall_qwen35.profile import CES_V1010_PROFILE
+
+    assert CES_V1010_PROFILE.fp16_action_down_scale == 4
+    assert LEGACY_PROFILE.fp16_action_down_scale == MIDTRAIN_PROFILE.fp16_action_down_scale == 1
+    raw = torch.cat((torch.full((1, 1024), 3.), torch.full((1, 1024), -2.),
+                     torch.full((1, 1024), 128.)), dim=-1)
+    monkeypatch.setattr(action.F, "linear", lambda *args, **kwargs: raw.clone())
+    projection = SimpleNamespace(weight=None, bias=None)
+    expert = SimpleNamespace(profile=CES_V1010_PROFILE, _wall_ada_rows=(projection,) * 49)
+    packed = action._adaptive_modulation_cpu(expert, torch.zeros(1, 1024))
+    # Rows 2L gate attention, rows 2L+1 gate the MLP, row 48 is the final norm.
+    assert packed[0::2, 2048:].eq(0.5).all() and packed[1::2, 2048:].eq(2.0).all()
+    assert packed[:, :2048].equal(torch.cat((torch.full((49, 1024), 4.),
+                                             torch.full((49, 1024), -2.)), dim=-1))
+
+
+def test_ces_down_scale_keeps_tp8_reduce_finite_with_same_residual_update():
+    # FP32 CES layer-23 down_proj reaches ~96k: the TP8 reduce output overflows
+    # FP16 before the /256 gate unless down_proj is stored /4.
+    generator = torch.Generator().manual_seed(23)
+    x = torch.randn(16, 6144, generator=generator) * 4
+    w = torch.randn(2048, 6144, generator=generator) * 0.02
+    w[:, :3072] += 10.0 * torch.sign(x[:1, :3072])  # four aligned TP8 slices
+    reference = F.linear(x, w)
+    assert reference.abs().max() > 65504
+    # Like layer 23: every per-core partial fits FP16, only their sum does not.
+    assert max(F.linear(x[:, k:k + 768], w[:, k:k + 768]).abs().max()
+               for k in range(0, 6144, 768)) < 65504
+    gate = torch.full((2048,), 0.75)
+    for scale, finite in ((1, False), (4, True)):
+        partials = [F.linear(x[:, k:k + 768].half().float(),
+                             (w[:, k:k + 768] / scale).half().float()).half()
+                    for k in range(0, 6144, 768)]
+        reduced = sum(p.float() for p in partials).half()
+        assert bool(torch.isfinite(reduced).all()) is finite
+        if finite:
+            update = (reduced.float() * (gate * scale / 256)).half().float()
+            torch.testing.assert_close(update, reference * gate / 256, rtol=2e-3, atol=0.05)

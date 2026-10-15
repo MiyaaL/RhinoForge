@@ -274,6 +274,12 @@ protected:
     void emit_merger();
 
 private:
+    // Cold exact CES camera envelope; historical Wall and generic profiles
+    // retain their original capacities and persistent scratch ownership.
+    bool wall_v1010_profile_ = false;
+    int64_t source_max_rows() const { return wall_v1010_profile_ ? 868 : 588; }
+    int64_t wall_max_image_patches() const { return wall_v1010_profile_ ? 308 : 196; }
+    bool source_persistent_scratch() const;
     std::vector<LayerWeights> layer_weights_;
     std::vector<LayerBiasNorm> layer_bias_norm_;
 
@@ -409,6 +415,7 @@ public:
     // Cold per-handle cap. Must precede this handle's first forward, mirroring
     // Qwen3_5Model::set_chunk_size_cap. 0 = no cap.
     void set_chunk_size_cap(int64_t cap);
+    void set_wall_v1010();
 };
 
 }  // namespace v3

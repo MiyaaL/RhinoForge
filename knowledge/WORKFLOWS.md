@@ -23,6 +23,25 @@ release-matched operator asset is unavailable.
 
 ## Add or update knowledge
 
+For CES v1010 `1_30000`, use the exact checkpoint digest and its independent
+Source-only profile: saved scheduler 10, default serving 8, two-stage CPU
+resize, exact grids `14x22/14x20/14x20`, 868 patches and prefix `<=512`.
+The native ABI-11 capacity markers and cold source/Vision-fusion controls
+must reject incompatible builds before weight loading. Do not inherit the
+historical single-stage 588/384 envelope. Fused Vision at 868 needs the SDK
+with the fixed `flash_attention_varlen`; compare it with the unfused arm on the
+same recorded requests and noise. Keep the temporary Vision residual's STEP0
+and merger DDR handoffs and the co-resident Language SPM plan explicit.
+Numerical and Graph/task gates remain independent and pending for CES.
+
+The RTC Action Graph keeps every modulation row of one Euler step resident in
+`adaptive_mod_step` (one broadcast per step, `[rows, clean|step, 3h]`); per-site
+row loads were thousands of mutable DMAs per replay. A device task the driver
+kills on timeout (`rpu_task_timeout` in the kernel log, about 3 s) leaves the
+Action output unwritten. `run_wall_qwen35_action_loop` writes a NaN sentinel
+into every output and repeats a one-Graph replay once, so such a task never
+returns an earlier request's chunk; `action_retry_count` counts the repeats.
+
 For Wall checkpoint changes, read the effective pipeline configuration through
 `WallQwen35Profile` and retain exact hash/manifest admission. The admitted H32
 and H16 profiles differ in state bins, normalizer shape and RTC RoPE gap as well
@@ -31,6 +50,12 @@ native buffers and Graph signatures consistent with that horizon. H16 requires
 the rows- and normalization-scale-capable source SDK and optimized execution; reject missing capability
 before weight loading. Validate the public open-loop launcher with both
 checkpoints, and report per-chunk latency separately from actions per second.
+Apply the checkpoint RTC RoPE gap to every unpinned flow token even at D0:
+H16 offsets all action positions by ten for a plain request; with positive
+delay only its free suffix shifts. H32 gap zero preserves the original
+positions. Keep this CPU adjustment before rotary refresh and Graph capture;
+see the [API contract](../docs/api_reference.md) and
+[`_wall_action_rope_positions`](../python/rpu_backend/adapters/wall_qwen35/action.py).
 The new H16 checkpoint needs a 1/256 FP16 residual layout (legacy H32: 1/4).
 Keep its input projection, residual gates, RMSNorm scale and epsilon algebra
 consistent; preserve the legacy device programs when adding M16 dispatch.
@@ -64,9 +89,15 @@ separate, and embed chart assets so offline viewing needs no network. Do not
 check generated trajectories or dashboards into source control.
 
 For the [Wall WRC service](../docs/wall_qwen35_server.md), preserve the legacy
-observation anchor and current-sensor relative geometry while keeping H32,
-ten flow steps, x2_normal, and RTC delay <=8. Reject H16 before loading weights
-because its action horizon does not match the H32 wire response. RTC changes time conditions,
+observation anchor and current-sensor relative geometry while keeping the
+checkpoint-owned H32 or H16 horizon, x2_normal, and RTC delay
+<=8. Bind the execution count at creation (default ten, explicit eight) and
+advertise H+1 response rows and that count in metadata; request fields cannot
+change it. Replay a reference server's raw wire bytes through the decoder: the
+deployed client pickles its instruction (whitelist-decode only a one-string
+array) and sends `s_model`, whose shifted tail rows must never be pinned.
+Wire shape support does not admit a new checkpoint or supply
+eight-step numerical evidence. RTC changes time conditions,
 attention visibility, every-step pinning, and velocity together. Include delay
 in Graph identity and refresh prefix contents through mutable DMA; D0 keeps
 the original loop. Require matching native RTC ABI and cold fusion controls
@@ -96,6 +127,11 @@ process with the same inputs and noise, and require bit-identical actions plus
 one BUILD followed by stable REPLAY. Source Vision likewise runs its fused
 programs by default; compare against `RPU_QWEN35_VISION_FUSION=0` the same way
 (and inspect the Vision replay trace for the kernel census).
+The prototype `RPU_WALL_QWEN35_DEFERRED_GRAPHS=1` overlaps Prefill and Action
+host preparation with the previous Graph. Validate it in fresh processes against
+`0` with the same inputs and noise: require byte-identical predictions, one BUILD
+followed by stable REPLAY, and nonzero `deferred_batches` in
+`rpu_backend.graph.inflight_stats()`.
 Keep this selection independent of `WALL_QWEN35_OPT` and test both switches,
 caller precedence across environment activation, sudo forwarding, native
 process freezing, and receipt consistency. Generic imports default to reference;
