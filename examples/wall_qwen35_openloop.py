@@ -56,6 +56,9 @@ EXPECTED_VIDEO_GEOMETRY = {
     "right_wrist_view": (640, 480),
 }
 EXPECTED_IMAGE_GRID_THW = [[1, 8, 14], [1, 10, 14], [1, 10, 14]]
+# A profile whose checkpoint owns the second (image processor) resize keeps 868
+# patches instead of 392: one 14x22 face grid and two 14x20 wrist grids.
+PROCESSOR_RESIZE_IMAGE_GRID_THW = [[1, 14, 22], [1, 14, 20], [1, 14, 20]]
 EXPECTED_AGENT_POS_CONFIG = {
     "follow_left_ee_cartesian_pos": 3,
     "follow_left_ee_rotation_6D": 6,
@@ -1620,11 +1623,15 @@ def _host_prefix_preflight(
                 request_receipt
             )
             request_receipts.append(request_receipt)
-            if prepared.image_grid_thw.tolist() != EXPECTED_IMAGE_GRID_THW:
+            expected_grid = (
+                PROCESSOR_RESIZE_IMAGE_GRID_THW
+                if profile.image_processor_resize
+                else EXPECTED_IMAGE_GRID_THW
+            )
+            if prepared.image_grid_thw.tolist() != expected_grid:
                 raise RuntimeError(
                     "Dataset-V2 image grid drift: "
-                    f"{prepared.image_grid_thw.tolist()} != "
-                    f"{EXPECTED_IMAGE_GRID_THW}"
+                    f"{prepared.image_grid_thw.tolist()} != {expected_grid}"
                 )
             if prepared.prefix_length > profile.max_prefix_length:
                 raise RuntimeError("prefix preflight accepted an out-of-profile input")

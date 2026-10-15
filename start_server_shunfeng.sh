@@ -12,8 +12,8 @@ RUN_ROOT="${RUN_ROOT:-/mnt/nvme/miyaa/work/openloop/v1010_shunfeng_rpu}"
 SERVER_PORT="${PORT:-43001}"
 SERVER_HOST="${BIND_HOST:-0.0.0.0}"
 CHECKPOINT="${CHECKPOINT_PATH:-/mnt/nvme/miyaa/work/ckpt/qwen35_2B_v1010_midtrain_30k}"
-STAGE="${WALL_QWEN35_SERVER_PYTHON_ROOT:-$SCRIPT_DIR/artifacts/openloop_v1010_20261014/python_v4}"
-SDK_ROOT="${SDK_ROOT:-/mnt/nvme/miyaa/work/prof/wall_tf_input_20261012/sdk/v4}"
+STAGE="${WALL_QWEN35_SERVER_PYTHON_ROOT:-/mnt/nvme/miyaa/work/openloop/v1010_runtime/python_v4}"
+SDK_ROOT="${SDK_ROOT:-/mnt/nvme/miyaa/work/openloop/v1010_runtime/sdk}"
 ENV_SH="${ENV_SH:-/mnt/nvme/miyaa/work/env.sh}"
 # Fused Vision (868 rows, fixed SDK) and deferred Vision/Prefill completion both
 # replay the recorded 170 requests byte-identically to the unfused synchronous arm.

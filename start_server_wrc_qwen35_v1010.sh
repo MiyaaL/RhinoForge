@@ -3,11 +3,11 @@ set -Eeuo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-SDK_ROOT="/mnt/nvme/miyaa/work/prof/wall_tf_input_20261012/sdk/v4"
+SDK_ROOT="/mnt/nvme/miyaa/work/openloop/v1010_runtime/sdk"
 
 # Keep this diagnostic profile isolated from installed packages and live services.
 export CHECKPOINT_PATH="${CHECKPOINT_PATH:-/mnt/nvme/miyaa/work/ckpt/qwen35_2B_v1010_midtrain_30k}"
-export WALL_QWEN35_SERVER_PYTHON_ROOT="${WALL_QWEN35_SERVER_PYTHON_ROOT:-$SCRIPT_DIR/artifacts/openloop_v1010_20261014/python_v4}"
+export WALL_QWEN35_SERVER_PYTHON_ROOT="${WALL_QWEN35_SERVER_PYTHON_ROOT:-/mnt/nvme/miyaa/work/openloop/v1010_runtime/python_v4}"
 export SERVER_STATE_DIR="${SERVER_STATE_DIR:-$SCRIPT_DIR/logs/wrc_qwen35_v1010}"
 export RPU_OPS_LIBRARY="$SDK_ROOT/lib/librpu_ops.so"
 export RPU_KERNEL_LIB_PATH="$SDK_ROOT/lib/rhinoOpLib_rhinoforge_v1.0.0.ref"

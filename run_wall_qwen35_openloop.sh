@@ -34,6 +34,10 @@ WALL_PREREDUCE_RESIDUAL_GATE="${RPU_QWEN35_WALL_PREREDUCE_RESIDUAL_GATE:-0}"
 WALL_LANG_FUSION="${RPU_QWEN35_LANG_FUSION:-$RPU_SOURCE_OPS}"
 WALL_ACTION_FUSION="${RPU_QWEN35_ACTION_FUSION:-$RPU_SOURCE_OPS}"
 WALL_VISION_FUSION="${RPU_QWEN35_VISION_FUSION:-$RPU_SOURCE_OPS}"
+WALL_DEFERRED_GRAPHS="${RPU_WALL_QWEN35_DEFERRED_GRAPHS:-0}"
+# Empty keeps the runtime's own budget (one packed signature). A profile whose
+# Vision Graph carries the packed embedding needs one entry per prefix bucket.
+VISION_GRAPH_MAX_ENTRIES="${QWEN3_5_VISION_GRAPH_MAX_ENTRIES:-}"
 RUN_ID="${RUN_ID:-$(date +%Y%m%d_%H%M%S)_$$}"
 OUTPUT_DIR="${OUTPUT_DIR:-/mnt/nvme/miyaa/work/prof/wall_qwen35_openloop_${RUN_ID}}"
 
@@ -127,6 +131,10 @@ Environment overrides:
                         1=fused Action programs),
   RPU_QWEN35_VISION_FUSION (default follows RPU_SOURCE_OPS; 0=unfused,
                         1=fused Vision programs),
+  RPU_WALL_QWEN35_DEFERRED_GRAPHS (default 0; 1 overlaps the next stage's host
+                        preparation with the running Graph),
+  QWEN3_5_VISION_GRAPH_MAX_ENTRIES (default: the runtime's own budget; raise it
+                        when one Vision signature per prefix bucket is retained),
   RPU_OPS_ROOT (default: ../rpu_ops beside this script),
   RPU_KERNEL_LIB_PATH (default: RPU_OPS_ROOT/runtime/rhinoOpLib_rhinoforge_v1.0.0.ref),
   RHINO_LAUNCH_LIB_DIR (default: RPU_OPS_ROOT/runtime/launch/lib),
@@ -427,6 +435,17 @@ case "$WALL_VISION_FUSION" in
     0|1) ;;
     *) fatal "RPU_QWEN35_VISION_FUSION accepts only 0 or 1" ;;
 esac
+if [[ -n "$VISION_GRAPH_MAX_ENTRIES" ]]; then
+    [[ "$VISION_GRAPH_MAX_ENTRIES" =~ ^[1-9][0-9]*$ ]] \
+        || fatal "QWEN3_5_VISION_GRAPH_MAX_ENTRIES must be a positive integer: $VISION_GRAPH_MAX_ENTRIES"
+fi
+case "$WALL_DEFERRED_GRAPHS" in
+    0|1) ;;
+    *) fatal "RPU_WALL_QWEN35_DEFERRED_GRAPHS accepts only 0 or 1" ;;
+esac
+if [[ "$WALL_DEFERRED_GRAPHS" == 1 && "$WALL_QWEN35_OPT" != 1 ]]; then
+    fatal "RPU_WALL_QWEN35_DEFERRED_GRAPHS=1 requires WALL_QWEN35_OPT=1"
+fi
 if [[ "$WALL_VISION_FUSION" == 1 && "$RPU_SOURCE_OPS" != 1 ]]; then
     fatal "RPU_QWEN35_VISION_FUSION=1 requires RPU_SOURCE_OPS=1"
 fi
@@ -612,6 +631,8 @@ printf '  %-22s %s\n' 'pre-reduce gate arm:' "$WALL_PREREDUCE_RESIDUAL_GATE"
 printf '  %-22s %s\n' 'prefill conv/GDR:' "$WALL_LANG_FUSION"
 printf '  %-22s %s\n' 'Action fusion:' "$WALL_ACTION_FUSION"
 printf '  %-22s %s\n' 'Vision fusion:' "$WALL_VISION_FUSION"
+printf '  %-22s %s\n' 'Deferred Graphs:' "$WALL_DEFERRED_GRAPHS"
+printf '  %-22s %s\n' 'Vision cache entries:' "${VISION_GRAPH_MAX_ENTRIES:-runtime default}"
 printf '  %-22s %s\n' 'mode:' "$([[ $check_only == 1 ]] && printf check || printf controlled-RPU-evaluation)"
 printf '  %-22s %s\n' 'output:' "$([[ $check_only == 1 ]] && printf none || printf '%s' "$OUTPUT_DIR")"
 
@@ -625,6 +646,7 @@ ENV_ARGS=(
     "RPU_QWEN35_LANG_FUSION=$WALL_LANG_FUSION"
     "RPU_QWEN35_ACTION_FUSION=$WALL_ACTION_FUSION"
     "RPU_QWEN35_VISION_FUSION=$WALL_VISION_FUSION"
+    "RPU_WALL_QWEN35_DEFERRED_GRAPHS=$WALL_DEFERRED_GRAPHS"
     "RHINO_LAUNCH_LIB_DIR=$RHINO_LAUNCH_LIB_DIR"
     "LKN_RPU_FREQ_MHZ=$LKN_RPU_FREQ_MHZ"
     "RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN=1"
@@ -642,6 +664,9 @@ ENV_ARGS=(
     "MPLBACKEND=Agg"
     "MPLCONFIGDIR=/tmp/rhinoforge-matplotlib"
 )
+if [[ -n "$VISION_GRAPH_MAX_ENTRIES" ]]; then
+    ENV_ARGS+=("QWEN3_5_VISION_GRAPH_MAX_ENTRIES=$VISION_GRAPH_MAX_ENTRIES")
+fi
 if [[ -n "$SELECTED_RPU_OPS_LIBRARY" ]]; then
     ENV_ARGS+=("RPU_OPS_LIBRARY=$SELECTED_RPU_OPS_LIBRARY")
 fi
