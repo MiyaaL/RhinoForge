@@ -24,17 +24,21 @@ INSTRUCTION='Pick a package, flip it to show the barcode, then pass it. [dir: r2
 STATE_DIR="$RUN_ROOT/server_$SERVER_PORT"
 SERVER_DUMP_ENABLED=0
 SERVER_DUMP_DIR="$RUN_ROOT/dumps/server_$SERVER_PORT"
+PRECISION="${PREC:-fp16}"
 ACTION=start
 
 usage() {
     cat <<'EOF'
-Usage: start_server_shunfeng.sh [--dump] [--dump-dir DIRECTORY] [--stop] [--check]
+Usage: start_server_shunfeng.sh [--prec fp16|mxint8] [--dump] [--dump-dir DIRECTORY] [--stop] [--check]
 
 Start the RPU SF package-sorting service exactly like the 5090 start_server.sh
 (ws://0.0.0.0:43001, health http://127.0.0.1:43001/healthz).
 Default: dump disabled; --dump-dir also enables dump.
 Dump directory must be under /mnt/nvme/miyaa/work/openloop.
-An already-running server must be stopped before changing dump settings.
+An already-running server must be stopped before changing dump or precision.
+
+--prec fp16 (default) or mxint8: MXINT8 W8A16 for every module with an MXINT8
+path (today the Action GEMMs; the device quantizes their weights at startup).
 
 Local additions (the server needs root for /dev/rpu):
   --stop    Stop the owned server, then hand its logs and dumps back to you.
@@ -51,6 +55,10 @@ while (( $# )); do
         --dump-dir)
             [[ $# -ge 2 && -n "$2" ]] || { echo '--dump-dir requires a directory' >&2; exit 2; }
             SERVER_DUMP_ENABLED=1; SERVER_DUMP_DIR="$2"; shift 2 ;;
+        --prec)
+            [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16 or mxint8' >&2; exit 2; }
+            PRECISION="$2"; shift 2 ;;
+        --prec=*) PRECISION="${1#--prec=}"; shift ;;
         --stop) ACTION=stop; shift ;;
         --check) ACTION=check; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -58,6 +66,7 @@ while (( $# )); do
     esac
 done
 
+shunfeng_precision "$PRECISION" || exit 2
 MANAGER=(/usr/bin/python3 "$SCRIPT_DIR/scripts/wall_qwen35_server_process.py")
 STATE_FILE="$STATE_DIR/server_$SERVER_PORT.json"
 OWNER="$(id -u):$(id -g)"
@@ -102,7 +111,8 @@ ENV_ARGS=(
     "RPU_OPS_LIBRARY=$RPU_OPS_PREFIX/lib/librpu_ops.so"
     "RPU_KERNEL_LIB_PATH=$RPU_OPS_PREFIX/lib/rhinoOpLib_rhinoforge_v1.0.0.ref"
     "RHINO_LAUNCH_LIB_DIR=$RPU_OPS_PREFIX/lib"
-    "${SHUNFENG_RPU_ENV[@]}"
+    "${SHUNFENG_RPU_ENV[@]}" "${SHUNFENG_PRECISION_ENV[@]}"
+    "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY=${RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY:-0}"
     "RPU_GRAPH_MAX_SEGMENT_ENTRIES=32768" "RPU_GRAPH_MAX_SEGMENT_COMMAND_MB=8"
     "RPU_GRAPH_MAX_SEGMENT_INSTRUCTION_MB=64"
     "LKN_MAX_BATCH_ENTRIES=131072" "LKN_KD_BUF_MB=32" "LKN_INSTR_BUF_MB=256"
@@ -113,6 +123,7 @@ ENV_ARGS=(
 SERVER_ARGS=("$PYTHON_BIN" -u "$APP_DIR/server_shunfeng.py"
     --checkpoint "$CHECKPOINT" --host "$SERVER_HOST" --port "$SERVER_PORT"
     --instruction "$INSTRUCTION" --num-flow-steps "$SHUNFENG_FLOW_STEPS" --rtc "${DUMP_ARGS[@]}"
+    "${SHUNFENG_PRECISION_ARGS[@]}"
     # Build every reachable prefix bucket x RTC delay before listening; the
     # client may send a longer instruction than the default and cross 448.
     --warmup-buckets "${WARMUP_BUCKETS:-auto}")
@@ -124,7 +135,7 @@ fi
 mkdir -p "$STATE_DIR"
 # Like the 5090 script: an owned live server is reported, not restarted.
 if sudo test -f "$STATE_FILE"; then
-    if sudo /usr/bin/python3 - "$STATE_FILE" "$SERVER_DUMP_ENABLED" "$SERVER_DUMP_DIR" "$SCRIPT_DIR/scripts" <<'PY'
+    if sudo /usr/bin/python3 - "$STATE_FILE" "$SERVER_DUMP_ENABLED" "$SERVER_DUMP_DIR" "$SCRIPT_DIR/scripts" "$PRECISION" <<'PY'
 from pathlib import Path
 import sys
 state, dump, directory, scripts = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4]
@@ -134,6 +145,10 @@ record = load_record(Path(state))
 if record is None or not matches(record):
     raise SystemExit(1)
 argv = record["argv"]
+running = argv[argv.index("--action-precision") + 1] if "--action-precision" in argv else "fp16"
+if running != sys.argv[5]:
+    print(f"Server already running with --prec {running}; stop it after the current test, then restart with --prec {sys.argv[5]}.")
+    raise SystemExit(3)
 if dump:
     if "--dump" not in argv:
         print("Server already running; dump is NOT enabled. Stop it after the current test, then restart with --dump.")
@@ -141,7 +156,7 @@ if dump:
     if argv[argv.index("--dump-dir") + 1] != directory:
         print("Server already dumping to another directory; restart after the current test to change it.")
         raise SystemExit(3)
-print(f"Already running: PID={record['pid']} ws://127.0.0.1:{record['port']}; log={record['log']}")
+print(f"Already running: PID={record['pid']} ws://127.0.0.1:{record['port']} --prec {running}; log={record['log']}")
 PY
     then exit 0
     elif [[ $? -eq 3 ]]; then exit 1
@@ -153,7 +168,7 @@ sudo /usr/bin/env "${ENV_ARGS[@]}" "${MANAGER[@]}" start --state-dir "$STATE_DIR
 SERVER_LOG="$(sudo /usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["log"])' "$STATE_FILE")"
 sudo chown "$OWNER" -- "$SERVER_LOG"
 ln -sfn -- "$SERVER_LOG" "$STATE_DIR/server.log"
-echo "Ready: ws://$SERVER_HOST:$SERVER_PORT; health http://127.0.0.1:$SERVER_PORT/healthz"
+echo "Ready: ws://$SERVER_HOST:$SERVER_PORT (--prec $PRECISION); health http://127.0.0.1:$SERVER_PORT/healthz"
 echo "Log: $STATE_DIR/server.log"
 (( SERVER_DUMP_ENABLED )) && echo "Dump: $SERVER_DUMP_DIR (root-owned until --stop)"
 exit 0

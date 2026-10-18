@@ -44,6 +44,19 @@ PYBIND11_MODULE(rpu_backend, m) {
     return false;
 #endif
   });
+  // MXINT8 W8A16 Action programs (rpu_ops/mxint8_abi.hpp, fused path only).
+  m.def("_source_action_mxint8_available", []() {
+#if defined(RPU_HAS_SOURCE_ACTION_MXINT8)
+    return rpu_ops::has_kernel("action_gate_up_silu_mxint8_m16n256k1024") &&
+        rpu_ops::has_kernel("action_down_allreduce_rmsnorm_mxint8_m16n1024k256") &&
+        rpu_ops::has_kernel("action_qkv_rope_mxint8_m16k1024") &&
+        rpu_ops::has_kernel("mxint8_quant_rows_f16") &&
+        rpu_ops::has_kernel("mxint8_quant_col_weight_f16") &&
+        rpu_ops::has_kernel("mxint8_quant_row_weight_f16");
+#else
+    return false;
+#endif
+  });
   m.def("_source_action_rows_available", []() {
 #if defined(RPU_HAS_SOURCE_ACTION) && defined(RPU_OPS_HAS_ACTION_ROWS)
     return true;

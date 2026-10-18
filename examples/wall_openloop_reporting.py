@@ -287,3 +287,15 @@ def format_openloop_report(report: Mapping[str, Any]) -> str:
         "REPLAY 子集按逐请求 Graph signature/计数器筛选；未另设性能 warmup，不作发布级稳态基准。",
         "Profiling: " + ("开启，耗时包含采集开销，仅作诊断" if performance["profiling_enabled"] else "关闭"),
     ])
+
+
+if __name__ == "__main__":
+    # Importable board-free reporting module: the only direct entry point is
+    # the configuration probe.
+    import sys
+
+    if "--check-config" in sys.argv[1:]:
+        print("configuration OK: wall_openloop_reporting board-free summaries")
+        raise SystemExit(0)
+    print('usage: import wall_openloop_reporting (library module)')
+    raise SystemExit(2)

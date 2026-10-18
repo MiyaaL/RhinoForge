@@ -136,7 +136,11 @@ def test_every_action_m32_source_program_has_a_loadable_m16_counterpart():
         r'(source\.action|rpu_source_ops::action_fusion_enabled\(\))\)',
         cache))
     m32 = {name: selected for name, selected in entries.items() if "_m32" in name}
-    m16 = {name: selected for name, selected in entries.items() if "_m16" in name}
+    # MXINT8 W8A16 programs are M16 (H16) only and live in their own guard.
+    m16 = {name: selected for name, selected in entries.items()
+           if "_m16" in name and "mxint8" not in name}
+    mxint8 = cache.split("#ifdef RPU_HAS_SOURCE_ACTION_MXINT8", 1)[1].split("#endif", 1)[0]
+    assert all(f'"{name}"' in mxint8 for name in entries if "mxint8" in name)
     assert len(m32) == 14
     assert m16 == {name.replace("_m32", "_m16"): selected
                    for name, selected in m32.items()}

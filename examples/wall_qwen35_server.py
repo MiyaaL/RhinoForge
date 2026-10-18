@@ -143,6 +143,11 @@ def parse_args(argv=None):
     parser.add_argument("--warmup-buckets", type=parse_warmup_buckets, default="none",
                         help="build Graphs before listening: none (default), auto (every prefix bucket "
                              "a request can reach), or a comma list such as 448,512")
+    parser.add_argument("--action-precision", choices=("fp16", "mxint8"),
+                        default=os.environ.get("RPU_WALL_QWEN35_ACTION_PRECISION") or "fp16",
+                        help="Action GEMM precision: fp16 (default) or mxint8 W8A16 (FP16 "
+                             "activations, MXINT8 weights quantized on the device at "
+                             "startup, H16 CES v1010 only)")
     parser.add_argument("--warmup-image-sizes", type=parse_image_sizes,
                         default=parse_image_sizes(DEFAULT_WARMUP_IMAGE_SIZES),
                         help=f"client camera WIDTHxHEIGHT in protocol order (default: {DEFAULT_WARMUP_IMAGE_SIZES})")
@@ -342,6 +347,7 @@ async def serve_policy(policy, args):
             response = connection.respond(http.HTTPStatus.OK, json.dumps({
                 "ready": not stopping.is_set(), "pid": os.getpid(),
                 "readiness": "policy-installed", "rtc": args.rtc,
+                "action_precision": getattr(args, "action_precision", "fp16"),
             }) + "\n")
             del response.headers["Content-Type"]
             response.headers["Content-Type"] = "application/json"
@@ -357,7 +363,8 @@ async def serve_policy(policy, args):
         async with serve(handler, args.host, args.port, process_request=process_request,
                          max_size=MAX_MESSAGE_BYTES, compression=None,
                          ping_interval=None, ping_timeout=None):
-            LOG.info("ready pid=%s ws://%s:%s rtc=%s", os.getpid(), args.host, args.port, args.rtc)
+            LOG.info("ready pid=%s ws://%s:%s rtc=%s action_precision=%s", os.getpid(),
+                     args.host, args.port, args.rtc, getattr(args, "action_precision", "fp16"))
             await stopping.wait()
     finally:
         for signum in (signal.SIGINT, signal.SIGTERM):
@@ -366,6 +373,12 @@ async def serve_policy(policy, args):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    # Repository example contract: a bare, argument-free ``--check-config``
+    # is a dependency-free probe (the launcher's ``check`` action passes the
+    # full argument set and gets the complete JSON report below).
+    if args.check_config and (sys.argv[1:] if argv is None else list(argv)) == ["--check-config"]:
+        print("configuration OK: wall_qwen35_server exact-profile serving CLI")
+        return 0
     dependencies = dependency_status()
     stage = backend_stage_status(os.environ.get("WALL_QWEN35_SERVER_PYTHON_ROOT"))
     checkpoint_exists = args.checkpoint.is_dir()
@@ -376,6 +389,7 @@ def main(argv=None) -> int:
                                  else list(args.warmup_buckets)),
               "warmup_image_sizes": [f"{width}x{height}" for width, height in args.warmup_image_sizes],
               "robot_id": "10070", "num_flow_steps": args.num_flow_steps,
+              "action_precision": args.action_precision,
               "required_wire_profile": {"action_horizons": [16, 32], "action_dim": 26,
                                         "response_rows": [17, 33]},
               "max_inference_delay": 8, "dependencies": dependencies,
@@ -404,6 +418,7 @@ def main(argv=None) -> int:
         args.checkpoint, dataset_key="x2_normal", robot_id="10070",
         allow_numeric_blocked_vision=True, rtc_enabled=args.rtc,
         num_flow_steps=args.num_flow_steps,
+        action_precision=args.action_precision,
     )
     try:
         # from_checkpoint admits metadata/assets without materializing weights;

@@ -248,6 +248,7 @@ class WallQwen35Runtime:
         rtc_enabled: bool = False,
         num_flow_steps: int | None = None,
         profile: Any | None = None,
+        action_precision: str | None = None,
     ):
         self.checkpoint = Path(checkpoint).expanduser().resolve()
         self.dataset_key = str(dataset_key)
@@ -309,6 +310,12 @@ class WallQwen35Runtime:
         self.profile = self._manifest.profile
         self.num_flow_steps = (self.profile.default_num_flow_steps if num_flow_steps is None
                                else num_flow_steps)
+        from . import mxint8 as action_mxint8
+        self.action_precision = action_mxint8.resolve_precision(action_precision)
+        if (self.action_precision == "mxint8"
+                and self.profile.name not in action_mxint8.SUPPORTED_PROFILES):
+            raise ValueError(
+                f"MXINT8 Action supports only {action_mxint8.SUPPORTED_PROFILES}")
         self.action_horizon = self.profile.action_horizon
         if self.action_horizon == 16 and not self.wall_qwen35_opt:
             raise ValueError("Wall horizon 16 requires WALL_QWEN35_OPT=1")
@@ -492,6 +499,8 @@ class WallQwen35Runtime:
                 one_graph=self.wall_qwen35_opt,
                 **step_options,
                 **({"rtc_enabled": True} if self.rtc_enabled else {}),
+                **({"action_precision": "mxint8"}
+                   if getattr(self, "action_precision", "fp16") == "mxint8" else {}),
             )
             if patched is not None:
                 self.action_expert = patched
@@ -761,6 +770,7 @@ class WallQwen35Runtime:
                 "noise_source": noise_source,
                 "wall_qwen35_opt": self.wall_qwen35_opt,
                 "action_execution": "fp16_one_graph" if self.wall_qwen35_opt else "fp16_steps",
+                "action_precision": getattr(self, "action_precision", "fp16"),
                 "num_flow_steps": getattr(self, "num_flow_steps", self.profile.inference_steps),
                 "action_graph_calls": 1 if self.wall_qwen35_opt else getattr(self, "num_flow_steps", self.profile.inference_steps),
                 "action_prefix_bucket": self.action_expert._rpu_qwen3_5.action_prefix_bucket,

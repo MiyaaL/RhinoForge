@@ -99,7 +99,7 @@ public:
  SdpaConfig make_sdpa_config(int mask=1) const {
    return {SdpaKernelType::FLASH_ATTN_SPM,256,8,8,8,mask};
  }
- bool action_mode_=false, wall_action_mode_=false, wall_action_fusion_=false;
+ bool action_mode_=false, wall_action_mode_=false, wall_action_fusion_=false, wall_action_mxint8_=false;
  bool wall_v1010_profile_=false;
  int64_t wall_max_prefix_rows() const { return wall_v1010_profile_ ? 512 : 384; }
  bool wall_action_rtc_enabled_=false, has_mrope_=true, has_qk_norm_=true, has_gdn_=true;
@@ -145,8 +145,9 @@ int main(int argc,char** argv) {
  if(mode=="ces") { ces_profile=true; m.wall_v1010_profile_=true; }
  if(mode=="unfused") fusion_enabled=false;
  if(mode=="reference") { fusion_enabled=false; source_enabled=false; }
- if(mode=="action") {
+ if(mode=="action" || mode=="action_mxint8") {
    m.action_mode_=m.wall_action_mode_=m.wall_action_fusion_=true;
+   m.wall_action_mxint8_=mode=="action_mxint8";
    m.has_gdn_=false; m.h_=1024; m.intermediate_=2048; m.action_len_=rows;
    m.action_prefix_mask_.present=m.action_input_w_.present=true;
  }
@@ -255,6 +256,7 @@ def test_small_or_split_bucket_keeps_legal_nonoverlapping_lifetimes(planner_prob
 @pytest.mark.parametrize("mode,rows,peak", [
     ("unfused", 320, 5_457_664), ("unfused", 384, 6_477_568),
     ("reference", 128, 2_792_704), ("action", 16, 289_280), ("action", 32, 442_368),
+    ("action_mxint8", 16, 289_280),  # W8A16: FP16 activations, weights stay in DDR
 ])
 def test_reference_unfused_and_action_manifests_remain_legal(planner_probe, mode, rows, peak):
     assert planner_probe(rows, mode) == (peak,)

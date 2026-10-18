@@ -13,6 +13,9 @@
 #ifdef RPU_HAS_SOURCE_ACTION_FUSION
 #include <rpu_ops/action_fusion_abi.hpp>
 #endif
+#ifdef RPU_HAS_SOURCE_ACTION_MXINT8
+#include <rpu_ops/mxint8_abi.hpp>
+#endif
 
 namespace qwen35_action_source {
 
@@ -279,6 +282,132 @@ inline void down_allreduce_rmsnorm(
     std::uint32_t, std::uint32_t, std::uint64_t, std::uint64_t, float,
     unsigned, std::uint64_t = 0, std::uint32_t = 0, std::uint32_t rows = 32,
     float normalization_scale = 1.0f, std::uint32_t rtc_rows = 0) { fusion_unavailable(); }
+#endif
+
+// MXINT8 W8A16 Action programs (rpu_ops kernels/fusion/mxint8 and the
+// kernels/quant quantizers): FP16 activations in SPM exactly as the fusion/fp16
+// programs see them, INT8 weight tiles with E8M0 scales in DDR, quantized on
+// the device from the installed FP16 weights. No activation quantization.
+inline bool mxint8_available() {
+#ifdef RPU_HAS_SOURCE_ACTION_MXINT8
+    return true;
+#else
+    return false;
+#endif
+}
+
+#ifdef RPU_HAS_SOURCE_ACTION_MXINT8
+namespace mx = rpu_ops::mxint8;
+
+inline std::uint64_t mx_ddr(const at::Tensor& tensor, std::uint64_t bytes,
+                            const char* role) {
+    TORCH_CHECK(tensor.defined() && tensor.device().type() == at::kPrivateUse1 &&
+                    tensor.scalar_type() == at::kByte && tensor.is_contiguous() &&
+                    static_cast<std::uint64_t>(tensor.nbytes()) == bytes,
+                role, " must be a contiguous ", bytes, "-byte uint8 RPU tensor");
+    const auto address = ::rhino_lkn::RpuGetDevAddr(tensor.data_ptr());
+    TORCH_CHECK((address & 0xffU) == 0,
+                role, " requires a 256-byte aligned DDR address");
+    return address;
+}
+
+// Install-time weight quantization, DDR to DDR: FP16 production tiles of a
+// column-parallel (K = 1024, blocks = N/128) or row-parallel (K = 2048,
+// blocks = N/32) weight into the MXINT8 tiles and E8M0 scales.
+inline void quant_weight(const at::Tensor& src, const at::Tensor& q,
+                         const at::Tensor& e8m0, std::uint32_t blocks, bool column) {
+    const std::uint64_t rows = (column ? 128ULL : 32ULL) * blocks;
+    const std::uint64_t k = column ? 1024 : 2048;
+    TORCH_CHECK(static_cast<std::uint64_t>(src.numel()) == rows * k,
+                "Wall Action MXINT8 weight quantizer source size mismatch");
+    const mx::QuantWeightArgs args{ddr(src, "Wall Action FP16 weight"),
+        mx_ddr(q, rows * k, "Wall Action MXINT8 weight"),
+        mx_ddr(e8m0, rows * k / mx::kBlock, "Wall Action MXINT8 weight scale"), blocks};
+    launch_fusion(column ? mx::quant_col_weight(args) : mx::quant_row_weight(args));
+}
+
+// FP16 [rows,k] -> INT8 q, FP16 2^e slots and (e + 133) slots.
+inline void quant_rows(std::uint32_t x, std::uint32_t q, std::uint32_t scale,
+                       std::uint32_t e8m0, std::uint32_t rows, std::uint32_t k) {
+    launch_fusion(mx::quant_rows({offset(x), offset(q), offset(scale),
+                                  offset(e8m0), rows, k}));
+}
+
+// h = silu(A Wg^T) * (A Wu^T): FP16 A and h, MXINT8 weights.
+inline void gate_up_silu_mxint8(
+    std::uint32_t a, const at::Tensor& gate, const at::Tensor& gate_scale,
+    const at::Tensor& up, const at::Tensor& up_scale, std::uint32_t out) {
+    launch_fusion(mx::gate_up_silu({offset(a),
+        mx_ddr(gate, mx::kWeight, "Wall Action MXINT8 gate weight"),
+        mx_ddr(up, mx::kWeight, "Wall Action MXINT8 up weight"),
+        mx_ddr(gate_scale, mx::kWeightScales, "Wall Action MXINT8 gate scale"),
+        mx_ddr(up_scale, mx::kWeightScales, "Wall Action MXINT8 up scale"),
+        offset(out)}));
+}
+
+// FP16 [q|k|v|gate] planes of FP16 A; q/k get QK RMSNorm + M-RoPE.
+inline void qkv_rope_mxint8(
+    std::uint32_t a, const at::Tensor& qkvg, const at::Tensor& qkvg_scale,
+    std::uint32_t planes, std::uint32_t qk_norm_w, const at::Tensor& cosine,
+    const at::Tensor& sine, std::uint32_t position, float epsilon) {
+    TORCH_CHECK(cosine.dim() == 2 && cosine.size(1) == 32 &&
+                    cosine.sizes() == sine.sizes(),
+                "Wall Action fused M-RoPE tables must match [rows,32]");
+    mx::QkvRopeArgs args{offset(a), offset(planes), offset(qk_norm_w),
+        mx_ddr(qkvg, 4 * mx::kWeight, "Wall Action MXINT8 q/k/v/gate weight"),
+        mx_ddr(qkvg_scale, 4 * mx::kWeightScales, "Wall Action MXINT8 q/k/v/gate scale"),
+        ddr(cosine, "Wall Action M-RoPE cosine"),
+        ddr(sine, "Wall Action M-RoPE sine"),
+        static_cast<std::uint32_t>(cosine.size(0)), position, epsilon};
+    launch_fusion(mx::qkv_rope(args));
+}
+
+// down_allreduce_rmsnorm (M16) with MXINT8 weights; every SPM operand and
+// output is the FP16 program's.
+inline void down_allreduce_rmsnorm_mxint8(
+    std::uint32_t a, const at::Tensor& weight, const at::Tensor& weight_scale,
+    std::uint32_t partial, std::uint32_t residual, std::uint32_t stream,
+    std::uint32_t norm_out, std::uint64_t gate_row, std::uint64_t next_row,
+    float epsilon, unsigned global_counter, std::uint64_t next2_row,
+    std::uint32_t w_out, float normalization_scale, std::uint32_t rtc_rows) {
+    mx::DownAllReduceNormArgs args{};
+    args.a = offset(a);
+    args.partial = offset(partial); args.residual = offset(residual);
+    args.stream = offset(stream); args.norm_out = offset(norm_out);
+    args.weight = mx_ddr(weight, mx::kWeight, "Wall Action MXINT8 row weight");
+    args.weight_scale = mx_ddr(weight_scale, mx::kWeightScales,
+                               "Wall Action MXINT8 row weight scale");
+    args.gate_row = gate_row; args.next_row = next_row;
+    args.epsilon = epsilon; args.global_counter = global_counter;
+    if (next2_row != 0) {
+        args.next2_row = next2_row;
+        args.w_out = offset(w_out);
+    }
+    args.normalization_scale = normalization_scale;
+    args.rtc_rows = rtc_rows;
+    launch_fusion(mx::down_allreduce_rmsnorm(args));
+}
+#else
+[[noreturn]] inline void mxint8_unavailable() {
+    TORCH_CHECK(false, "Wall Action MXINT8 requires an rpu_ops SDK with "
+                       "rpu_ops/mxint8_abi.hpp and a rebuilt RhinoForge");
+}
+inline void quant_weight(const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                         std::uint32_t, bool) { mxint8_unavailable(); }
+inline void quant_rows(std::uint32_t, std::uint32_t, std::uint32_t,
+                       std::uint32_t, std::uint32_t, std::uint32_t) { mxint8_unavailable(); }
+inline void gate_up_silu_mxint8(std::uint32_t, const at::Tensor&,
+                               const at::Tensor&, const at::Tensor&,
+                               const at::Tensor&, std::uint32_t) { mxint8_unavailable(); }
+inline void qkv_rope_mxint8(std::uint32_t, const at::Tensor&, const at::Tensor&,
+                           std::uint32_t, std::uint32_t, const at::Tensor&,
+                           const at::Tensor&, std::uint32_t,
+                           float) { mxint8_unavailable(); }
+inline void down_allreduce_rmsnorm_mxint8(
+    std::uint32_t, const at::Tensor&, const at::Tensor&, std::uint32_t,
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint64_t,
+    std::uint64_t, float, unsigned, std::uint64_t, std::uint32_t, float,
+    std::uint32_t) { mxint8_unavailable(); }
 #endif
 
 #ifndef RPU_HAS_SOURCE_ACTION

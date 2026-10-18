@@ -281,6 +281,23 @@ void Qwen3_5Model::enable_wall_action_mode(at::IntArrayRef full_layers) {
             wall_action_fusion_ = false;
         }
     }
+    wall_action_mxint8_ = !action_mx_.empty();
+    if (wall_action_mxint8_) {
+        TORCH_CHECK(qwen35_action_source::mxint8_available(),
+                    "Wall Action MXINT8 requires an rpu_ops SDK with "
+                    "rpu_ops/mxint8_abi.hpp and a rebuilt RhinoForge");
+        TORCH_CHECK(wall_action_fusion_,
+                    "Wall Action MXINT8 runs only inside the fused Action "
+                    "programs; keep RPU_QWEN35_ACTION_FUSION enabled and "
+                    "install packed q/k/v/gate weights");
+        for (int64_t i = 0; i < num_layers(); ++i) {
+            const auto& mx = action_mx_[i];
+            TORCH_CHECK(!wall_action_full_mask_[i] ||
+                            (mx.o.defined() && mx.qkvg.defined()),
+                        "Wall Action MXINT8 full-attention layer ", i,
+                        " lacks o or q/k/v/gate weights");
+        }
+    }
     action_residual_eps_ = eps_ / 16.0;
     action_prefix_lens_.assign(num_layers(), 0);
     action_step_active_ = false;
@@ -306,6 +323,8 @@ void Qwen3_5Model::set_action_io_weights(
         }
         TORCH_CHECK(action_dim == 26 && action_dim_pad == 64 && (action_len == 16 || action_len == 32),
                     "Wall FP16 action I/O requires dim=26, packed dim=64, horizon=16 or 32");
+        TORCH_CHECK(!wall_action_mxint8_ || action_len == 16,
+                    "Wall Action MXINT8 programs require horizon 16 (M16)");
     }
     TORCH_CHECK(get_last_resolved_chunk_size() == 0,
                 "Qwen3.5 action I/O weights must be set before the first forward");
@@ -1257,6 +1276,11 @@ void Qwen3_5Model::emit_wall_fused_down(
     int layer_idx, int kind, uint32_t input, const at::Tensor& weight,
     uint32_t partial, uint32_t residual, uint32_t stream, uint32_t norm_out,
     int64_t gate_row, int64_t next_row, int64_t next2_row, uint32_t w_out) {
+    if (wall_action_mxint8_) {
+        emit_wall_mxint8_down(layer_idx, kind, input, partial, residual, stream,
+                              norm_out, gate_row, next_row, next2_row, w_out);
+        return;
+    }
     // RTC: pass the clean rows; the program reads rows [delay, horizon) from
     // the step-condition entry of each pair (the unfused chain's splice).
     const bool rtc = wall_action_rtc_delay_ > 0;
@@ -1271,12 +1295,39 @@ void Qwen3_5Model::emit_wall_fused_down(
         rtc ? static_cast<std::uint32_t>(wall_action_rtc_delay_) : 0);
 }
 
+// MXINT8 o-proj (kind 0) or MLP down (kind 1): the FP16 program's input and
+// outputs with MXINT8 weights.
+void Qwen3_5Model::emit_wall_mxint8_down(
+    int layer_idx, int kind, uint32_t input, uint32_t partial,
+    uint32_t residual, uint32_t stream, uint32_t norm_out, int64_t gate_row,
+    int64_t next_row, int64_t next2_row, uint32_t w_out) {
+    const auto& mx = action_mx_[layer_idx];
+    const bool o = kind == 0;
+    const bool rtc = wall_action_rtc_delay_ > 0;
+    qwen35_action_source::down_allreduce_rmsnorm_mxint8(
+        input, o ? mx.o : mx.down, o ? mx.o_scale : mx.down_scale,
+        partial, residual, stream, norm_out,
+        action_mod_row_ddr(gate_row, rtc), action_mod_row_ddr(next_row, rtc),
+        static_cast<float>(action_residual_eps_),
+        action_fusion_counter(layer_idx, kind),
+        next2_row >= 0 ? action_mod_row_ddr(next2_row, rtc) : 0, w_out,
+        static_cast<float>(action_residual_scale_ / 4.0),
+        rtc ? static_cast<std::uint32_t>(wall_action_rtc_delay_) : 0);
+}
+
 // gate/up + SiLU-mul, then down + TP8 reduce + residual gate (row 2L+1) fused
 // with whatever normalization the next consumer needs.
 void Qwen3_5Model::emit_wall_fused_mlp(int layer_idx) {
     const auto& lw = layer_weights_[layer_idx];
-    qwen35_action_source::gate_up_silu(
-        addr(0, "residual1"), lw.gate_w, lw.up_w, addr(0, "gate"), static_cast<std::uint32_t>(action_len_));
+    if (wall_action_mxint8_) {
+        const auto& mx = action_mx_[layer_idx];
+        qwen35_action_source::gate_up_silu_mxint8(
+            addr(0, "residual1"), mx.gate, mx.gate_scale, mx.up, mx.up_scale,
+            addr(0, "gate"));
+    } else {
+        qwen35_action_source::gate_up_silu(
+            addr(0, "residual1"), lw.gate_w, lw.up_w, addr(0, "gate"), static_cast<std::uint32_t>(action_len_));
+    }
     const int next = layer_idx + 1;
     const int64_t gate_row = 2 * layer_idx + 1;
     if (next == num_layers()) {
@@ -1619,11 +1670,20 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
                         && use_prefill_rope,
                     "Wall Action fusion requires the complete action chunk, QK norm "
                     "and prefill M-RoPE tables");
-        qwen35_action_source::qkv_rope(
-            addr(0, "input_norm"), action_qkvg_w_[layer_idx], addr(0, "qkvg"),
-            layer_addr(layer_idx, 0, "qk_norm_w"), rope_cos, rope_sin,
-            static_cast<std::uint32_t>(cos_sin_start),
-            static_cast<float>(eps_), static_cast<std::uint32_t>(action_len_));
+        if (wall_action_mxint8_) {
+            // The FP16 program's input_norm operand with MXINT8 weights.
+            const auto& mx = action_mx_[layer_idx];
+            qwen35_action_source::qkv_rope_mxint8(
+                addr(0, "input_norm"), mx.qkvg, mx.qkvg_scale, addr(0, "qkvg"),
+                layer_addr(layer_idx, 0, "qk_norm_w"), rope_cos, rope_sin,
+                static_cast<std::uint32_t>(cos_sin_start), static_cast<float>(eps_));
+        } else {
+            qwen35_action_source::qkv_rope(
+                addr(0, "input_norm"), action_qkvg_w_[layer_idx], addr(0, "qkvg"),
+                layer_addr(layer_idx, 0, "qk_norm_w"), rope_cos, rope_sin,
+                static_cast<std::uint32_t>(cos_sin_start),
+                static_cast<float>(eps_), static_cast<std::uint32_t>(action_len_));
+        }
     } else if (has_qk_norm_) {
         int64_t local_kv_heads = nkv / tp;
         // Q: norm + partial RoPE stay in-place because the partial kernels write
@@ -3094,6 +3154,9 @@ int64_t Qwen3_5Model::subclass_layout_hash() const {
     // The fused Action programs use a packed q/k/v/gate plane block, packed
     // QK norm weights and an X scratch buffer.
     if (wall_action_fusion_) hash = detail::layout_mix(hash, 0x41465553);
+    // MXINT8 swaps the GEMM weights for INT8 tiles plus E8M0 scale bytes
+    // (the activations stay FP16 in W8A16).
+    if (wall_action_mxint8_) hash = detail::layout_mix(hash, 0x4d584638);
     if (wall_action_mode_ && action_residual_scale_ != 4.0)
         hash = detail::layout_mix(hash, static_cast<int64_t>(action_residual_scale_));
     // Diagnostics add fixed-target DMAs to the Graph. Toggling the global
@@ -3416,6 +3479,67 @@ void Qwen3_5Model::set_action_fusion_weights(at::TensorList qkvg_list) {
     invalidate_model_state();
 }
 
+std::vector<at::Tensor> Qwen3_5Model::quantize_action_mxint8_weights() {
+    TORCH_CHECK(num_layers() > 0 && !layer_weights_.empty(),
+                "Qwen3.5 Action MXINT8 quantization requires set_weights first");
+    TORCH_CHECK(!wall_action_mode_ && action_mx_.empty(),
+                "Qwen3.5 Action MXINT8 quantization must run once, before "
+                "enable_wall_action_mode");
+    TORCH_CHECK(qwen35_action_source::mxint8_available(),
+                "Wall Action MXINT8 requires an rpu_ops SDK with "
+                "rpu_ops/mxint8_abi.hpp and a rebuilt RhinoForge");
+    // The MXINT8 programs are fixed to the Wall Action TP8 geometry.
+    TORCH_CHECK(hidden_size() == 1024 && intermediate_size() == 2048 &&
+                    num_q_heads() * head_dim() == 2048,
+                "Qwen3.5 Action MXINT8 requires hidden 1024, intermediate 2048 "
+                "and 2048 attention columns");
+    TORCH_CHECK(static_cast<int64_t>(action_qkvg_w_.size()) == num_layers(),
+                "Qwen3.5 Action MXINT8 requires packed q/k/v/gate weights "
+                "(qwen3_5_set_action_fusion_weights) first");
+    constexpr int64_t kWeight = 1024 * 2048, kScale = kWeight / 32;
+    // 256-byte aligned uint8 DDR storage on the weights' device.
+    auto bytes = [](const at::Tensor& like, int64_t count) {
+        auto storage = at::empty({count + 256}, like.options().dtype(at::kByte));
+        const uint64_t address = RpuGetDevAddr(storage.data_ptr());
+        return storage.narrow(0, static_cast<int64_t>((256 - (address & 255)) & 255), count);
+    };
+    std::vector<ActionMxint8Weights> weights(num_layers());
+    std::vector<at::Tensor> out;
+    for (int64_t i = 0; i < num_layers(); ++i) {
+        const auto& lw = layer_weights_[i];
+        auto& w = weights[i];
+        w.gate = bytes(lw.gate_w, kWeight); w.gate_scale = bytes(lw.gate_w, kScale);
+        w.up = bytes(lw.up_w, kWeight); w.up_scale = bytes(lw.up_w, kScale);
+        w.down = bytes(lw.down_w, kWeight); w.down_scale = bytes(lw.down_w, kScale);
+        qwen35_action_source::quant_weight(lw.gate_w, w.gate, w.gate_scale, 16, true);
+        qwen35_action_source::quant_weight(lw.up_w, w.up, w.up_scale, 16, true);
+        qwen35_action_source::quant_weight(lw.down_w, w.down, w.down_scale, 32, false);
+        // Attention weights only on the six certified full-attention layers;
+        // identity layers carry zero-filled shell weights.
+        const auto& qkvg = action_qkvg_w_[i];
+        const bool full = std::find(std::begin(kWallActionFullLayers),
+                                    std::end(kWallActionFullLayers), i)
+            != std::end(kWallActionFullLayers);
+        if (full) {
+            TORCH_CHECK(qkvg.defined() && qkvg.numel() > 0,
+                        "Qwen3.5 Action MXINT8 full-attention layer ", i,
+                        " lacks packed q/k/v/gate weights");
+            // The four packed planes are consecutive column weights.
+            w.qkvg = bytes(qkvg, 4 * kWeight); w.qkvg_scale = bytes(qkvg, 4 * kScale);
+            w.o = bytes(lw.o_w, kWeight); w.o_scale = bytes(lw.o_w, kScale);
+            qwen35_action_source::quant_weight(qkvg, w.qkvg, w.qkvg_scale, 64, true);
+            qwen35_action_source::quant_weight(lw.o_w, w.o, w.o_scale, 32, false);
+        }
+        const auto none = at::empty({0}, lw.gate_w.options().dtype(at::kByte));
+        for (const auto* t : {&w.gate, &w.gate_scale, &w.up, &w.up_scale, &w.down,
+                              &w.down_scale, &w.o, &w.o_scale, &w.qkvg, &w.qkvg_scale})
+            out.push_back(t->defined() ? *t : none);
+    }
+    action_mx_ = std::move(weights);
+    invalidate_model_state();
+    return out;
+}
+
 uint32_t Qwen3_5Model::action_plane_addr(const char* name) {
     if (!wall_action_fusion_) return addr(0, name);
     // [q|k|v|gate] planes of [action_len, 256] FP16 in one block.
@@ -3726,6 +3850,8 @@ void Qwen3_5Model::set_weights(
     wall_action_full_mask_.clear();
     wall_action_fusion_ = false;
     action_qkvg_w_.clear();
+    wall_action_mxint8_ = false;
+    action_mx_.clear();
     action_mod_fixed_ = {};
     action_mod_source_ = {};
     action_mod_copied_version_ = {};
@@ -3966,6 +4092,11 @@ void rpu_qwen3_5_set_action_fusion_weights(
     int64_t handle, at::TensorList qkvg_list) {
     Qwen3_5Registry::get(handle, "rpu_qwen3_5_set_action_fusion_weights")
         ->set_action_fusion_weights(qkvg_list);
+}
+
+std::vector<at::Tensor> rpu_qwen3_5_quantize_action_mxint8_weights(int64_t handle) {
+    return Qwen3_5Registry::get(handle, "rpu_qwen3_5_quantize_action_mxint8_weights")
+        ->quantize_action_mxint8_weights();
 }
 
 void rpu_qwen3_5_set_prefill_rope(int64_t handle, const at::Tensor& cos, const at::Tensor& sin) {

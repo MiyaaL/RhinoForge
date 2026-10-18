@@ -35,6 +35,8 @@ WALL_LANG_FUSION="${RPU_QWEN35_LANG_FUSION:-$RPU_SOURCE_OPS}"
 WALL_ACTION_FUSION="${RPU_QWEN35_ACTION_FUSION:-$RPU_SOURCE_OPS}"
 WALL_VISION_FUSION="${RPU_QWEN35_VISION_FUSION:-$RPU_SOURCE_OPS}"
 WALL_DEFERRED_GRAPHS="${RPU_WALL_QWEN35_DEFERRED_GRAPHS:-0}"
+WALL_ACTION_PRECISION="${RPU_WALL_QWEN35_ACTION_PRECISION:-fp16}"
+WALL_ACTION_MXINT8_VERIFY="${RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY:-0}"
 # Empty keeps the runtime's own budget (one packed signature). A profile whose
 # Vision Graph carries the packed embedding needs one entry per prefix bucket.
 VISION_GRAPH_MAX_ENTRIES="${QWEN3_5_VISION_GRAPH_MAX_ENTRIES:-}"
@@ -133,6 +135,10 @@ Environment overrides:
                         1=fused Vision programs),
   RPU_WALL_QWEN35_DEFERRED_GRAPHS (default 0; 1 overlaps the next stage's host
                         preparation with the running Graph),
+  RPU_WALL_QWEN35_ACTION_PRECISION (fp16 default; mxint8 = MXINT8 W8A16 Action
+                        GEMMs quantized on the device at startup, needs Action
+                        fusion), RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY (0 default;
+                        1 checks the device-quantized weights against the CPU),
   QWEN3_5_VISION_GRAPH_MAX_ENTRIES (default: the runtime's own budget; raise it
                         when one Vision signature per prefix bucket is retained),
   RPU_OPS_ROOT (default: ../rpu_ops beside this script),
@@ -443,6 +449,17 @@ case "$WALL_DEFERRED_GRAPHS" in
     0|1) ;;
     *) fatal "RPU_WALL_QWEN35_DEFERRED_GRAPHS accepts only 0 or 1" ;;
 esac
+case "$WALL_ACTION_PRECISION" in
+    fp16) ;;
+    mxint8)
+        [[ "$WALL_ACTION_FUSION" == 1 ]] \
+            || fatal "RPU_WALL_QWEN35_ACTION_PRECISION=mxint8 requires RPU_QWEN35_ACTION_FUSION=1" ;;
+    *) fatal "RPU_WALL_QWEN35_ACTION_PRECISION accepts only fp16 or mxint8" ;;
+esac
+case "$WALL_ACTION_MXINT8_VERIFY" in
+    0|1) ;;
+    *) fatal "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY accepts only 0 or 1" ;;
+esac
 if [[ "$WALL_DEFERRED_GRAPHS" == 1 && "$WALL_QWEN35_OPT" != 1 ]]; then
     fatal "RPU_WALL_QWEN35_DEFERRED_GRAPHS=1 requires WALL_QWEN35_OPT=1"
 fi
@@ -632,6 +649,7 @@ printf '  %-22s %s\n' 'prefill conv/GDR:' "$WALL_LANG_FUSION"
 printf '  %-22s %s\n' 'Action fusion:' "$WALL_ACTION_FUSION"
 printf '  %-22s %s\n' 'Vision fusion:' "$WALL_VISION_FUSION"
 printf '  %-22s %s\n' 'Deferred Graphs:' "$WALL_DEFERRED_GRAPHS"
+printf '  %-22s %s\n' 'Action precision:' "$WALL_ACTION_PRECISION"
 printf '  %-22s %s\n' 'Vision cache entries:' "${VISION_GRAPH_MAX_ENTRIES:-runtime default}"
 printf '  %-22s %s\n' 'mode:' "$([[ $check_only == 1 ]] && printf check || printf controlled-RPU-evaluation)"
 printf '  %-22s %s\n' 'output:' "$([[ $check_only == 1 ]] && printf none || printf '%s' "$OUTPUT_DIR")"
@@ -647,6 +665,8 @@ ENV_ARGS=(
     "RPU_QWEN35_ACTION_FUSION=$WALL_ACTION_FUSION"
     "RPU_QWEN35_VISION_FUSION=$WALL_VISION_FUSION"
     "RPU_WALL_QWEN35_DEFERRED_GRAPHS=$WALL_DEFERRED_GRAPHS"
+    "RPU_WALL_QWEN35_ACTION_PRECISION=$WALL_ACTION_PRECISION"
+    "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY=$WALL_ACTION_MXINT8_VERIFY"
     "RHINO_LAUNCH_LIB_DIR=$RHINO_LAUNCH_LIB_DIR"
     "LKN_RPU_FREQ_MHZ=$LKN_RPU_FREQ_MHZ"
     "RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN=1"

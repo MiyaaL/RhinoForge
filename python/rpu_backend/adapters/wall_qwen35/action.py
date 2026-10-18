@@ -27,6 +27,7 @@ import math
 import os
 import re
 import threading
+import time
 import types
 from dataclasses import dataclass
 from numbers import Integral
@@ -722,8 +723,15 @@ def patch_wall_qwen35_action_for_rpu(
     one_graph: bool = True,
     rtc_enabled: bool = False,
     num_flow_steps: int | None = None,
+    action_precision: str = "fp16",
 ) -> WallQwen35ActionModule:
-    """Install the exact decoder shell and select native Wall action mode."""
+    """Install the exact decoder shell and select native Wall action mode.
+
+    ``action_precision="mxint8"`` runs the Action GEMMs as MXINT8 W8A16 (FP16
+    activations, MXINT8 weights) inside the fused programs; the device quantizes
+    the installed FP16 weights
+    (rpu_backend.adapters.wall_qwen35.mxint8).
+    """
 
     if not isinstance(expert, WallQwen35ActionModule):
         raise TypeError("Wall action patch requires WallQwen35ActionModule")
@@ -743,6 +751,10 @@ def patch_wall_qwen35_action_for_rpu(
         if not one_graph:
             raise ValueError("RTC requires one_graph=True")
         require_wall_rtc_runtime(expert.action_horizon)
+    if action_precision not in ("fp16", "mxint8"):
+        raise ValueError("action_precision must be 'fp16' or 'mxint8'")
+    if action_precision == "mxint8":
+        _require_wall_mxint8_runtime(expert, one_graph)
     source_action_prefix = _source_action_prefix_selected()
     if getattr(expert, "_wall_qwen35_action_ready", False):
         state = getattr(expert, "_rpu_qwen3_5", None)
@@ -753,6 +765,8 @@ def patch_wall_qwen35_action_for_rpu(
                 raise RuntimeError("RTC cannot change after installation")
             if getattr(state, "action_num_flow_steps", ACTION_NUM_STEPS) != num_flow_steps:
                 raise RuntimeError("Action flow step count cannot change after installation")
+            if getattr(state, "action_precision", "fp16") != action_precision:
+                raise RuntimeError("Action precision cannot change after installation")
             return expert
         raise RuntimeError("Wall action ready marker has incomplete runtime state")
     if getattr(expert, "_wall_qwen35_install_started", False):
@@ -781,6 +795,13 @@ def patch_wall_qwen35_action_for_rpu(
             expert, "_rpu_qwen3_5_text_install_started", False
         ):
             raise RuntimeError("Wall action shell already has a Qwen3.5 runtime")
+        verify_sources = None
+        if action_precision == "mxint8":
+            from rpu_backend.adapters.wall_qwen35 import mxint8 as action_mxint8
+
+            if action_mxint8.verify_requested():
+                # Logical FP16 operands, captured before the install swizzles them.
+                verify_sources = action_mxint8.sources_from_expert(expert)
         expert._wall_qwen35_install_started = True
         from rpu_backend.adapters.qwen3_5.text import install_qwen3_5_text_for_rpu
         from rpu_backend.api.qwen3_5_cache import Qwen3_5Cache
@@ -793,6 +814,15 @@ def patch_wall_qwen35_action_for_rpu(
         )
         # All cold native controls precede the first forward/capture.
         torch.ops.rpu.qwen3_5_set_linear_acc32(handle, True)
+        mxint8_weights = None
+        mxint8_quantize_ms = None
+        if action_precision == "mxint8":
+            # The FP16 weights are in DDR now: quantize them on the device.
+            started = time.perf_counter()
+            mxint8_weights = torch.ops.rpu.qwen3_5_quantize_action_mxint8_weights(handle)
+            mxint8_quantize_ms = (time.perf_counter() - started) * 1e3
+            if verify_sources is not None:
+                action_mxint8.verify_device_weights(verify_sources, mxint8_weights)
         torch.ops.rpu.qwen3_5_enable_wall_action_mode(handle, list(_FULL_LAYERS))
         torch.ops.rpu.qwen3_5_set_fast_replay(handle, True)
 
@@ -804,6 +834,9 @@ def patch_wall_qwen35_action_for_rpu(
         state.action_one_graph = one_graph
         state.action_num_flow_steps = num_flow_steps
         state.action_rtc_enabled = rtc_enabled
+        state.action_precision = action_precision
+        state.action_mxint8_weights = mxint8_weights
+        state.action_mxint8_quantize_ms = mxint8_quantize_ms
         state.action_prefix_source = source_action_prefix
         from rpu_backend.runtime.weights import tp_col_swizzle_mc_weight
 
@@ -1159,6 +1192,31 @@ def require_wall_fp16_loop_runtime(
                 f"Wall FP16 loop requires cold {name} in [{minimum},{maximum}]; "
                 "use run_wall_qwen35_openloop.sh or set it before starting Python"
             )
+
+
+def _require_wall_mxint8_runtime(expert, one_graph: bool) -> None:
+    """Reject MXINT8 Action before any weight transformation."""
+    from rpu_backend.adapters.wall_qwen35.mxint8 import SUPPORTED_PROFILES
+
+    if expert.profile.name not in SUPPORTED_PROFILES or expert.action_horizon != 16:
+        raise ValueError(f"MXINT8 Action supports only {SUPPORTED_PROFILES} (H16)")
+    if not one_graph:
+        raise ValueError("MXINT8 Action requires the optimized one-Graph Action")
+    import rpu_backend
+
+    native = getattr(rpu_backend, "_cpp_ext", None)
+    available = getattr(native, "_source_action_mxint8_available", None)
+    fused = getattr(native, "_source_action_fusion_enabled", None)
+    if not callable(available) or not available():
+        raise RuntimeError(
+            "MXINT8 Action requires rpu_ops with the MXINT8 programs and a "
+            "RhinoForge extension rebuilt against it")
+    if not callable(fused) or not fused():
+        raise RuntimeError(
+            "MXINT8 Action runs inside the fused Action programs; select Action "
+            "source operators and keep RPU_QWEN35_ACTION_FUSION enabled")
+    if not hasattr(torch.ops.rpu, "qwen3_5_quantize_action_mxint8_weights"):
+        raise RuntimeError("the loaded extension lacks qwen3_5_quantize_action_mxint8_weights")
 
 
 def require_wall_rtc_runtime(action_horizon: int | None = None) -> None:

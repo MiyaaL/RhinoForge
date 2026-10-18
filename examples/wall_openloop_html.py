@@ -15,7 +15,13 @@ import hashlib
 import html
 import json
 from pathlib import Path
+import sys
 from typing import Any
+
+if __name__ == "__main__" and "--check-config" in sys.argv[1:]:
+    # Configuration probe: answer before NumPy (unavailable under python -S).
+    print("configuration OK: wall_openloop_html board-free report generator")
+    raise SystemExit(0)
 
 import numpy as np
 

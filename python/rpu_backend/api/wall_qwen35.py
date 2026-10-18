@@ -130,8 +130,15 @@ class WallQwen35Policy:
         allow_numeric_blocked_vision: bool = False,
         rtc_enabled: bool = False,
         num_flow_steps: int | None = None,
+        action_precision: str | None = None,
     ) -> "WallQwen35Policy":
-        """Validate and bind an admitted checkpoint without loading weights."""
+        """Validate and bind an admitted checkpoint without loading weights.
+
+        ``action_precision`` (default: ``RPU_WALL_QWEN35_ACTION_PRECISION`` or
+        ``"fp16"``) selects ``"mxint8"`` W8A16 Action GEMMs (FP16 activations,
+        MXINT8 weights); the device quantizes the installed FP16 weights during
+        ``to('rpu')``.
+        """
         if not isinstance(dataset_key, str) or dataset_key not in _DATASET_KEYS:
             raise ValueError(
                 "WallQwen35Policy initial profile requires dataset_key='x2_normal'"
@@ -178,6 +185,11 @@ class WallQwen35Policy:
         profile = preflight_wall_qwen35_checkpoint(checkpoint_path)
         if getattr(profile, "profile", None) is not None and profile.profile.action_horizon == 16 and not opt:
             raise ValueError("Wall horizon 16 requires WALL_QWEN35_OPT=1")
+        from rpu_backend.adapters.wall_qwen35 import mxint8 as action_mxint8
+        action_precision = action_mxint8.resolve_precision(action_precision)
+        if (action_precision == "mxint8" and getattr(getattr(profile, "profile", None), "name", "")
+                not in action_mxint8.SUPPORTED_PROFILES):
+            raise ValueError(f"MXINT8 Action supports only {action_mxint8.SUPPORTED_PROFILES}")
         instance = cls.__new__(cls)
         instance._checkpoint = checkpoint_path
         instance._profile = profile
@@ -188,6 +200,7 @@ class WallQwen35Policy:
         instance._allow_numeric_blocked_vision = allow_numeric_blocked_vision
         instance._wall_qwen35_opt = opt
         instance._rtc_enabled = rtc_enabled
+        instance._action_precision = action_precision
         instance._num_flow_steps = (num_flow_steps if num_flow_steps is not None
                                    else getattr(getattr(profile, "profile", None), "default_num_flow_steps", 10))
         instance._runtime = None
@@ -255,6 +268,8 @@ class WallQwen35Policy:
             from rpu_backend.adapters.wall_qwen35.action import require_wall_rtc_runtime
             require_wall_rtc_runtime(self.action_horizon)
             rtc_options["rtc_enabled"] = True
+        if getattr(self, "_action_precision", "fp16") == "mxint8":
+            rtc_options["action_precision"] = "mxint8"
         self._install_started = True
         from rpu_backend.adapters.wall_qwen35.runtime import WallQwen35Runtime
 

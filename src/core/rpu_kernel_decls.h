@@ -1257,6 +1257,7 @@ void rpu_qwen3_5_set_source_lang_weights(
     at::TensorList source_gateup_list);
 void rpu_qwen3_5_set_action_fusion_weights(
     int64_t handle, at::TensorList qkvg_list);
+std::vector<at::Tensor> rpu_qwen3_5_quantize_action_mxint8_weights(int64_t handle);
 void rpu_qwen3_5_set_prefill_rope(int64_t handle, const at::Tensor& cos, const at::Tensor& sin);
 void rpu_qwen3_5_set_wall_action_prefix_bucket(
     int64_t handle, int64_t prefix_len, int64_t bucket_len);

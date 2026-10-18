@@ -81,6 +81,14 @@ public:
     // layer's q_w, k_w, v_w and attn_gate_w view (set_weights), in that order.
     void set_action_fusion_weights(at::TensorList qkvg_list);
 
+    // MXINT8 W8A16 Wall Action: quantize the installed FP16 Action GEMM weights
+    // on the device (rpu_ops kernels/quant) into the fused MXINT8 programs'
+    // INT8 tiles and E8M0 scales, and select MXINT8 at enable_wall_action_mode.
+    // Call after set_weights and set_action_fusion_weights. Returns, per layer,
+    // gate, gate scale, up, up scale, down, down scale, o, o scale, q|k|v|gate
+    // and its scale (o/qkvg empty on identity layers) for verification.
+    std::vector<at::Tensor> quantize_action_mxint8_weights();
+
     // Per-forward entry. gdn_states / conv_states are parallel-indexed (full
     // slots empty). Stashed for the GDN seam, then run_all_layers.
     at::Tensor forward(
@@ -224,6 +232,11 @@ private:
         int64_t gate_row, int64_t next_row, int64_t next2_row = -1,
         uint32_t w_out = 0);
     void emit_wall_fused_mlp(int layer_idx);
+    void emit_wall_mxint8_down(
+        int layer_idx, int kind, uint32_t input, uint32_t partial,
+        uint32_t residual, uint32_t stream, uint32_t norm_out,
+        int64_t gate_row, int64_t next_row, int64_t next2_row,
+        uint32_t w_out);
 
 public:
     // Unified Gated-DeltaNet token mixer. Shared setup/proj/tail with an if(decode) split
@@ -312,6 +325,14 @@ private:
     at::Tensor                 wall_action_rtc_zero_;
     uint64_t                   wall_action_rtc_prefix_live_base_ = 0;
     std::vector<at::Tensor>    action_qkvg_w_;
+    // MXINT8 W8A16 Action (process-cold, selected by quantized weights;
+    // requires the fused programs and H16).
+    struct ActionMxint8Weights {
+        at::Tensor gate, gate_scale, up, up_scale, down, down_scale;
+        at::Tensor o, o_scale, qkvg, qkvg_scale;
+    };
+    std::vector<ActionMxint8Weights> action_mx_;
+    bool                       wall_action_mxint8_ = false;
     // Model-owned 256-byte aligned copies of the modulation table, one per
     // layout ([0] step rows, [1] RTC clean/step pairs) so D0 and RTC Graphs
     // keep their own baked row addresses. Fused programs bake them at BUILD;

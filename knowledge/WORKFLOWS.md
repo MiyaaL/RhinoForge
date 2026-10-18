@@ -130,6 +130,16 @@ process with the same inputs and noise, and require bit-identical actions plus
 one BUILD followed by stable REPLAY. Source Vision likewise runs its fused
 programs by default; compare against `RPU_QWEN35_VISION_FUSION=0` the same way
 (and inspect the Vision replay trace for the kernel census).
+MXINT8 Action (`RPU_WALL_QWEN35_ACTION_PRECISION=mxint8`, launcher `--prec
+mxint8`) is a precision change, not a fusion: first run the rpu_ops board
+checks (`mxint8_quant_bench`: every quantizer, the install-time weight
+quantizers included, equals the CPU reference bit for bit;
+`mxint8_fusion_bench`: every MXINT8 program equals its FP16 fused program on the
+dequantized operands bit for bit), then install once with
+`RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY=1`, compare against the FP16 arm in
+fresh processes with the same inputs and noise (action error budget, not bit
+identity), check one BUILD followed by stable REPLAY, and leave the CPU FP32
+anchor for final acceptance.
 The prototype `RPU_WALL_QWEN35_DEFERRED_GRAPHS=1` overlaps Prefill and Action
 host preparation with the previous Graph. Validate it in fresh processes against
 `0` with the same inputs and noise: require byte-identical predictions, one BUILD

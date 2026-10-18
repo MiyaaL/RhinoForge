@@ -83,7 +83,8 @@ def _reachable_names() -> set[str]:
         )
     )
     autotile = _autotile_names()
-    if (len(preloaded), len(ids), len(autotile)) != (156, 159, 42):
+    # 157 preloaded since llama_gather_embedding left the lazy set (a833cfa).
+    if (len(preloaded), len(ids), len(autotile)) != (157, 159, 42):
         raise RuntimeError("v1.0.0 fixed kernel inventory changed; review it")
     if ids - preloaded != autotile:
         raise RuntimeError("KernelId/autotile inventory drifted")

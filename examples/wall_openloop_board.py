@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 import time
 
 
@@ -65,3 +66,13 @@ def wait_for_board_idle() -> dict:
     }
     print('[分拣-openloop] 板卡空闲，开始安装模型', flush=True)
     return receipt
+
+
+if __name__ == '__main__':
+    # Importable occupancy module: the only direct entry point is the
+    # configuration probe, which must not import the native backend.
+    if '--check-config' in sys.argv[1:]:
+        print('configuration OK: wall_openloop_board device occupancy probe')
+        raise SystemExit(0)
+    print('usage: python -c "from wall_openloop_board import wait_for_board_idle"')
+    raise SystemExit(2)

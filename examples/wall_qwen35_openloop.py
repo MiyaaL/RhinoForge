@@ -2352,6 +2352,7 @@ def main() -> int:
         "graph_plan": [1, 1, 1] if opt else [3, 3, args.inference_steps],
         "action_execution": {
             "mode": action_mode,
+            "precision": os.environ.get("RPU_WALL_QWEN35_ACTION_PRECISION") or "fp16",
             "steps_per_graph": args.inference_steps if opt else 1,
             "require_single_segment": True,
             "time_ada_precompute": "cpu_fp32_then_fp16",
@@ -2447,8 +2448,14 @@ def main() -> int:
         _finalize_hw_perf_metadata(hw_perf_meta)
         raise
     install_seconds = time.perf_counter() - install_started
+    # MXINT8 Action: on-device weight quantization inside the install.
+    action_state = getattr(getattr(getattr(policy, "_runtime", None), "action_expert", None),
+                           "_rpu_qwen3_5", None)
+    mxint8_quantize_ms = getattr(action_state, "action_mxint8_quantize_ms", None)
     print(
-        f"[wall-qwen35-openloop] RPU install complete in {install_seconds:.3f}s",
+        f"[wall-qwen35-openloop] RPU install complete in {install_seconds:.3f}s"
+        + (f" (MXINT8 weight quantization {mxint8_quantize_ms:.1f} ms)"
+           if mxint8_quantize_ms is not None else ""),
         flush=True,
     )
 
@@ -2657,6 +2664,7 @@ def main() -> int:
         **common_meta,
         "status": "complete",
         "install_seconds": install_seconds,
+        "action_mxint8_quantize_ms": mxint8_quantize_ms,
         "evaluated_steps": int(len(prediction_concat)),
         "metrics": overall_metrics,
         "abs14_l1_overall": overall_metrics["abs14_l1"],

@@ -27,6 +27,20 @@ SHUNFENG_RPU_ENV=(
     "QWEN3_5_VISION_GRAPH_MAX_ENTRIES=8"
 )
 
+# --prec fp16|mxint8. mxint8 selects MXINT8 W8A16 for every module that has an
+# accuracy-checked MXINT8 path; today that is the Action expert's GEMMs, whose
+# weights the device quantizes at startup from the loaded FP16 weights.
+# Set SHUNFENG_PRECISION_ENV (environment) and SHUNFENG_PRECISION_ARGS (server
+# options) for one --prec value.
+shunfeng_precision() {
+    case "$1" in
+        fp16|mxint8)
+            SHUNFENG_PRECISION_ENV=("RPU_WALL_QWEN35_ACTION_PRECISION=$1")
+            SHUNFENG_PRECISION_ARGS=(--action-precision "$1") ;;
+        *) echo "--prec must be fp16 or mxint8, got: ${1:-<empty>}" >&2; return 2 ;;
+    esac
+}
+
 # Print the installed rpu_ops SDK prefix for the given Python interpreter.
 shunfeng_rpu_ops_prefix() {
     "$1" -m rpu_ops --prefix \

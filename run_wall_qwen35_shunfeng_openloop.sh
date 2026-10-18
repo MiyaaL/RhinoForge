@@ -25,6 +25,23 @@ export RPU_OPS_LIBRARY="$RPU_OPS_PREFIX/lib/librpu_ops.so"
 export RPU_KERNEL_LIB_PATH="$RPU_OPS_PREFIX/lib/rhinoOpLib_rhinoforge_v1.0.0.ref"
 export RHINO_LAUNCH_LIB_DIR="$RPU_OPS_PREFIX/lib"
 
+# --prec fp16|mxint8 (the server's option, from the shared profile); every
+# other argument goes to run_wall_qwen35_openloop.sh.
+PRECISION="${PREC:-fp16}"
+FORWARD=()
+while (($#)); do
+    case "$1" in
+        --prec)
+            [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16 or mxint8' >&2; exit 2; }
+            PRECISION="$2"; shift 2 ;;
+        --prec=*) PRECISION="${1#--prec=}"; shift ;;
+        *) FORWARD+=("$1"); shift ;;
+    esac
+done
+set -- "${FORWARD[@]}"
+shunfeng_precision "$PRECISION" || exit 2
+export "${SHUNFENG_PRECISION_ENV[@]}"
+
 export DATASET_DIR="${DATASET_DIR:-/mnt/nvme/miyaa/work/dataset/20260924-night-desktop_sf_fuzhou_sort_pkg_v3-_c2_empty_desktop@MASTER_SLAVE_MODE@2026_09_24_22_42_56}"
 export NOISE_SEED="${NOISE_SEED:-10236}"
 export OUTPUT_DIR="${OUTPUT_DIR:-/mnt/nvme/miyaa/work/prof/wall_qwen35_shunfeng_openloop_$(date +%Y%m%d_%H%M%S)_$$}"
@@ -36,6 +53,7 @@ for argument in "$@"; do
             printf '%s\n' '冻结 metadata 来自 openloop_meta.json；输出 run.log、report.json、meta.json 和预测/GT。'
             printf '%s\n' '运行配置与 start_server_shunfeng.sh 共用 scripts/shunfeng_profile.sh（checkpoint、步数、RPU 开关、rpu_ops 库），'
             printf '%s\n' '但 open-loop 不含 RTC、使用 episode 自带任务文本。沿用下列基础选项；--check/--dry-run 仅做板外输入检查。'
+            printf '%s\n' '  --prec fp16|mxint8       精度（默认 fp16）；mxint8 = 所有已有 MXINT8 实现的模块（当前为 Action GEMM）'
             printf '%s\n' 'Profiling 默认关闭，指定目录才开启对应的 profile（会拉长时延，最终时延请不带 profiling 重跑）：'
             printf '%s\n' '  --torch-profile-dir DIR  每个请求一个 Torch trace'
             printf '%s\n' '  --hw-perf-dir DIR        r4 硬件 kernel/DMA Chrome trace'

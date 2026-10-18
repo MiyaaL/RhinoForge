@@ -414,6 +414,7 @@ def load_cpp_extension(
                 "_source_action_enabled",
                 "_source_action_fusion_enabled",
                 "_source_action_fusion_rtc_available",
+                "_source_action_mxint8_available",
                 "_source_action_rows_available",
                 "_source_action_normalization_scale_available",
                 "_source_action_prefix_enabled",

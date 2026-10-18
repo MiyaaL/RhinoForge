@@ -252,6 +252,20 @@ Euler still stores each update in FP16. Ordinary and RTC modulation use the
 same selected count, included in Graph identity. Eight-step execution requires
 native `wall_action_steps_abi=1` before weight loading. Board numerical and
 lifecycle gates remain pending for this new execution profile.
+`from_checkpoint(..., action_precision="mxint8")` (default: environment
+`RPU_WALL_QWEN35_ACTION_PRECISION`, else `"fp16"`) runs the CES v1010 H16
+Action GEMMs as OCP MXINT8 W8A16 (INT8 elements, E8M0 scale per 32 K) inside
+the fused Action programs: q/k/v/gate, o, gate/up and down read MXINT8 weights,
+while norms, attention, the residual stream, the SPM-resident activations and
+Action I/O stay FP16 — no activation quantization. `to('rpu')` loads the
+FP16 weights to DDR as usual and then quantizes them on the device
+(`qwen3_5_quantize_action_mxint8_weights`); no quantized weights are stored.
+It requires the native `_source_action_mxint8_available()` programs with Action
+fusion enabled, checked before weight transformation;
+`RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY=1` also checks the device bytes against
+the CPU reference. Precision is cold for the installed policy and is reported
+per request as `extra["action_precision"]`. MXINT8 is a candidate profile:
+device numerics, Graph lifecycle and task quality are pending board validation.
 The profile owns the six cold Graph/SDK budgets: enabled 32768/8/64 MiB with SDK
 65536/16/128 MiB, disabled 8192/4/32 with SDK 65536/8/64. Individual overrides
 are replaced; recreate the policy in a fresh process to switch. A matching

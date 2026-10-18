@@ -100,7 +100,9 @@ def test_qwen_debug_taps_use_only_the_fenced_helper_and_single_segment_cache():
     declarations = DECLS.read_text(encoding="utf-8")
     adapter = ADAPTER.read_text(encoding="utf-8")
 
-    assert model.count("rpu_launch_spm_copy_ddr_dma_fenced(") == 8
+    # 8 language debug taps + 5 Action-expert taps (output projection, RTC
+    # prefix pinning, velocity/prefix staging; commit 5e7e106), all fenced.
+    assert model.count("rpu_launch_spm_copy_ddr_dma_fenced(") == 13
     assert model.count("chunk.len * h, NUM_CORES);") == 4
     assert "void rpu_launch_spm_copy_ddr_dma_fenced(" in declarations
     assert "max_entries=1, require_single_segment=True" in adapter

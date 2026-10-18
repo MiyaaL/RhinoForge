@@ -173,6 +173,7 @@ if(TARGET rpu_ops::rpu_ops)
     unset(RPU_OPS_HAS_LANG_COMPACT_QKV CACHE)
     unset(RPU_OPS_HAS_LANG_DYNAMIC_SCRATCH CACHE)
     unset(RPU_OPS_HAS_ACTION_FUSION CACHE)
+    unset(RPU_OPS_HAS_ACTION_MXINT8 CACHE)
     unset(RPU_OPS_HAS_VISION_FUSION CACHE)
     unset(RPU_OPS_HAS_VISION_SMALL_ITEMS_FUSION CACHE)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
@@ -283,6 +284,15 @@ int main() {
   auto qkv = &rpu_ops::action_fusion::qkv_rope;
   return gate_up && qkv && down.w_out == 0 ? 0 : 1;
 }" RPU_OPS_HAS_ACTION_FUSION)
+    check_cxx_source_compiles("#include <rpu_ops/mxint8_abi.hpp>
+int main() {
+  rpu_ops::mxint8::DownAllReduceNormArgs down{};
+  auto quant = &rpu_ops::mxint8::quant_rows;
+  auto gate_up = &rpu_ops::mxint8::gate_up_silu;
+  auto qkv = &rpu_ops::mxint8::qkv_rope;
+  auto weights = &rpu_ops::mxint8::quant_col_weight;
+  return quant && gate_up && qkv && weights ? 0 : 1;
+}" RPU_OPS_HAS_ACTION_MXINT8)
     check_cxx_source_compiles("#include <rpu_ops/vision_fusion_abi.hpp>
 int main() {
   using rpu_ops::abi::Entry;
@@ -346,6 +356,10 @@ int main() {
     if(RPU_OPS_HAS_ACTION_ABI10 AND RPU_OPS_HAS_ACTION_FUSION)
         target_compile_definitions(rpu_backend PRIVATE
             RPU_HAS_SOURCE_ACTION_FUSION=1)
+        if(RPU_OPS_HAS_ACTION_MXINT8)
+            target_compile_definitions(rpu_backend PRIVATE
+                RPU_HAS_SOURCE_ACTION_MXINT8=1)
+        endif()
     endif()
 endif()
 option(RPU_BUILD_SOURCE_OPS_GRAPH_TEST "Include the board-only source-library Graph test hook" OFF)

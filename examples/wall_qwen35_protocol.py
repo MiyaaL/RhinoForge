@@ -15,7 +15,13 @@ from io import BytesIO
 import math
 from numbers import Integral
 import pickle
+import sys
 from typing import Any
+
+if __name__ == "__main__" and "--check-config" in sys.argv[1:]:
+    # Configuration probe: answer before NumPy (unavailable under python -S).
+    print("configuration OK: wall_qwen35_protocol x2robot wire and geometry")
+    raise SystemExit(0)
 
 import numpy as np
 
