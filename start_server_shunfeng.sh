@@ -25,20 +25,23 @@ STATE_DIR="$RUN_ROOT/server_$SERVER_PORT"
 SERVER_DUMP_ENABLED=0
 SERVER_DUMP_DIR="$RUN_ROOT/dumps/server_$SERVER_PORT"
 PRECISION="${PREC:-fp16}"
+NFE="${NFE:-}"
 ACTION=start
 
 usage() {
     cat <<'EOF'
-Usage: start_server_shunfeng.sh [--prec fp16|mxint8] [--dump] [--dump-dir DIRECTORY] [--stop] [--check]
+Usage: start_server_shunfeng.sh [--prec fp16|mxint8] [--nfe N] [--dump] [--dump-dir DIRECTORY] [--stop] [--check]
 
 Start the RPU SF package-sorting service exactly like the 5090 start_server.sh
 (ws://0.0.0.0:43001, health http://127.0.0.1:43001/healthz).
 Default: dump disabled; --dump-dir also enables dump.
 Dump directory must be under /mnt/nvme/miyaa/work/openloop.
-An already-running server must be stopped before changing dump or precision.
+An already-running server must be stopped before changing dump, precision or NFE.
 
 --prec fp16 (default) or mxint8: MXINT8 W8A16 for every module with an MXINT8
 path (today the Action GEMMs; the device quantizes their weights at startup).
+--nfe N: cold Euler step count 1..10 (default: the profile's 8). The frozen
+checkpoint serves any count; the saved scheduler files stay unchanged.
 
 Local additions (the server needs root for /dev/rpu):
   --stop    Stop the owned server, then hand its logs and dumps back to you.
@@ -59,12 +62,23 @@ while (( $# )); do
             [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16 or mxint8' >&2; exit 2; }
             PRECISION="$2"; shift 2 ;;
         --prec=*) PRECISION="${1#--prec=}"; shift ;;
+        --nfe)
+            [[ $# -ge 2 && -n "$2" ]] || { echo '--nfe requires an integer in 1..10' >&2; exit 2; }
+            NFE="$2"; shift 2 ;;
+        --nfe=*) NFE="${1#--nfe=}"; shift ;;
         --stop) ACTION=stop; shift ;;
         --check) ACTION=check; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ -n "$NFE" ]]; then
+    [[ "$NFE" =~ ^[1-9][0-9]*$ && "$NFE" -le 10 ]] \
+        || { echo "--nfe must be an integer in 1..10, got: $NFE" >&2; exit 2; }
+else
+    NFE="$SHUNFENG_FLOW_STEPS"
+fi
 
 shunfeng_precision "$PRECISION" || exit 2
 MANAGER=(/usr/bin/python3 "$SCRIPT_DIR/scripts/wall_qwen35_server_process.py")
@@ -122,7 +136,7 @@ ENV_ARGS=(
 )
 SERVER_ARGS=("$PYTHON_BIN" -u "$APP_DIR/server_shunfeng.py"
     --checkpoint "$CHECKPOINT" --host "$SERVER_HOST" --port "$SERVER_PORT"
-    --instruction "$INSTRUCTION" --num-flow-steps "$SHUNFENG_FLOW_STEPS" --rtc "${DUMP_ARGS[@]}"
+    --instruction "$INSTRUCTION" --num-flow-steps "$NFE" --rtc "${DUMP_ARGS[@]}"
     "${SHUNFENG_PRECISION_ARGS[@]}"
     # Build every reachable prefix bucket x RTC delay before listening; the
     # client may send a longer instruction than the default and cross 448.
@@ -135,7 +149,7 @@ fi
 mkdir -p "$STATE_DIR"
 # Like the 5090 script: an owned live server is reported, not restarted.
 if sudo test -f "$STATE_FILE"; then
-    if sudo /usr/bin/python3 - "$STATE_FILE" "$SERVER_DUMP_ENABLED" "$SERVER_DUMP_DIR" "$SCRIPT_DIR/scripts" "$PRECISION" <<'PY'
+    if sudo /usr/bin/python3 - "$STATE_FILE" "$SERVER_DUMP_ENABLED" "$SERVER_DUMP_DIR" "$SCRIPT_DIR/scripts" "$PRECISION" "$NFE" <<'PY'
 from pathlib import Path
 import sys
 state, dump, directory, scripts = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4]
@@ -149,6 +163,10 @@ running = argv[argv.index("--action-precision") + 1] if "--action-precision" in 
 if running != sys.argv[5]:
     print(f"Server already running with --prec {running}; stop it after the current test, then restart with --prec {sys.argv[5]}.")
     raise SystemExit(3)
+steps = argv[argv.index("--num-flow-steps") + 1] if "--num-flow-steps" in argv else "8"
+if steps != sys.argv[6]:
+    print(f"Server already running with NFE {steps}; stop it after the current test, then restart with --nfe {sys.argv[6]}.")
+    raise SystemExit(3)
 if dump:
     if "--dump" not in argv:
         print("Server already running; dump is NOT enabled. Stop it after the current test, then restart with --dump.")
@@ -156,7 +174,7 @@ if dump:
     if argv[argv.index("--dump-dir") + 1] != directory:
         print("Server already dumping to another directory; restart after the current test to change it.")
         raise SystemExit(3)
-print(f"Already running: PID={record['pid']} ws://127.0.0.1:{record['port']} --prec {running}; log={record['log']}")
+print(f"Already running: PID={record['pid']} ws://127.0.0.1:{record['port']} --prec {running} --nfe {steps}; log={record['log']}")
 PY
     then exit 0
     elif [[ $? -eq 3 ]]; then exit 1
@@ -168,7 +186,7 @@ sudo /usr/bin/env "${ENV_ARGS[@]}" "${MANAGER[@]}" start --state-dir "$STATE_DIR
 SERVER_LOG="$(sudo /usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["log"])' "$STATE_FILE")"
 sudo chown "$OWNER" -- "$SERVER_LOG"
 ln -sfn -- "$SERVER_LOG" "$STATE_DIR/server.log"
-echo "Ready: ws://$SERVER_HOST:$SERVER_PORT (--prec $PRECISION); health http://127.0.0.1:$SERVER_PORT/healthz"
+echo "Ready: ws://$SERVER_HOST:$SERVER_PORT (--prec $PRECISION --nfe $NFE); health http://127.0.0.1:$SERVER_PORT/healthz"
 echo "Log: $STATE_DIR/server.log"
 (( SERVER_DUMP_ENABLED )) && echo "Dump: $SERVER_DUMP_DIR (root-owned until --stop)"
 exit 0

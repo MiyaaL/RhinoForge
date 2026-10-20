@@ -52,7 +52,7 @@ class WireProfile:
 
     def __post_init__(self):
         for name, choices in (("action_horizon", (16, 32)),
-                              ("num_flow_steps", (8, 10)),
+                              ("num_flow_steps", tuple(range(1, 11))),
                               ("max_inference_delay", (8,))):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, Integral) or value not in choices:

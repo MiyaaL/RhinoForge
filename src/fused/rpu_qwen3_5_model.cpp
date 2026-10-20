@@ -539,8 +539,8 @@ at::Tensor Qwen3_5Model::forward_action_step(
                 "Wall RTC delay must match the refreshed request mask");
     if (rtc_delay > 0) {
         TORCH_CHECK(wall_action_mode_ && wall_action_rtc_enabled_
-                    && rtc_delay <= 8 && (num_steps == 8 || num_steps == 10),
-                    "Wall RTC requires cold admission, D in [1,8], and eight or ten steps");
+                    && rtc_delay <= 8 && num_steps >= 1 && num_steps <= 10,
+                    "Wall RTC requires cold admission, D in [1,8], and one..ten steps");
         TORCH_CHECK((!wall_action_fusion_
                      || qwen35_action_source::fusion_rtc_available(action_len_))
                     && !wall_action_prereduce_residual_gate_enabled(),
@@ -4339,8 +4339,8 @@ at::Tensor rpu_qwen3_5_wall_action_rtc_loop(
     at::IntArrayRef prefix_lens, int64_t num_steps,
     const at::Tensor& rtc_prefix, int64_t rtc_delay) {
     TORCH_CHECK(rtc_delay >= 1 && rtc_delay <= 8
-                && (num_steps == 8 || num_steps == 10),
-                "Wall RTC loop admits D=1..8 and eight/ten steps; use the ordinary loop for D0");
+                && num_steps >= 1 && num_steps <= 10,
+                "Wall RTC loop admits D=1..8 and one..ten steps; use the ordinary loop for D0");
     auto* m = Qwen3_5Registry::get(handle, "rpu_qwen3_5_wall_action_rtc_loop");
     std::vector<at::Tensor> kc(k_caches.begin(), k_caches.end());
     std::vector<at::Tensor> vc(v_caches.begin(), v_caches.end());

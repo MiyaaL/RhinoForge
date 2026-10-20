@@ -136,8 +136,8 @@ def parse_args(argv=None):
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=43009)
     parser.add_argument("--rtc", action="store_true", help="allow training_time RTC requests with delay <=8")
-    parser.add_argument("--num-flow-steps", type=int, choices=(8, 10), default=10,
-                        help="cold execution step count (default: 10); saved checkpoint remains unchanged")
+    parser.add_argument("--num-flow-steps", type=int, choices=tuple(range(1, 11)), default=10,
+                        help="cold execution step count 1..10 (default: 10); saved checkpoint remains unchanged")
     parser.add_argument("--check-config", action="store_true", help="check host dependencies/configuration without loading weights or RPU")
     parser.add_argument("--instruction", default=DEFAULT_INSTRUCTION)
     parser.add_argument("--warmup-buckets", type=parse_warmup_buckets, default="none",

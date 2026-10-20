@@ -1371,7 +1371,7 @@ def run_wall_qwen35_action_loop(
     prefix_len: int,
     rtc_prefix_actions=None, inference_delay: int = 0,
 ) -> torch.Tensor:
-    """Cold-bound 8/10 FP16 steps; return a fresh CPU FP32 result.
+    """Cold-bound 1..10 FP16 steps; return a fresh CPU FP32 result.
 
     Time/Ada projections are precomputed in CPU FP32 once and uploaded in FP16.
     GEMMs use half inputs/weights, ACC32, and half outputs. Euler uses separate
