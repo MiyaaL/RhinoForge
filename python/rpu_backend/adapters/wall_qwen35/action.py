@@ -1007,8 +1007,10 @@ def wall_qwen35_host_velocity(
 def validate_wall_num_flow_steps(num_steps: int) -> int:
     """Bound a cold execution override without changing checkpoint admission."""
     if (isinstance(num_steps, bool) or not isinstance(num_steps, Integral)
-            or int(num_steps) not in (8, ACTION_NUM_STEPS)):
-        raise ValueError("Wall num_flow_steps must be an integer: 8 or 10")
+            or not 1 <= int(num_steps) <= ACTION_NUM_STEPS):
+        raise ValueError(
+            f"Wall num_flow_steps must be an integer in [1, {ACTION_NUM_STEPS}]"
+        )
     return int(num_steps)
 
 
@@ -1143,9 +1145,9 @@ def require_wall_fp16_loop_runtime(
     import rpu_backend
 
     num_flow_steps = validate_wall_num_flow_steps(num_flow_steps)
-    if (num_flow_steps == 8 and getattr(
+    if (num_flow_steps != ACTION_NUM_STEPS and getattr(
             getattr(rpu_backend, "_cpp_ext", None), "wall_action_steps_abi", 0) != 1):
-        raise RuntimeError("Wall eight-step execution requires a rebuilt native extension with wall_action_steps_abi=1")
+        raise RuntimeError("Wall non-default step execution requires a rebuilt native extension with wall_action_steps_abi=1")
     source_action_prefix = _source_action_prefix_selected()
     if action_horizon == 16:
         native = getattr(rpu_backend, "_cpp_ext", None)

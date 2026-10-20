@@ -203,9 +203,9 @@ def test_host_euler_step_uses_masked_padding_velocity_in_fp32() -> None:
     assert result.dtype is torch.float32
     torch.testing.assert_close(result[..., :20], torch.full((1, 32, 20), 0.1))
     torch.testing.assert_close(result[..., 20:], torch.full((1, 32, 6), 0.2))
-    with pytest.raises(ValueError, match="8 or 10"):
+    with pytest.raises(ValueError, match=r"integer in \[1, 10\]"):
         wall_action.validate_wall_qwen35_euler_profile(
-            action, dof_mask, padding_velocity, num_steps=9
+            action, dof_mask, padding_velocity, num_steps=0
         )
 
 

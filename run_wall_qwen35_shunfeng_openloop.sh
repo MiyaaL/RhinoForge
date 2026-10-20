@@ -25,9 +25,11 @@ export RPU_OPS_LIBRARY="$RPU_OPS_PREFIX/lib/librpu_ops.so"
 export RPU_KERNEL_LIB_PATH="$RPU_OPS_PREFIX/lib/rhinoOpLib_rhinoforge_v1.0.0.ref"
 export RHINO_LAUNCH_LIB_DIR="$RPU_OPS_PREFIX/lib"
 
-# --prec fp16|mxint8 (the server's option, from the shared profile); every
-# other argument goes to run_wall_qwen35_openloop.sh.
+# --prec fp16|mxint8 (the server's option, from the shared profile) and
+# --nfe N (cold Euler step count override, 1..10; the frozen profile serves 8);
+# every other argument goes to run_wall_qwen35_openloop.sh.
 PRECISION="${PREC:-fp16}"
+NFE="${NFE:-}"
 FORWARD=()
 while (($#)); do
     case "$1" in
@@ -35,12 +37,21 @@ while (($#)); do
             [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16 or mxint8' >&2; exit 2; }
             PRECISION="$2"; shift 2 ;;
         --prec=*) PRECISION="${1#--prec=}"; shift ;;
+        --nfe)
+            [[ $# -ge 2 && -n "$2" ]] || { echo '--nfe requires an integer in 1..10' >&2; exit 2; }
+            NFE="$2"; shift 2 ;;
+        --nfe=*) NFE="${1#--nfe=}"; shift ;;
         *) FORWARD+=("$1"); shift ;;
     esac
 done
 set -- "${FORWARD[@]}"
 shunfeng_precision "$PRECISION" || exit 2
 export "${SHUNFENG_PRECISION_ENV[@]}"
+if [[ -n "$NFE" ]]; then
+    [[ "$NFE" =~ ^[1-9][0-9]*$ && "$NFE" -le 10 ]] \
+        || { echo "--nfe must be an integer in 1..10, got: $NFE" >&2; exit 2; }
+    export NUM_INFERENCE_STEPS="$NFE"
+fi
 
 export DATASET_DIR="${DATASET_DIR:-/mnt/nvme/miyaa/work/dataset/20260924-night-desktop_sf_fuzhou_sort_pkg_v3-_c2_empty_desktop@MASTER_SLAVE_MODE@2026_09_24_22_42_56}"
 export NOISE_SEED="${NOISE_SEED:-10236}"
@@ -54,6 +65,7 @@ for argument in "$@"; do
             printf '%s\n' '运行配置与 start_server_shunfeng.sh 共用 scripts/shunfeng_profile.sh（checkpoint、步数、RPU 开关、rpu_ops 库），'
             printf '%s\n' '但 open-loop 不含 RTC、使用 episode 自带任务文本。沿用下列基础选项；--check/--dry-run 仅做板外输入检查。'
             printf '%s\n' '  --prec fp16|mxint8       精度（默认 fp16）；mxint8 = 所有已有 MXINT8 实现的模块（当前为 Action GEMM）'
+            printf '%s\n' '  --nfe N                  冷启动 Euler 步数 1..10（默认 8，即 profile 的 SHUNFENG_FLOW_STEPS）'
             printf '%s\n' 'Profiling 默认关闭，指定目录才开启对应的 profile（会拉长时延，最终时延请不带 profiling 重跑）：'
             printf '%s\n' '  --torch-profile-dir DIR  每个请求一个 Torch trace'
             printf '%s\n' '  --hw-perf-dir DIR        r4 硬件 kernel/DMA Chrome trace'

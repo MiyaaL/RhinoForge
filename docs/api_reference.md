@@ -242,16 +242,17 @@ Euler updates. Time/Ada stays a one-time CPU FP32 precompute uploaded in FP16;
 normalization and public outputs remain CPU FP32. The historical FP32 host
 profile is no longer selectable. This is an intentional precision downgrade,
 not a numerical/task-quality certification.
-`from_checkpoint(..., num_flow_steps=8)` binds an eight-step controlled
-execution override; ten remains available explicitly. The read-only
-`policy.num_flow_steps` reports the bound count, which cannot change on an
-installed policy. Omitting it retains ten for the historical profiles and
-selects eight for exact CES v1010. Saved checkpoint scheduler files remain
-unchanged. FP32 linspace times and differences generate the schedule; native
-Euler still stores each update in FP16. Ordinary and RTC modulation use the
-same selected count, included in Graph identity. Eight-step execution requires
-native `wall_action_steps_abi=1` before weight loading. Board numerical and
-lifecycle gates remain pending for this new execution profile.
+`from_checkpoint(..., num_flow_steps=N)` binds an N-step controlled
+execution override for any integer N in 1..10; ten remains available explicitly.
+The read-only `policy.num_flow_steps` reports the bound count, which cannot
+change on an installed policy. Omitting it retains ten for the historical
+profiles and selects eight for exact CES v1010. Saved checkpoint scheduler files
+remain unchanged. FP32 linspace times and differences generate the schedule;
+native Euler still stores each update in FP16. Ordinary and RTC modulation use
+the same selected count, included in Graph identity. Any non-default step count
+requires native `wall_action_steps_abi=1` before weight loading. Board
+numerical and lifecycle gates remain pending for counts other than eight and
+ten.
 `from_checkpoint(..., action_precision="mxint8")` (default: environment
 `RPU_WALL_QWEN35_ACTION_PRECISION`, else `"fp16"`) runs the CES v1010 H16
 Action GEMMs as OCP MXINT8 W8A16 (INT8 elements, E8M0 scale per 32 K) inside

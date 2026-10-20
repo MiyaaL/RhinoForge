@@ -103,7 +103,7 @@ Options:
                                sorting reads openloop_meta.json and future GT.
       --robot-id ID            Dataset-V2 embodiment ID (default: 10070).
       --norm-key KEY           Checkpoint normalizer key (fixed: x2_normal).
-      --inference-steps N      Cold Euler count: 8 or 10 (default: runtime profile).
+      --inference-steps N      Cold Euler count: 1..10 (default: runtime profile).
       --max-requests N         Run at most N chunks; 0 runs all (default: 0).
       --max-events N           Reference-compatible alias for --max-requests.
       --noise-seed N           Base for the deterministic per-request seed

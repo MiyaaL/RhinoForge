@@ -557,9 +557,9 @@ at::Tensor Qwen3_5Model::forward_action_step(
                     "Wall D0 uses the original loop without an RTC prefix");
     }
     TORCH_CHECK(num_steps == 1 || num_steps == 10
-                || (wall_action_mode_ && num_steps == 8),
+                || (wall_action_mode_ && num_steps >= 1 && num_steps <= 10),
                 "Qwen3.5 action supports one diagnostic step or the canonical "
-                "10-step Euler loop (Wall also accepts eight), got ", num_steps);
+                "10-step Euler loop (Wall accepts one..ten), got ", num_steps);
     const bool loop_active = num_steps > 1;
     if (action_loop_active_ != loop_active || action_num_steps_ != num_steps) {
         action_loop_active_ = loop_active;
@@ -602,12 +602,13 @@ at::Tensor Qwen3_5Model::forward_action_step(
                     && padding_velocity.scalar_type() == at::kHalf
                     && padding_velocity.is_contiguous(),
                     "Wall padding velocity must be pre-masked contiguous FP16 [1,horizon,64]");
-        const bool admitted_dt = num_steps == 1
-            ? (euler_scale == c10::Half(0.999f / 8.0f)
-               || euler_scale == c10::Half(0.999f / 10.0f))
-            : euler_scale == c10::Half(0.999f / static_cast<float>(num_steps));
+        const bool admitted_dt =
+            euler_scale == c10::Half(0.999f / static_cast<float>(num_steps))
+            || (num_steps == 1
+                && (euler_scale == c10::Half(0.999f / 8.0f)
+                    || euler_scale == c10::Half(0.999f / 10.0f)));
         TORCH_CHECK(admitted_dt,
-                    "Wall FP16 Euler dt must match the cold eight/ten-step schedule");
+                    "Wall FP16 Euler dt must match the cold one..ten-step schedule");
         action_padding_velocity_ref_ = padding_velocity;
         action_padding_velocity_live_base_ =
             ::rhino_lkn::RpuGetDevAddr(padding_velocity.data_ptr<c10::Half>());
@@ -632,9 +633,14 @@ at::Tensor Qwen3_5Model::forward_action_step(
           && adaptive_mod.size(1) == modulation_rows
           && adaptive_mod.size(2) == 2
           && adaptive_mod.size(3) == modulation_width)
-         || (rtc_delay == 0 && !loop_active && adaptive_mod.dim() == 2
-          && adaptive_mod.size(0) == modulation_rows
-          && adaptive_mod.size(1) == modulation_width)
+         || (rtc_delay == 0 && !loop_active
+          && ((adaptive_mod.dim() == 2
+               && adaptive_mod.size(0) == modulation_rows
+               && adaptive_mod.size(1) == modulation_width)
+              || (adaptive_mod.dim() == 3
+                  && adaptive_mod.size(0) == 1
+                  && adaptive_mod.size(1) == modulation_rows
+                  && adaptive_mod.size(2) == modulation_width)))
          || (rtc_delay == 0 && loop_active && adaptive_mod.dim() == 3
              && adaptive_mod.size(0) == num_steps
              && adaptive_mod.size(1) == modulation_rows
@@ -727,10 +733,10 @@ at::Tensor Qwen3_5Model::forward_action_step(
     rpu_ddr_flush_force_sized(
         action_out.data_ptr<c10::Half>(), action_out.nbytes());
     if (action_prefix_mask_.defined()) {
-        TORCH_CHECK(wall_action_mode_ && (num_steps == 8 || num_steps == 10)
+        TORCH_CHECK(wall_action_mode_ && num_steps >= 1 && num_steps <= 10
                     && action_prefix_mask_.size(0) == action_len_
                     && action_prefix_mask_.size(1) == max_prefix + action_len_,
-                    "Wall Action bucket mask must match the eight/ten-step physical prefix");
+                    "Wall Action bucket mask must match the one..ten-step physical prefix");
     }
     action_step_active_ = true;
     fast_replay_active_ = fast_replay_enabled_;

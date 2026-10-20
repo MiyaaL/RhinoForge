@@ -2124,8 +2124,8 @@ def _parse_args() -> argparse.Namespace:
         default="annotated_events",
         help="sorting: full raw episode, frozen meta prompts, GT begins at anchor+1",
     )
-    parser.add_argument("--inference-steps", type=int, choices=(8, 10), default=None,
-                        help="cold Euler execution count: 8 or 10 (default: saved checkpoint)")
+    parser.add_argument("--inference-steps", type=int, choices=tuple(range(1, 11)), default=None,
+                        help="cold Euler execution count: 1..10 (default: saved checkpoint)")
     parser.add_argument("--max-requests", "--max-events", dest="max_requests", type=int, default=0)
     parser.add_argument("--noise-seed", type=int, default=SEED_DEFAULT)
     parser.add_argument(

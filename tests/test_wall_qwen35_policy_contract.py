@@ -73,8 +73,8 @@ def test_public_policy_constructor_and_profile_are_fail_closed(
         {"max_seq_len": 384},
         {"max_seq_len": True},
         {"allow_numeric_blocked_vision": 1},
-        {"num_flow_steps": 7},
-        {"num_flow_steps": 9},
+        {"num_flow_steps": 0},
+        {"num_flow_steps": 11},
         {"num_flow_steps": True},
         {"num_flow_steps": 8.0},
     )
