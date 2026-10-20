@@ -131,6 +131,8 @@ class WallQwen35Policy:
         rtc_enabled: bool = False,
         num_flow_steps: int | None = None,
         action_precision: str | None = None,
+        lang_precision: str | None = None,
+        vision_precision: str | None = None,
     ) -> "WallQwen35Policy":
         """Validate and bind an admitted checkpoint without loading weights.
 
@@ -138,6 +140,15 @@ class WallQwen35Policy:
         ``"fp16"``) selects ``"mxint8"`` W8A16 Action GEMMs (FP16 activations,
         MXINT8 weights); the device quantizes the installed FP16 weights during
         ``to('rpu')``.
+
+        ``lang_precision`` (default: ``RPU_WALL_QWEN35_LANG_PRECISION``, else
+        the Action precision environment, else ``"fp16"``) does the same for
+        the language prefill GEMMs (qkv / qkv_zba / gateup / o / down).
+
+        ``vision_precision`` (default: ``RPU_WALL_QWEN35_VISION_PRECISION``,
+        else the Action precision environment, else ``"fp16"``) does the same
+        for the vision tower + merger GEMMs (fused QKV+RoPE, up+GELU, o, down,
+        merger fc1+GELU, merger fc2).
         """
         if not isinstance(dataset_key, str) or dataset_key not in _DATASET_KEYS:
             raise ValueError(
@@ -190,6 +201,18 @@ class WallQwen35Policy:
         if (action_precision == "mxint8" and getattr(getattr(profile, "profile", None), "name", "")
                 not in action_mxint8.SUPPORTED_PROFILES):
             raise ValueError(f"MXINT8 Action supports only {action_mxint8.SUPPORTED_PROFILES}")
+        lang_precision = action_mxint8.resolve_lang_precision(lang_precision)
+        if (lang_precision == "mxint8" and getattr(getattr(profile, "profile", None), "name", "")
+                not in action_mxint8.LANG_SUPPORTED_PROFILES):
+            raise ValueError(
+                "MXINT8 language prefill supports only "
+                f"{action_mxint8.LANG_SUPPORTED_PROFILES}")
+        vision_precision = action_mxint8.resolve_vision_precision(vision_precision)
+        if (vision_precision == "mxint8" and getattr(getattr(profile, "profile", None), "name", "")
+                not in action_mxint8.VISION_SUPPORTED_PROFILES):
+            raise ValueError(
+                "MXINT8 vision tower supports only "
+                f"{action_mxint8.VISION_SUPPORTED_PROFILES}")
         instance = cls.__new__(cls)
         instance._checkpoint = checkpoint_path
         instance._profile = profile
@@ -201,6 +224,8 @@ class WallQwen35Policy:
         instance._wall_qwen35_opt = opt
         instance._rtc_enabled = rtc_enabled
         instance._action_precision = action_precision
+        instance._lang_precision = lang_precision
+        instance._vision_precision = vision_precision
         instance._num_flow_steps = (num_flow_steps if num_flow_steps is not None
                                    else getattr(getattr(profile, "profile", None), "default_num_flow_steps", 10))
         instance._runtime = None
@@ -270,6 +295,10 @@ class WallQwen35Policy:
             rtc_options["rtc_enabled"] = True
         if getattr(self, "_action_precision", "fp16") == "mxint8":
             rtc_options["action_precision"] = "mxint8"
+        if getattr(self, "_lang_precision", "fp16") == "mxint8":
+            rtc_options["lang_precision"] = "mxint8"
+        if getattr(self, "_vision_precision", "fp16") == "mxint8":
+            rtc_options["vision_precision"] = "mxint8"
         self._install_started = True
         from rpu_backend.adapters.wall_qwen35.runtime import WallQwen35Runtime
 

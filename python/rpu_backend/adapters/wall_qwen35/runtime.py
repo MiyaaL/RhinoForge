@@ -232,6 +232,40 @@ def _load_norm_vectors(checkpoint: Path, kind: str, dataset_key: str, *, profile
     return minimum, delta
 
 
+def _require_wall_lang_mxint8_runtime():
+    """Fail before weight loading on a stale extension or missing programs."""
+    import torch
+
+    import rpu_backend
+
+    native = getattr(rpu_backend, "_cpp_ext", None)
+    available = getattr(native, "_source_lang_mxint8_available", None)
+    if not callable(available) or not available():
+        raise RuntimeError(
+            "MXINT8 language prefill requires rpu_ops with the language "
+            "MXINT8 programs and a RhinoForge extension rebuilt against it")
+    if not hasattr(torch.ops.rpu, "qwen3_5_quantize_lang_mxint8_weights"):
+        raise RuntimeError(
+            "the loaded extension lacks qwen3_5_quantize_lang_mxint8_weights")
+
+
+def _require_wall_vision_mxint8_runtime():
+    """Fail before weight loading on a stale extension or missing programs."""
+    import torch
+
+    import rpu_backend
+
+    native = getattr(rpu_backend, "_cpp_ext", None)
+    available = getattr(native, "_source_vision_mxint8_available", None)
+    if not callable(available) or not available():
+        raise RuntimeError(
+            "MXINT8 vision tower requires rpu_ops with the vision MXINT8 "
+            "programs and a RhinoForge extension rebuilt against it")
+    if not hasattr(torch.ops.rpu, "qwen3_5_quantize_vision_mxint8_weights"):
+        raise RuntimeError(
+            "the loaded extension lacks qwen3_5_quantize_vision_mxint8_weights")
+
+
 class WallQwen35Runtime:
     """One-process owner of the base and action Qwen3.5 RPU handles."""
 
@@ -249,6 +283,8 @@ class WallQwen35Runtime:
         num_flow_steps: int | None = None,
         profile: Any | None = None,
         action_precision: str | None = None,
+        lang_precision: str | None = None,
+        vision_precision: str | None = None,
     ):
         self.checkpoint = Path(checkpoint).expanduser().resolve()
         self.dataset_key = str(dataset_key)
@@ -316,6 +352,22 @@ class WallQwen35Runtime:
                 and self.profile.name not in action_mxint8.SUPPORTED_PROFILES):
             raise ValueError(
                 f"MXINT8 Action supports only {action_mxint8.SUPPORTED_PROFILES}")
+        # One environment turns both on: LANG_PRECISION defaults to the Action
+        # precision environment.
+        self.lang_precision = action_mxint8.resolve_lang_precision(lang_precision)
+        if (self.lang_precision == "mxint8"
+                and self.profile.name not in action_mxint8.LANG_SUPPORTED_PROFILES):
+            raise ValueError(
+                "MXINT8 language prefill supports only "
+                f"{action_mxint8.LANG_SUPPORTED_PROFILES}")
+        # Same default chain for the vision tower: one Action environment
+        # turns every quantized module family on.
+        self.vision_precision = action_mxint8.resolve_vision_precision(vision_precision)
+        if (self.vision_precision == "mxint8"
+                and self.profile.name not in action_mxint8.VISION_SUPPORTED_PROFILES):
+            raise ValueError(
+                "MXINT8 vision tower supports only "
+                f"{action_mxint8.VISION_SUPPORTED_PROFILES}")
         self.action_horizon = self.profile.action_horizon
         if self.action_horizon == 16 and not self.wall_qwen35_opt:
             raise ValueError("Wall horizon 16 requires WALL_QWEN35_OPT=1")
@@ -435,6 +487,21 @@ class WallQwen35Runtime:
             # logits, and its 256277-row tied head cannot satisfy the generic
             # RPU col-swizzle multiple.  Keep that exception explicit and local.
             self.base_model._wall_qwen35_cache_only_no_lm_head = True
+            # Cold-read like action_precision: contract tests build the
+            # runtime through __new__ without running __init__.
+            lang_precision = getattr(self, "lang_precision", "fp16")
+            if lang_precision == "mxint8":
+                # Fail closed before any weight transform, then publish the
+                # selection to the base text install (which quantizes the
+                # installed FP16 GEMM weights on the device).
+                _require_wall_lang_mxint8_runtime()
+            os.environ["RPU_WALL_QWEN35_LANG_PRECISION"] = lang_precision
+            # The vision install is lazy (first forward after this point);
+            # publish its precision before that install can run.
+            vision_precision = getattr(self, "vision_precision", "fp16")
+            if vision_precision == "mxint8":
+                _require_wall_vision_mxint8_runtime()
+            os.environ["RPU_WALL_QWEN35_VISION_PRECISION"] = vision_precision
             self._base_adapter = Qwen3_5Adapter(self.base_model)
             self._base_adapter.to_rpu(max_seq_len=self.max_seq_len)
             # The generic adapter deliberately keeps variable-length prefill as
@@ -771,6 +838,7 @@ class WallQwen35Runtime:
                 "wall_qwen35_opt": self.wall_qwen35_opt,
                 "action_execution": "fp16_one_graph" if self.wall_qwen35_opt else "fp16_steps",
                 "action_precision": getattr(self, "action_precision", "fp16"),
+                "lang_precision": getattr(self, "lang_precision", "fp16"),
                 "num_flow_steps": getattr(self, "num_flow_steps", self.profile.inference_steps),
                 "action_graph_calls": 1 if self.wall_qwen35_opt else getattr(self, "num_flow_steps", self.profile.inference_steps),
                 "action_prefix_bucket": self.action_expert._rpu_qwen3_5.action_prefix_bucket,

@@ -174,6 +174,8 @@ if(TARGET rpu_ops::rpu_ops)
     unset(RPU_OPS_HAS_LANG_DYNAMIC_SCRATCH CACHE)
     unset(RPU_OPS_HAS_ACTION_FUSION CACHE)
     unset(RPU_OPS_HAS_ACTION_MXINT8 CACHE)
+    unset(RPU_OPS_HAS_LANG_MXINT8 CACHE)
+    unset(RPU_OPS_HAS_VISION_MXINT8 CACHE)
     unset(RPU_OPS_HAS_VISION_FUSION CACHE)
     unset(RPU_OPS_HAS_VISION_SMALL_ITEMS_FUSION CACHE)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
@@ -293,6 +295,35 @@ int main() {
   auto weights = &rpu_ops::mxint8::quant_col_weight;
   return quant && gate_up && qkv && weights ? 0 : 1;
 }" RPU_OPS_HAS_ACTION_MXINT8)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+#include <rpu_ops/mxint8_abi.hpp>
+int main() {
+  using rpu_ops::abi::Entry;
+  rpu_ops::abi::LangGemmArgs args{};
+  args.weight_scales_ddr_bytes = 256;
+  auto gemm = &rpu_ops::abi::lang_gemm;
+  auto col = &rpu_ops::mxint8::quant_col_weight_k2048;
+  auto row6144 = &rpu_ops::mxint8::quant_row_weight_k6144;
+  return gemm && col && row6144 &&
+         Entry::LangQkvMxint8 != Entry::LangQkv ? 0 : 1;
+}" RPU_OPS_HAS_LANG_MXINT8)
+    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
+#include <rpu_ops/vision_fusion_abi.hpp>
+#include <rpu_ops/vision_projection.hpp>
+#include <rpu_ops/mxint8_abi.hpp>
+int main() {
+  using rpu_ops::abi::Entry;
+  auto qkv = &rpu_ops::abi::vision_qkv_rope_mxint8;
+  auto up = &rpu_ops::abi::vision_up_gelu_mxint8;
+  auto fc1 = &rpu_ops::abi::merger_fc1_gelu_mxint8;
+  auto col1024 = &rpu_ops::mxint8::quant_col_weight;
+  auto col4096 = &rpu_ops::mxint8::quant_col_weight_k4096;
+  auto row1024 = &rpu_ops::mxint8::quant_row_weight_k1024;
+  auto row4096 = &rpu_ops::mxint8::quant_row_weight_k4096;
+  return qkv && up && fc1 && col1024 && col4096 && row1024 && row4096 &&
+         Entry::VisionQkvRopeMxint8 != Entry::VisionO &&
+         Entry::MergerFc2Mxint8 != Entry::MergerFc2 ? 0 : 1;
+}" RPU_OPS_HAS_VISION_MXINT8)
     check_cxx_source_compiles("#include <rpu_ops/vision_fusion_abi.hpp>
 int main() {
   using rpu_ops::abi::Entry;
@@ -345,12 +376,21 @@ int main() {
                 RPU_HAS_SOURCE_LANG_DYNAMIC_SCRATCH=1)
         endif()
     endif()
+    if(RPU_OPS_HAS_LANG_FEATURES AND RPU_OPS_HAS_LANG_PLANAR_GEMM AND
+       RPU_OPS_HAS_LANG_MXINT8)
+        target_compile_definitions(rpu_backend PRIVATE
+            RPU_HAS_SOURCE_LANG_MXINT8=1)
+    endif()
     if(RPU_OPS_HAS_VISION_ABI6 AND RPU_OPS_HAS_VISION_FUSION)
         target_compile_definitions(rpu_backend PRIVATE
             RPU_HAS_SOURCE_VISION_FUSION=1)
         if(RPU_OPS_HAS_VISION_SMALL_ITEMS_FUSION)
             target_compile_definitions(rpu_backend PRIVATE
                 RPU_HAS_SOURCE_VISION_SMALL_ITEMS_FUSION=1)
+        endif()
+        if(RPU_OPS_HAS_VISION_MXINT8)
+            target_compile_definitions(rpu_backend PRIVATE
+                RPU_HAS_SOURCE_VISION_MXINT8=1)
         endif()
     endif()
     if(RPU_OPS_HAS_ACTION_ABI10 AND RPU_OPS_HAS_ACTION_FUSION)

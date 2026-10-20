@@ -89,6 +89,15 @@ public:
     // and its scale (o/qkvg empty on identity layers) for verification.
     std::vector<at::Tensor> quantize_action_mxint8_weights();
 
+    // MXINT8 W8A16 language prefill: quantize the installed FP16 language GEMM
+    // weights on the device into the MXINT8 GEMMs' INT8 tiles and E8M0
+    // scales, and select MXINT8 for the prefill GEMM sites. Call after
+    // set_weights and set_source_lang_weights, before the first forward.
+    // Returns, per layer, qkv, qkv scale, qkv_zba, qkv_zba scale (one of the
+    // two pairs empty per layer type), gateup, gateup scale, down, down scale,
+    // o, o scale (empty on GDN layers) for verification.
+    std::vector<at::Tensor> quantize_lang_mxint8_weights();
+
     // Per-forward entry. gdn_states / conv_states are parallel-indexed (full
     // slots empty). Stashed for the GDN seam, then run_all_layers.
     at::Tensor forward(
@@ -333,6 +342,15 @@ private:
     };
     std::vector<ActionMxint8Weights> action_mx_;
     bool                       wall_action_mxint8_ = false;
+    // MXINT8 W8A16 language prefill GEMMs (process-cold, selected by the
+    // quantized weights; requires the planar source programs and the packed
+    // source weights).
+    struct LangMxint8Weights {
+        at::Tensor qkv, qkv_scale, qkv_zba, qkv_zba_scale;
+        at::Tensor gateup, gateup_scale, down, down_scale, o, o_scale;
+    };
+    std::vector<LangMxint8Weights> lang_mx_;
+    bool                       wall_lang_mxint8_ = false;
     // Model-owned 256-byte aligned copies of the modulation table, one per
     // layout ([0] step rows, [1] RTC clean/step pairs) so D0 and RTC Graphs
     // keep their own baked row addresses. Fused programs bake them at BUILD;

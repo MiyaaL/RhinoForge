@@ -51,9 +51,13 @@ def test_stage1_contains_only_layout_compatible_language_gemms():
 
     assert "partition == 0 && n == 2048 && k == 2048" in source
     assert "partition == 0 && n == 2048 && k == 6144" in source
+    # The MXINT8 arms reuse the same full-K geometries with their own entries;
+    # the streamed families (QKV/ZBA/GateUp) stay in the packed bridge.
     assert set(re.findall(r"abi::Entry::(\w+)", source)) == {
         "LangO",
         "LangDown",
+        "LangOMxint8",
+        "LangDownMxint8",
     }
     for excluded in (
         "LangQkv",

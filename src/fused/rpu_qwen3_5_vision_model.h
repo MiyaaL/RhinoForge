@@ -138,6 +138,15 @@ public:
                       int64_t num_frames,
                       int64_t patches_per_frame);
 
+    // quantize_vision_mxint8_weights — install-time W8A16 conversion of the
+    // tower + merger production FP16 TP8 tiles into MXINT8 tiles and E8M0
+    // scales (one quantizer launch per weight). Exactly the Wall Vision
+    // profile of the fixed-K rpu_ops quantizers; requires set_weights (and
+    // set_merger when the merger is in the profile) and must run once,
+    // before the first forward. The returned tensors own the quantized DDR
+    // storage (keepalive mirrors quantize_action/lang_mxint8_weights).
+    std::vector<at::Tensor> quantize_vision_mxint8_weights();
+
     // Expose the keepalive bases for adapter-side copy_in.
     at::Tensor& position_idx_keepalive() { return position_idx_keepalive_; }
     // merger_out — emit_merger's output for the LAST forward: [1, N/4, out_hidden]
@@ -282,6 +291,24 @@ private:
     bool source_persistent_scratch() const;
     std::vector<LayerWeights> layer_weights_;
     std::vector<LayerBiasNorm> layer_bias_norm_;
+
+    // ── MXINT8 W8A16 state (quantize_vision_mxint8_weights) ─────────────────────
+    // Tower weights per layer: qkv (concatenated production col tiles, full
+    // rows 3072), up (col, 4096), o (row, 1024), down (row, 1024). The merger
+    // pair is process-wide: fc1 (col, 4096) + fc2 (row, 2048).
+    struct VisionMxint8Weights {
+        at::Tensor qkv, qkv_scale;
+        at::Tensor up, up_scale;
+        at::Tensor o, o_scale;
+        at::Tensor down, down_scale;
+    };
+    struct VisionMergerMxint8Weights {
+        at::Tensor fc1, fc1_scale;
+        at::Tensor fc2, fc2_scale;
+    };
+    VisionMergerMxint8Weights merger_mx_;
+    std::vector<VisionMxint8Weights> vision_mx_;
+    bool wall_vision_mxint8_ = false;
 
     // 2D RoPE state
     at::Tensor freq_cos_;

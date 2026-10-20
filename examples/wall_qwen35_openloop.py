@@ -2400,6 +2400,16 @@ def main() -> int:
             "RPU_QWEN35_ACTION_FUSION": os.environ.get(
                 "RPU_QWEN35_ACTION_FUSION"
             ),
+            # MXINT8 W8A16 arms (lang/vision unset follow the Action precision).
+            "RPU_WALL_QWEN35_ACTION_PRECISION": os.environ.get(
+                "RPU_WALL_QWEN35_ACTION_PRECISION"
+            ),
+            "RPU_WALL_QWEN35_LANG_PRECISION": os.environ.get(
+                "RPU_WALL_QWEN35_LANG_PRECISION"
+            ),
+            "RPU_WALL_QWEN35_VISION_PRECISION": os.environ.get(
+                "RPU_WALL_QWEN35_VISION_PRECISION"
+            ),
         },
         "torch_profile": torch_profile_meta,
         "hw_perf": hw_perf_meta,
@@ -2648,7 +2658,21 @@ def main() -> int:
             hw_perf_meta["native_state_before_disable"] = dict(
                 torch.rpu.get_hw_perf_trace()
             )
-        runtime_stack.close()
+        # A failure inside the request loop must stay the reported one: the
+        # ExitStack teardown can raise its own (graph cache cleanup etc.)
+        # error, which would otherwise replace the primary exception.
+        primary_failure = sys.exc_info()[1]
+        try:
+            runtime_stack.close()
+        except BaseException as close_failure:
+            if primary_failure is None:
+                raise
+            print(
+                "[wall-qwen35-openloop] secondary teardown failure while the "
+                f"primary exception propagates: {close_failure!r}",
+                file=sys.stderr,
+                flush=True,
+            )
         _finalize_hw_perf_metadata(hw_perf_meta)
 
     prediction_concat = np.concatenate(predictions_absolute).astype(np.float32)

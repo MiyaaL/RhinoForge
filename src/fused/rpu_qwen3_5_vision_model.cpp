@@ -979,10 +979,15 @@ void Qwen3_5VisionModel::emit_merger() {
                 // (3)+(4) in one program: fc1 with the erf GELU applied to
                 // each output tile before its only store (bit-identical).
                 namespace source = qwen35_vision_source;
+                if (!(wall_vision_mxint8_ && source::merger_fc1_gelu_mxint8(
+                          merger_mx_.fc1, merger_mx_.fc1_scale,
+                          source::offset(addr(0, "m_fc1")), source::offset(addr(0, "m_norm")),
+                          source::offset(addr(0, "m_fc1_bias")), static_cast<unsigned>(m)))) {
                 source::launch(source::abi::merger_fc1_gelu(
                     source::offset(addr(0, "m_fc1")), source::offset(addr(0, "m_norm")),
                     source::offset(addr(0, "m_fc1_bias")), static_cast<unsigned>(m),
                     source::ddr(merger_fc1_w_)));
+                }
             } else
 #endif
             {
@@ -999,10 +1004,16 @@ void Qwen3_5VisionModel::emit_merger() {
 
             // (5) fc2 ROW 线性 (partition=0)。输入是 fc1 的 col shard（正好 = 本核的
             //     K-slice），产每核部分和。fc2 bias core-0-only（行约定，reduce 后计一次）。
+            if (!(wall_vision_mxint8_ && qwen35_vision_source::linear_mxint8(
+                      merger_mx_.fc2, merger_mx_.fc2_scale,
+                      addr(0, "m_fc1"), addr(0, "m_fc2"),
+                      /*M=*/m, /*N=*/oh, /*K=*/mh, /*partition=*/0,
+                      addr(0, "m_fc2_bias")))) {
             qwen35_vision_source::linear(
                 addr(0, "m_fc1"), merger_fc2_w_, addr(0, "m_fc2"),
                 /*M=*/m, /*N=*/oh, /*K=*/mh, /*partition=*/0, NUM_CORES,
                 addr(0, "m_fc2_bias"));
+            }
 
 #ifdef RPU_HAS_SOURCE_VISION
             if (qwen35_vision_source::enabled()) {
@@ -1358,12 +1369,21 @@ void Qwen3_5VisionModel::emit_kv_first_body(int layer_idx, const ChunkInfo& chun
         // their only SPM store (bit-identical to vision_qkv + 2 x rope_f16).
         namespace source = qwen35_vision_source;
         TORCH_CHECK(cur_pos == 0, "fused Vision Q/K/V+RoPE requires one chunk at position 0");
+        if (!(wall_vision_mxint8_ && source::qkv_rope_mxint8(
+                  vision_mx_[layer_idx].qkv, vision_mx_[layer_idx].qkv_scale,
+                  addr_offset("q").value, addr_offset("input_norm").value,
+                  source::offset(layer_addr(layer_idx, 0, "qkv_bias")),
+                  static_cast<unsigned>(seq_len),
+                  addr_offset("k").value, addr_offset("v").value,
+                  addr_offset("freq_cos_spm").value, addr_offset("freq_sin_spm").value,
+                  static_cast<unsigned>(source_max_rows())))) {
         source::launch(source::abi::vision_qkv_rope({addr_offset("q").value,
             addr_offset("input_norm").value,
             source::offset(layer_addr(layer_idx, 0, "qkv_bias")),
             static_cast<unsigned>(seq_len), source::ddr(lw.source_qkv_w),
             addr_offset("k").value, addr_offset("v").value,
             addr_offset("freq_cos_spm").value, addr_offset("freq_sin_spm").value, static_cast<unsigned>(source_max_rows())}));
+        }
     } else
 #endif
 #ifdef RPU_HAS_SOURCE_VISION
@@ -1621,10 +1641,15 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
                      addr(0, "sdpa_out"), chunk, local_q_dim, NUM_CORES);
 
     // Phase 4: O_proj (row-partition, with bias) + AllReduce + Residual.
+    if (!(wall_vision_mxint8_ && qwen35_vision_source::linear_mxint8(
+              vision_mx_[layer_idx].o, vision_mx_[layer_idx].o_scale,
+              addr(0, "sdpa_out"), addr(0, "oproj"),
+              seq_len, h, nq * hd, 0, layer_addr(layer_idx, 0, "o_bias")))) {
     qwen35_vision_source::linear(
         addr(0, "sdpa_out"), lw.o_w, addr(0, "oproj"),
         seq_len, h, nq * hd, 0, NUM_CORES,
         layer_addr(layer_idx, 0, "o_bias"));
+    }
     emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::OPartial,
                      addr(0, "oproj"), chunk, h, NUM_CORES);
     // Phase 5: LayerNorm2 + fc1+bias + GELU (gelu_pytorch_tanh per Q3.5 config).
@@ -1660,10 +1685,16 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
         // fc1 with tanh GELU applied before the only store; no pre-GELU
         // intermediate exists, so the Fc1PreGelu probe has nothing to read.
         namespace source = qwen35_vision_source;
+        if (!(wall_vision_mxint8_ && source::up_gelu_mxint8(
+                  vision_mx_[layer_idx].up, vision_mx_[layer_idx].up_scale,
+                  source::offset(addr(0, "fc1")), source::offset(addr(0, "oproj")),
+                  source::offset(layer_addr(layer_idx, 0, "fc1_bias")),
+                  static_cast<unsigned>(seq_len)))) {
         source::launch(source::abi::vision_up_gelu(source::offset(addr(0, "fc1")),
             source::offset(addr(0, "oproj")),
             source::offset(layer_addr(layer_idx, 0, "fc1_bias")),
             static_cast<unsigned>(seq_len), source::ddr(lw.fc1_w)));
+        }
     } else
 #endif
     {
@@ -1683,10 +1714,15 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
 
     // Phase 6: fc2 + AllReduce + Residual (writes back to residual1 in
     // SPM_RESIDENT mode so the next layer's Phase 1 LN1 reads directly).
+    if (!(wall_vision_mxint8_ && qwen35_vision_source::linear_mxint8(
+              vision_mx_[layer_idx].down, vision_mx_[layer_idx].down_scale,
+              addr(0, "fc1"), addr(0, "oproj"),
+              seq_len, h, is_, 0, layer_addr(layer_idx, 0, "fc2_bias")))) {
     qwen35_vision_source::linear(
         addr(0, "fc1"), lw.fc2_w, addr(0, "oproj"),
         seq_len, h, is_, 0, NUM_CORES,
         layer_addr(layer_idx, 0, "fc2_bias"));
+    }
     emit_debug_probe(layer_idx, Qwen3_5VisionDebugStage::Fc2Partial,
                      addr(0, "oproj"), chunk, h, NUM_CORES);
 #ifdef RPU_HAS_SOURCE_VISION_FUSION
@@ -2155,6 +2191,7 @@ int64_t Qwen3_5VisionModel::subclass_layout_hash() const {
     hash = detail::layout_mix(hash, qwen35_vision_source::fusion());
     hash = detail::layout_mix(hash, skip_tower_output());
     hash = detail::layout_mix(hash, wall_v1010_profile_);
+    if (wall_vision_mxint8_) hash = detail::layout_mix(hash, 0x564d5838);
     for (const auto& span : spatial_image_spans_) {
         hash = detail::layout_mix(hash, span.len);
     }
@@ -2387,6 +2424,11 @@ void Qwen3_5VisionModel::set_weights(
                      hidden_size, intermediate_size);
     set_num_layers(N);
     eps_ = eps;
+
+    // A fresh weight install invalidates any prior MXINT8 quantization:
+    // its INT8 tiles refer to the replaced FP16 production tiles.
+    wall_vision_mxint8_ = false;
+    vision_mx_.clear();
 
     // head_dim is exact for Qwen3.5 (64 — no SigLIP-style 72→80 pad).
     orig_head_dim_ = head_dim;
@@ -2652,8 +2694,9 @@ void Qwen3_5VisionModel::set_merger(
 
     TORCH_CHECK(!qwen35_vision_source::enabled() || out_hidden_size == 2048,
                 "Vision source merger output must be 2048");
-    merger_fc1_w_  = aligned_source_weight(fc1_w);   merger_fc1_b_  = fc1_b;
-    merger_fc2_w_  = aligned_source_weight(fc2_w);   merger_fc2_b_  = fc2_b;
+    // The merger MXINT8 tiles refer to the replaced FP16 weights.
+    merger_mx_ = {};
+    merger_fc1_w_  = aligned_source_weight(fc1_w);   merger_fc1_b_  = fc1_b;    merger_fc2_w_  = aligned_source_weight(fc2_w);   merger_fc2_b_  = fc2_b;
     merger_norm_w_ = norm_w;  merger_norm_b_ = norm_b;
     out_hidden_size_ = out_hidden_size;
     merger_hidden_   = mh;
@@ -2688,6 +2731,91 @@ void Qwen3_5VisionModel::set_temporal(
     temporal_patches_per_frame_ = patches_per_frame;
     has_temporal_ = true;
     invalidate_model_state();
+}
+
+// ── quantize_vision_mxint8_weights: install-time W8A16 conversion of the
+//    tower + merger production FP16 TP8 tiles into MXINT8 tiles and E8M0
+//    scales, one quantizer launch per weight (mirrors the Action and language
+//    install paths). Tower column weights: qkv concat (rows 3072, K1024) and
+//    up (rows 4096, K1024); tower row weights: o (rows 1024, K1024) and down
+//    (rows 1024, K4096); merger column fc1 (rows 4096, K4096) and row fc2
+//    (rows 2048, K4096). ─────────────────────────────────────────────────────
+std::vector<at::Tensor> Qwen3_5VisionModel::quantize_vision_mxint8_weights() {
+    TORCH_CHECK(!layer_weights_.empty(),
+                "Qwen3.5 Vision MXINT8 quantization requires set_weights "
+                "first");
+    TORCH_CHECK(!wall_vision_mxint8_,
+                "Qwen3.5 Vision MXINT8 quantization may only be called "
+                "once");
+    TORCH_CHECK(get_last_resolved_chunk_size() == 0,
+                "Qwen3.5 Vision MXINT8 quantization must run before the "
+                "first forward");
+    TORCH_CHECK(qwen35_vision_source::enabled() && qwen35_vision_source::fusion(),
+                "Qwen3.5 Vision MXINT8 requires the fused Wall Vision "
+                "source profile (the unfused tower has no MXINT8 "
+                "QKV+RoPE or Up+GELU programs)");
+    TORCH_CHECK(qwen35_vision_source::mxint8_available(),
+                "Qwen3.5 Vision MXINT8 requires an rpu_ops SDK with the "
+                "vision MXINT8 GEMMs and a rebuilt RhinoForge");
+    // The MXINT8 programs are fixed to the Wall Vision TP8 geometry.
+    TORCH_CHECK(num_layers() == 24 && hidden_size() == 1024 &&
+                    intermediate_size() == 4096,
+                "Qwen3.5 Vision MXINT8 requires the 24-layer 1024/4096 "
+                "tower");
+    TORCH_CHECK(has_merger_ && merger_fc1_w_.defined() && merger_fc2_w_.defined(),
+                "Qwen3.5 Vision MXINT8 requires qwen3_5_vision_set_merger "
+                "first (the in-graph merger is part of the profile)");
+    namespace source = qwen35_vision_source;
+    // 256-byte aligned uint8 DDR storage on the weights' device.
+    auto bytes = [](const at::Tensor& like, int64_t count) {
+        auto storage = at::empty({count + 256}, like.options().dtype(at::kByte));
+        const uint64_t address = RpuGetDevAddr(storage.data_ptr());
+        return storage.narrow(0, static_cast<int64_t>((256 - (address & 255)) & 255), count);
+    };
+    std::vector<VisionMxint8Weights> weights(num_layers());
+    std::vector<at::Tensor> out;
+    for (int64_t i = 0; i < num_layers(); ++i) {
+        const auto& lw = layer_weights_[i];
+        auto& w = weights[i];
+        TORCH_CHECK(lw.source_qkv_w.defined(),
+                    "Qwen3.5 Vision MXINT8 layer ", i,
+                    " lacks the concatenated source q/k/v weight");
+        w.qkv = bytes(lw.source_qkv_w, 3072 * 1024);
+        w.qkv_scale = bytes(lw.source_qkv_w, 3072 * 32);
+        source::quant_col_weight_k1024(lw.source_qkv_w, w.qkv, w.qkv_scale, 24);
+        TORCH_CHECK(lw.fc1_w.defined(),
+                    "Qwen3.5 Vision MXINT8 layer ", i, " lacks the up weight");
+        w.up = bytes(lw.fc1_w, 4096 * 1024);
+        w.up_scale = bytes(lw.fc1_w, 4096 * 32);
+        source::quant_col_weight_k1024(lw.fc1_w, w.up, w.up_scale, 32);
+        TORCH_CHECK(lw.o_w.defined(),
+                    "Qwen3.5 Vision MXINT8 layer ", i, " lacks the O weight");
+        w.o = bytes(lw.o_w, 1024 * 1024);
+        w.o_scale = bytes(lw.o_w, 1024 * 64);
+        source::quant_row_weight_k1024(lw.o_w, w.o, w.o_scale, 32);
+        TORCH_CHECK(lw.fc2_w.defined(),
+                    "Qwen3.5 Vision MXINT8 layer ", i,
+                    " lacks the down weight");
+        w.down = bytes(lw.fc2_w, 1024 * 4096);
+        w.down_scale = bytes(lw.fc2_w, 1024 * 128);
+        source::quant_row_weight_k4096(lw.fc2_w, w.down, w.down_scale, 32);
+        for (const auto* t : {&w.qkv, &w.qkv_scale, &w.up, &w.up_scale,
+                              &w.o, &w.o_scale, &w.down, &w.down_scale})
+            out.push_back(*t);
+    }
+    auto& m = merger_mx_;
+    m.fc1 = bytes(merger_fc1_w_, 4096 * 4096);
+    m.fc1_scale = bytes(merger_fc1_w_, 4096 * 128);
+    source::quant_col_weight_k4096(merger_fc1_w_, m.fc1, m.fc1_scale, 32);
+    m.fc2 = bytes(merger_fc2_w_, 2048 * 4096);
+    m.fc2_scale = bytes(merger_fc2_w_, 2048 * 128);
+    source::quant_row_weight_k4096(merger_fc2_w_, m.fc2, m.fc2_scale, 64);
+    for (const auto* t : {&m.fc1, &m.fc1_scale, &m.fc2, &m.fc2_scale})
+        out.push_back(*t);
+    vision_mx_ = std::move(weights);
+    wall_vision_mxint8_ = true;
+    invalidate_model_state();  // Must remain the last statement.
+    return out;
 }
 
 }  // namespace v3
@@ -2772,6 +2900,11 @@ void rpu_qwen3_5_vision_set_temporal(
 {
     Qwen3_5VisionRegistry::get(handle, "rpu_qwen3_5_vision_set_temporal")
         ->set_temporal(temporal_pe, num_frames, patches_per_frame);
+}
+
+std::vector<at::Tensor> rpu_qwen3_5_quantize_vision_mxint8_weights(int64_t handle) {
+    return Qwen3_5VisionRegistry::get(handle, "rpu_qwen3_5_quantize_vision_mxint8_weights")
+        ->quantize_vision_mxint8_weights();
 }
 
 at::Tensor rpu_qwen3_5_vision_get_merger_out(int64_t handle) {

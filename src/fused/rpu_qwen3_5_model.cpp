@@ -1585,12 +1585,28 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         TORCH_CHECK(source_lang_weights_set_ && lw.source_qkv_w.defined(),
                     "lang_qkv selected but source weights were not installed");
 #ifdef RPU_HAS_SOURCE_LANG_PLANAR
-        qwen35_lang_packed_source::gemm(
-            qwen35_lang_packed_source::abi::Entry::LangQkv,
-            addr(0, "input_norm"),
-            {addr(0, "q"), addr(0, "attn_gate"), addr(0, "k"),
-             addr(0, "v"), 0, 0},
-            static_cast<std::uint32_t>(seq_len), lw.source_qkv_w);
+        // The streamed MXINT8 family admits M<=384 until the m512 variants
+        // exist; the 448/512 buckets keep the FP16 entry.
+        const auto& lang_mx = (wall_lang_mxint8_ && seq_len <= 384)
+            ? &lang_mx_[layer_idx] : nullptr;
+        if (lang_mx != nullptr) {
+            TORCH_CHECK(lang_mx->qkv.defined(),
+                        "lang MXINT8 weights were not quantized");
+            qwen35_lang_packed_source::gemm_mxint8(
+                qwen35_lang_packed_source::abi::Entry::LangQkvMxint8,
+                addr(0, "input_norm"),
+                {addr(0, "q"), addr(0, "attn_gate"), addr(0, "k"),
+                 addr(0, "v"), 0, 0},
+                static_cast<std::uint32_t>(seq_len), lang_mx->qkv,
+                lang_mx->qkv_scale);
+        } else {
+            qwen35_lang_packed_source::gemm(
+                qwen35_lang_packed_source::abi::Entry::LangQkv,
+                addr(0, "input_norm"),
+                {addr(0, "q"), addr(0, "attn_gate"), addr(0, "k"),
+                 addr(0, "v"), 0, 0},
+                static_cast<std::uint32_t>(seq_len), lw.source_qkv_w);
+        }
 #else
         TORCH_CHECK(false,
                     "lang_qkv requires an ABI-7 planar language GEMM build");
@@ -1848,8 +1864,15 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     // O-proj row-partition over tp cores; reduce back to NUM_CORES below.
     rpu_prepare_ring_all_reduce_input(
         addr(0, "oproj"), seq_len, h, tp);
-    launch_linear(
-        addr(0, "output"), lw.o_w, addr(0, "oproj"), seq_len, h, nq * hd, 0, tp);
+    // The full-K row MXINT8 entry admits the whole 64..512 envelope; decode
+    // and the non-prefill rows keep the FP16 source path.
+    if (!(wall_lang_mxint8_ && qwen35_lang_source::linear_mxint8(
+            lang_mx_[layer_idx].o, lang_mx_[layer_idx].o_scale,
+            addr(0, "output"), addr(0, "oproj"), seq_len, h, nq * hd,
+            /*partition=*/0, tp, action_mode_))) {
+        launch_linear(
+            addr(0, "output"), lw.o_w, addr(0, "oproj"), seq_len, h, nq * hd, 0, tp);
+    }
 
     // Phase 5: attention reduce + residual (tp inputs → NUM_CORES out).
     // In the diagnostic Wall arm, gate each row-partitioned partial before the
@@ -1968,11 +1991,26 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         TORCH_CHECK(source_lang_weights_set_ && lw.source_qkv_zba_w.defined(),
                     "lang_qkv_zba selected but source weights were not installed");
 #ifdef RPU_HAS_SOURCE_LANG_PLANAR
-        qwen35_lang_packed_source::gemm(
-            qwen35_lang_packed_source::abi::Entry::LangQkvZba,
-            D("input_norm"),
-            {q_out, k_out, v_out, z_out, b_out, a_out},
-            static_cast<std::uint32_t>(L), lw.source_qkv_zba_w);
+        // The streamed MXINT8 family admits M<=384 until the m512 variants
+        // exist; the 448/512 buckets keep the FP16 entry.
+        const auto& lang_mx = (wall_lang_mxint8_ && L <= 384)
+            ? &lang_mx_[layer_idx] : nullptr;
+        if (lang_mx != nullptr) {
+            TORCH_CHECK(lang_mx->qkv_zba.defined(),
+                        "lang MXINT8 weights were not quantized");
+            qwen35_lang_packed_source::gemm_mxint8(
+                qwen35_lang_packed_source::abi::Entry::LangQkvZbaMxint8,
+                D("input_norm"),
+                {q_out, k_out, v_out, z_out, b_out, a_out},
+                static_cast<std::uint32_t>(L), lang_mx->qkv_zba,
+                lang_mx->qkv_zba_scale);
+        } else {
+            qwen35_lang_packed_source::gemm(
+                qwen35_lang_packed_source::abi::Entry::LangQkvZba,
+                D("input_norm"),
+                {q_out, k_out, v_out, z_out, b_out, a_out},
+                static_cast<std::uint32_t>(L), lw.source_qkv_zba_w);
+        }
 #else
         TORCH_CHECK(false,
                     "lang_qkv_zba requires an ABI-7 planar language GEMM build");
@@ -2510,10 +2548,18 @@ void Qwen3_5Model::emit_lang_mlp_pipeline(
             local_elements, ValuOpType::MUL, c10::Half(1.0));
     }
 
-    // launch_linear selects only the layout-compatible LangDown entry here.
-    launch_linear(
-        addr(0, "gate"), down_w, addr(0, "down"),
-        seq_len, h, intermediate, /*partition=*/0, NUM_CORES);
+    // launch_linear selects only the layout-compatible LangDown entry here;
+    // with quantized weights the full-K row MXINT8 entry takes the whole
+    // 64..512 envelope.
+    if (!(wall_lang_mxint8_ && qwen35_lang_source::linear_mxint8(
+            lang_mx_[layer_idx].down, lang_mx_[layer_idx].down_scale,
+            addr(0, "gate"), addr(0, "down"),
+            seq_len, h, intermediate, /*partition=*/0, NUM_CORES,
+            action_mode_))) {
+        launch_linear(
+            addr(0, "gate"), down_w, addr(0, "down"),
+            seq_len, h, intermediate, /*partition=*/0, NUM_CORES);
+    }
     qwen35_lang_source::all_reduce(
         addr(0, "down"), addr(0, "residual2"), addr(0, "residual1"),
         seq_len, h, NUM_CORES, NUM_CORES,
@@ -2584,11 +2630,26 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
                 source_lang_weights_set_ && lw.source_gateup_w.defined(),
                 "lang_gateup selected but source weights were not installed");
 #ifdef RPU_HAS_SOURCE_LANG_PLANAR
-            qwen35_lang_packed_source::gemm(
-                qwen35_lang_packed_source::abi::Entry::LangGateUp,
-                addr(0, "residual1"),
-                {addr(0, "gate"), addr(0, "up"), 0, 0, 0, 0},
-                static_cast<std::uint32_t>(seq_len), lw.source_gateup_w);
+            // The streamed MXINT8 family admits M<=384 until the m512
+            // variants exist; the 448/512 buckets keep the FP16 entry.
+            const auto& lang_mx = (wall_lang_mxint8_ && seq_len <= 384)
+                ? &lang_mx_[layer_idx] : nullptr;
+            if (lang_mx != nullptr) {
+                TORCH_CHECK(lang_mx->gateup.defined(),
+                            "lang MXINT8 weights were not quantized");
+                qwen35_lang_packed_source::gemm_mxint8(
+                    qwen35_lang_packed_source::abi::Entry::LangGateUpMxint8,
+                    addr(0, "residual1"),
+                    {addr(0, "gate"), addr(0, "up"), 0, 0, 0, 0},
+                    static_cast<std::uint32_t>(seq_len), lang_mx->gateup,
+                    lang_mx->gateup_scale);
+            } else {
+                qwen35_lang_packed_source::gemm(
+                    qwen35_lang_packed_source::abi::Entry::LangGateUp,
+                    addr(0, "residual1"),
+                    {addr(0, "gate"), addr(0, "up"), 0, 0, 0, 0},
+                    static_cast<std::uint32_t>(seq_len), lw.source_gateup_w);
+            }
 #else
             TORCH_CHECK(
                 false,
@@ -2615,10 +2676,17 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
                     local_elements, ValuOpType::MUL, c10::Half(1.0),
                     NUM_CORES);
             }
-            launch_linear(
-                addr(0, "gate"), lw.down_w, addr(0, "down"),
-                seq_len, h, intermediate_size(),
-                /*partition=*/0, NUM_CORES);
+            // The full-K row MXINT8 entries admit the whole 64..512 envelope.
+            if (!(lang_mx != nullptr && qwen35_lang_source::linear_mxint8(
+                    lang_mx->down, lang_mx->down_scale,
+                    addr(0, "gate"), addr(0, "down"),
+                    seq_len, h, intermediate_size(),
+                    /*partition=*/0, NUM_CORES, action_mode_))) {
+                launch_linear(
+                    addr(0, "gate"), lw.down_w, addr(0, "down"),
+                    seq_len, h, intermediate_size(),
+                    /*partition=*/0, NUM_CORES);
+            }
             qwen35_lang_source::all_reduce(
                 addr(0, "down"), addr(0, "residual2"),
                 addr(0, "residual1"), seq_len, h,
@@ -3157,6 +3225,8 @@ int64_t Qwen3_5Model::subclass_layout_hash() const {
     // MXINT8 swaps the GEMM weights for INT8 tiles plus E8M0 scale bytes
     // (the activations stay FP16 in W8A16).
     if (wall_action_mxint8_) hash = detail::layout_mix(hash, 0x4d584638);
+    // The language prefill GEMMs swap the same way on the base handle.
+    if (wall_lang_mxint8_) hash = detail::layout_mix(hash, 0x4c4d5838);
     if (wall_action_mode_ && action_residual_scale_ != 4.0)
         hash = detail::layout_mix(hash, static_cast<int64_t>(action_residual_scale_));
     // Diagnostics add fixed-target DMAs to the Graph. Toggling the global
@@ -3537,6 +3607,81 @@ std::vector<at::Tensor> Qwen3_5Model::quantize_action_mxint8_weights() {
     }
     action_mx_ = std::move(weights);
     invalidate_model_state();
+    return out;
+}
+
+std::vector<at::Tensor> Qwen3_5Model::quantize_lang_mxint8_weights() {
+    TORCH_CHECK(num_layers() > 0 && !layer_weights_.empty(),
+                "Qwen3.5 language MXINT8 quantization requires set_weights "
+                "first");
+    TORCH_CHECK(!wall_lang_mxint8_,
+                "Qwen3.5 language MXINT8 quantization may only be called "
+                "once");
+    TORCH_CHECK(get_last_resolved_chunk_size() == 0,
+                "Qwen3.5 language MXINT8 quantization must run before the "
+                "first forward");
+    TORCH_CHECK(qwen35_lang_packed_source::mxint8_available(),
+                "Wall language MXINT8 requires an rpu_ops SDK with the "
+                "language MXINT8 GEMMs and a rebuilt RhinoForge");
+    // The MXINT8 programs are fixed to the Wall base-prefill TP8 geometry.
+    TORCH_CHECK(hidden_size() == 2048 && intermediate_size() == 6144,
+                "Qwen3.5 language MXINT8 requires hidden 2048 and "
+                "intermediate 6144");
+    TORCH_CHECK(source_lang_weights_set_,
+                "Qwen3.5 language MXINT8 requires "
+                "qwen3_5_set_source_lang_weights first");
+    // 256-byte aligned uint8 DDR storage on the weights' device.
+    auto bytes = [](const at::Tensor& like, int64_t count) {
+        auto storage = at::empty({count + 256}, like.options().dtype(at::kByte));
+        const uint64_t address = RpuGetDevAddr(storage.data_ptr());
+        return storage.narrow(0, static_cast<int64_t>((256 - (address & 255)) & 255), count);
+    };
+    std::vector<LangMxint8Weights> weights(num_layers());
+    std::vector<at::Tensor> out;
+    for (int64_t i = 0; i < num_layers(); ++i) {
+        const auto& lw = layer_weights_[i];
+        auto& w = weights[i];
+        if (layer_is_full_[i]) {
+            TORCH_CHECK(lw.source_qkv_w.defined(),
+                        "Qwen3.5 language MXINT8 full-attention layer ", i,
+                        " lacks the packed source q/k/v/gate weight");
+            w.qkv = bytes(lw.source_qkv_w, 8 * 1024 * 2048);
+            w.qkv_scale = bytes(lw.source_qkv_w, 8 * 1024 * 64);
+            qwen35_lang_packed_source::quant_col_weight_k2048(
+                lw.source_qkv_w, w.qkv, w.qkv_scale, 64);
+            w.o = bytes(lw.o_w, 2048 * 2048);
+            w.o_scale = bytes(lw.o_w, 2048 * 64);
+            qwen35_lang_packed_source::quant_row_weight_k2048(
+                lw.o_w, w.o, w.o_scale, 64);
+        } else {
+            TORCH_CHECK(lw.source_qkv_zba_w.defined(),
+                        "Qwen3.5 language MXINT8 GDN layer ", i,
+                        " lacks the packed source q/k/v/z/b/a weight");
+            w.qkv_zba = bytes(lw.source_qkv_zba_w, 8 * 1056 * 2048);
+            w.qkv_zba_scale = bytes(lw.source_qkv_zba_w, 8 * 1056 * 64);
+            qwen35_lang_packed_source::quant_col_weight_k2048(
+                lw.source_qkv_zba_w, w.qkv_zba, w.qkv_zba_scale, 66);
+        }
+        TORCH_CHECK(lw.source_gateup_w.defined(),
+                    "Qwen3.5 language MXINT8 layer ", i,
+                    " lacks the packed source gate/up weight");
+        w.gateup = bytes(lw.source_gateup_w, 8 * 1536 * 2048);
+        w.gateup_scale = bytes(lw.source_gateup_w, 8 * 1536 * 64);
+        qwen35_lang_packed_source::quant_col_weight_k2048(
+            lw.source_gateup_w, w.gateup, w.gateup_scale, 96);
+        w.down = bytes(lw.down_w, 2048 * 6144);
+        w.down_scale = bytes(lw.down_w, 2048 * 256);
+        qwen35_lang_packed_source::quant_row_weight_k6144(
+            lw.down_w, w.down, w.down_scale, 64);
+        const auto none = at::empty({0}, lw.gate_w.options().dtype(at::kByte));
+        for (const auto* t : {&w.qkv, &w.qkv_scale, &w.qkv_zba, &w.qkv_zba_scale,
+                               &w.gateup, &w.gateup_scale, &w.down, &w.down_scale,
+                               &w.o, &w.o_scale})
+            out.push_back(t->defined() ? *t : none);
+    }
+    lang_mx_ = std::move(weights);
+    wall_lang_mxint8_ = true;
+    invalidate_model_state();  // Must remain the last statement.
     return out;
 }
 
@@ -4097,6 +4242,11 @@ void rpu_qwen3_5_set_action_fusion_weights(
 std::vector<at::Tensor> rpu_qwen3_5_quantize_action_mxint8_weights(int64_t handle) {
     return Qwen3_5Registry::get(handle, "rpu_qwen3_5_quantize_action_mxint8_weights")
         ->quantize_action_mxint8_weights();
+}
+
+std::vector<at::Tensor> rpu_qwen3_5_quantize_lang_mxint8_weights(int64_t handle) {
+    return Qwen3_5Registry::get(handle, "rpu_qwen3_5_quantize_lang_mxint8_weights")
+        ->quantize_lang_mxint8_weights();
 }
 
 void rpu_qwen3_5_set_prefill_rope(int64_t handle, const at::Tensor& cos, const at::Tensor& sin) {

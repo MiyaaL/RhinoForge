@@ -92,3 +92,47 @@ def row_scales(e8m0: torch.Tensor) -> torch.Tensor:
         raise ValueError("row MXINT8 scales need K=2048 and N % 32 == 0")
     return (e8m0.reshape(rows // 32, 2, 16, NUM_CORES, blocks // NUM_CORES)
             .permute(0, 3, 2, 1, 4).contiguous().reshape(rows, blocks))
+
+
+def col_scales_strided(e8m0: torch.Tensor, stride: int) -> torch.Tensor:
+    """E8M0 [N, K/32] -> [N/128][core][16 n][stride] with zero padding.
+
+    The fixed-K quantizers pad the column E8M0 row stride to a multiple of 16
+    bytes covering K/32 (K2048 -> stride 64)."""
+    rows, blocks = e8m0.shape
+    if not isinstance(stride, int) or blocks > stride or stride % 16 or rows % (16 * NUM_CORES):
+        raise ValueError(
+            "column MXINT8 scales need an int stride >= K/32, a multiple of "
+            "16, and N % 128 == 0"
+        )
+    out = (e8m0.reshape(NUM_CORES, rows // 16 // NUM_CORES, 16, blocks)
+           .permute(1, 0, 2, 3).contiguous().reshape(rows, blocks))
+    if stride == blocks:
+        return out
+    padded = torch.zeros(rows, stride, dtype=torch.uint8)
+    padded[:, :blocks] = out
+    return padded
+
+
+def row_scales_strided(e8m0: torch.Tensor, stride: int) -> torch.Tensor:
+    """E8M0 [N, K/32] -> [N/32][core][16 n][stride] with zero padding.
+
+    The fixed-K quantizers pad the row E8M0 stride to a multiple of 16 bytes
+    covering K/128 (row K2048 -> 16, K6144 -> 64)."""
+    rows, blocks = e8m0.shape
+    kb = blocks // NUM_CORES
+    if (not isinstance(stride, int) or 2 * kb > stride or stride % 16
+            or blocks % NUM_CORES or rows % 32):
+        raise ValueError(
+            "row MXINT8 scales need an int stride >= K/128, a multiple of 16, "
+            "and N % 32 == 0"
+        )
+    out = torch.zeros(rows // 32, NUM_CORES, 16, 2, kb, dtype=torch.uint8)
+    out[:] = (e8m0.reshape(rows // 32, 2, 16, NUM_CORES, kb)
+              .permute(0, 3, 2, 1, 4))
+    out = out.reshape(rows // 32, NUM_CORES, 16, 2 * kb)
+    if stride == 2 * kb:
+        return out.reshape(rows, blocks)
+    padded = torch.zeros(rows // 32, NUM_CORES, 16, stride, dtype=torch.uint8)
+    padded[:, :, :, :2 * kb] = out
+    return padded.reshape(-1)

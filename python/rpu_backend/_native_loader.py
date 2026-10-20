@@ -426,6 +426,8 @@ def load_cpp_extension(
                 "_source_lang_selected",
                 "_source_lang_planar_available",
                 "_source_lang_compact_qkv_available",
+                "_source_lang_mxint8_available",
+                "_source_vision_mxint8_available",
                 "_wall_v1010_ready",
             }:
                 setattr(cpp_ext, name, getattr(extension, name))

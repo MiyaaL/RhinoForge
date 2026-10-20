@@ -486,14 +486,23 @@ def _assemble_wall_gateup_weight(layer):
 
 
 def _prepare_wall_planar_lang_source_weights(
-    inner, is_full, selected, transform_linear_weight
+    inner, is_full, selected, transform_linear_weight, snapshot=False
 ):
-    """Build ABI-7 source tensors from untouched CPU FP16 HF weights."""
+    """Build ABI-7 source tensors from untouched CPU FP16 HF weights.
+
+    With ``snapshot`` set, also return per-layer pre-conversion references for
+    the MXINT8 byte verification: the assembled packed tensors are fresh
+    ``torch.cat`` copies, but o/down must be cloned because the in-place
+    conversion below swizzles them (q/k/v and the GDN projections are skipped
+    there yet still re-permuted by the GDN mixer prep).
+    """
     import torch
 
     source_qkv, source_qkv_zba, source_gateup = [], [], []
+    raw = [] if snapshot else None
     for index, layer in enumerate(inner.layers):
         empty = torch.empty(0, dtype=torch.float16, device="cpu")
+        entry = None if snapshot else None
         if ("qkv" in selected or "compact_qkv" in selected) and is_full[index]:
             packed = (
                 _assemble_wall_compact_qkv_weight(layer)
@@ -502,6 +511,8 @@ def _prepare_wall_planar_lang_source_weights(
             )
             source_qkv.append(
                 transform_linear_weight(packed, 1, num_cores=8))
+            if snapshot:
+                entry = {"qkv": packed}
         else:
             source_qkv.append(empty)
 
@@ -509,6 +520,8 @@ def _prepare_wall_planar_lang_source_weights(
             packed = _assemble_wall_gdn_qkv_zba_weight(layer)
             source_qkv_zba.append(
                 transform_linear_weight(packed, 1, num_cores=8))
+            if snapshot:
+                entry = {"qkv_zba": packed}
         else:
             source_qkv_zba.append(empty)
 
@@ -516,9 +529,18 @@ def _prepare_wall_planar_lang_source_weights(
             packed = _assemble_wall_gateup_weight(layer)
             source_gateup.append(
                 transform_linear_weight(packed, 1, num_cores=8))
+            if snapshot:
+                if entry is None:
+                    entry = {}
+                entry["gateup"] = packed
+                entry["down"] = layer.mlp.down_proj.weight.detach().clone()
+                if is_full[index]:
+                    entry["o"] = layer.self_attn.o_proj.weight.detach().clone()
         else:
             source_gateup.append(empty)
-    return source_qkv, source_qkv_zba, source_gateup
+        if snapshot:
+            raw.append(entry)
+    return source_qkv, source_qkv_zba, source_gateup, raw
 
 
 def _build_partial_mrope_cos_sin(head_dim, rotary_dim, rope_theta, max_seq,
@@ -864,15 +886,23 @@ def _install_qwen3_5_text_for_rpu_impl(
     # Build every selected source tensor while q/k/v, GDN projections, and
     # gate/up are still the untouched CPU FP16 checkpoint layout. The generic
     # conversion below is irreversible and owns separate reference tensors.
+    lang_verify = False
     if selected_planar_source:
-        source_qkv, source_qkv_zba, source_gateup = (
+        from rpu_backend.adapters.wall_qwen35 import mxint8 as wall_mxint8
+
+        lang_verify = (
+            wall_mxint8.resolve_lang_precision() == "mxint8"
+            and wall_mxint8.lang_verify_requested()
+        )
+        source_qkv, source_qkv_zba, source_gateup, raw_lang_weights = (
             _prepare_wall_planar_lang_source_weights(
                 inner, is_full, selected_planar_source,
-                transform_linear_weight,
+                transform_linear_weight, snapshot=lang_verify,
             )
         )
     else:
         source_qkv = source_qkv_zba = source_gateup = []
+        raw_lang_weights = None
 
     # Swizzle every Linear except q/k/v_proj (split / replicated manually below) and
     # lm_head. lm_head is tied to embed_tokens.weight (tie_word_embeddings=True);
@@ -1117,9 +1147,42 @@ def _install_qwen3_5_text_for_rpu_impl(
             torch.ops.rpu, "qwen3_5_set_action_fusion_weights"
         ):
             torch.ops.rpu.qwen3_5_set_action_fusion_weights(handle, action_qkvg)
+        lang_mxint8_weights = None
         if selected_planar_source:
             torch.ops.rpu.qwen3_5_set_source_lang_weights(
                 handle, source_qkv, source_qkv_zba, source_gateup)
+            # Language prefill MXINT8 W8A16: quantize the installed FP16 GEMM
+            # weights on the device. The optional byte-level verification
+            # compares against the pre-conversion snapshots taken above: by
+            # this point the in-place conversion has already swizzled
+            # gate/up/down/o, so re-deriving the reference from
+            # ``inner.layers`` would compare against permuted weights.
+            from rpu_backend.adapters.wall_qwen35 import mxint8 as wall_mxint8
+
+            if wall_mxint8.resolve_lang_precision() == "mxint8":
+                if not hasattr(
+                    torch.ops.rpu, "qwen3_5_quantize_lang_mxint8_weights"
+                ):
+                    raise RuntimeError(
+                        "The loaded RhinoForge extension lacks "
+                        "qwen3_5_quantize_lang_mxint8_weights; rebuild it "
+                        "before installation"
+                    )
+                if wall_mxint8.lang_verify_requested() and (
+                    raw_lang_weights is None
+                ):
+                    raise RuntimeError(
+                        "language MXINT8 verification requires the planar "
+                        "source weights"
+                    )
+                lang_mxint8_weights = (
+                    torch.ops.rpu.qwen3_5_quantize_lang_mxint8_weights(handle)
+                )
+                if lang_verify:
+                    wall_mxint8.verify_lang_device_weights(
+                        raw_lang_weights, lang_mxint8_weights
+                    )
+                    raw_lang_weights = None  # release the snapshots
         torch.ops.rpu.qwen3_5_set_chunk_size_cap(handle, chunk_size_cap)
         torch.ops.rpu.qwen3_5_set_prefill_chunk_size(
             handle, exact_chunk_size
@@ -1164,6 +1227,9 @@ def _install_qwen3_5_text_for_rpu_impl(
             # callers can attach a retained cache plus bucket tuple after the
             # install; the forward path then keys by bucket, not real length.
             prefill_graph=prefill_graph,
+            # Language prefill MXINT8 weights (None on the FP16 path);
+            # retained for diagnostics and lifetime ownership.
+            lang_mxint8_weights=lang_mxint8_weights,
         )
     except BaseException:
         try:

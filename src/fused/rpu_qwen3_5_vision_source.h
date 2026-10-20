@@ -14,6 +14,9 @@
 #ifdef RPU_HAS_SOURCE_VISION_FUSION
 #include <rpu_ops/vision_fusion_abi.hpp>
 #endif
+#ifdef RPU_HAS_SOURCE_VISION_MXINT8
+#include <rpu_ops/mxint8_abi.hpp>
+#endif
 
 namespace qwen35_vision_source {
 inline bool enabled() { return rpu_source_ops::configuration().vision; }
@@ -112,6 +115,232 @@ inline void linear(std::uint32_t input, const at::Tensor& weight,
     rpu_launch_linear_spm_to_spm_acc16_kernel(input, weight, output, rows, n, k,
                                              partition, cores, bias);
 }
+
+#ifdef RPU_HAS_SOURCE_VISION_MXINT8
+namespace mx = rpu_ops::mxint8;
+
+inline bool mxint8_available() { return true; }
+
+inline std::uint64_t mx_ddr(const at::Tensor& tensor, std::uint64_t bytes,
+                            const char* role) {
+    TORCH_CHECK(tensor.defined() && tensor.device().type() == at::kPrivateUse1 &&
+                    tensor.scalar_type() == at::kByte &&
+                    tensor.is_contiguous() &&
+                    static_cast<std::uint64_t>(tensor.nbytes()) == bytes,
+                role, " must be a contiguous ", bytes, "-byte uint8 RPU tensor");
+    const auto address = ::rhino_lkn::RpuGetDevAddr(tensor.data_ptr());
+    TORCH_CHECK((address & 0xffU) == 0,
+                role, " requires a 256-byte aligned DDR address");
+    return address;
+}
+
+inline void launch_quant(const rpu_ops::mxint8::Plan& plan) {
+    auto* kernel = GET_KERNEL(plan.name);
+    TORCH_CHECK(kernel, "Missing Wall vision MXINT8 weight quantizer: ",
+                plan.name);
+    TORCH_CHECK(kernel->reset_regs() == 0,
+                "Wall vision MXINT8 quantizer reset_regs failed: ",
+                plan.name);
+    for (unsigned i = 0; i < plan.register_count; ++i)
+        TORCH_CHECK(kernel->set_regs(i, plan.regs[i]) == 0,
+                    "Wall vision MXINT8 quantizer parameter binding failed: ",
+                    plan.name);
+    auto* queue = GET_QUEUE(8);
+    queue->set_broadcast_mode(true);
+    queue->enqueu_kernel(*kernel, {plan.grid[0], plan.grid[1], plan.grid[2]},
+                         {0, 1, 2, 3, 4, 5, 6, 7});
+}
+
+// Install-time weight quantization, DDR to DDR: production FP16 TP8 tiles of
+// a vision column weight (K = 1024 or 4096, blocks = rows/128) or row weight
+// (K = 1024 or 4096, blocks = rows/32) into the MXINT8 tiles and E8M0
+// scales. The tower q/k/v concat, up and merger fc1 are column weights; the
+// tower o/down and merger fc2 are row weights.
+inline void quant_col_weight_k1024(const at::Tensor& src, const at::Tensor& q,
+                                    const at::Tensor& e8m0,
+                                    std::uint32_t blocks) {
+    const std::uint64_t rows = 128ULL * blocks;
+    TORCH_CHECK(static_cast<std::uint64_t>(src.numel()) == rows * 1024,
+                "Wall vision MXINT8 column weight quantizer source size "
+                "mismatch");
+    launch_quant(mx::quant_col_weight({
+        ddr(src),
+        mx_ddr(q, rows * 1024, "Wall vision MXINT8 weight"),
+        mx_ddr(e8m0, rows * 32, "Wall vision MXINT8 weight scale"),
+        blocks}));
+}
+
+inline void quant_col_weight_k4096(const at::Tensor& src, const at::Tensor& q,
+                                    const at::Tensor& e8m0,
+                                    std::uint32_t blocks) {
+    const std::uint64_t rows = 128ULL * blocks;
+    TORCH_CHECK(static_cast<std::uint64_t>(src.numel()) == rows * 4096,
+                "Wall vision MXINT8 column weight quantizer source size "
+                "mismatch");
+    launch_quant(mx::quant_col_weight_k4096({
+        ddr(src),
+        mx_ddr(q, rows * 4096, "Wall vision MXINT8 weight"),
+        mx_ddr(e8m0, rows * 128, "Wall vision MXINT8 weight scale"),
+        blocks}));
+}
+
+inline void quant_row_weight_k1024(const at::Tensor& src, const at::Tensor& q,
+                                   const at::Tensor& e8m0,
+                                   std::uint32_t blocks) {
+    const std::uint64_t rows = 32ULL * blocks;
+    TORCH_CHECK(static_cast<std::uint64_t>(src.numel()) == rows * 1024,
+                "Wall vision MXINT8 row weight quantizer source size "
+                "mismatch");
+    launch_quant(mx::quant_row_weight_k1024({
+        ddr(src),
+        mx_ddr(q, rows * 1024, "Wall vision MXINT8 weight"),
+        mx_ddr(e8m0, 32ULL * blocks * 64, "Wall vision MXINT8 weight scale"),
+        blocks}));
+}
+
+inline void quant_row_weight_k4096(const at::Tensor& src, const at::Tensor& q,
+                                   const at::Tensor& e8m0,
+                                   std::uint32_t blocks) {
+    const std::uint64_t rows = 32ULL * blocks;
+    TORCH_CHECK(static_cast<std::uint64_t>(src.numel()) == rows * 4096,
+                "Wall vision MXINT8 row weight quantizer source size "
+                "mismatch");
+    launch_quant(mx::quant_row_weight_k4096({
+        ddr(src),
+        mx_ddr(q, rows * 4096, "Wall vision MXINT8 weight"),
+        mx_ddr(e8m0, 32ULL * blocks * 128, "Wall vision MXINT8 weight scale"),
+        blocks}));
+}
+
+// MXINT8 W8A16 vision row-parallel GEMMs (tower O/down, merger fc2): FP16
+// activations in SPM exactly as the FP16 programs see them, INT8 weight
+// tiles with E8M0 scales in DDR. Returns false when this exact site is not
+// an admitted MXINT8 profile, so the caller falls back to the FP16 path.
+inline bool linear_mxint8(const at::Tensor& weight, const at::Tensor& scales,
+                          std::uint32_t input, std::uint32_t output,
+                          int64_t rows, int64_t n, int64_t k, int partition,
+                          std::uint32_t bias) {
+    if (!enabled() || rows <= 0 || rows > sdk_max_rows()) return false;
+    abi::Entry entry;
+    std::uint64_t weight_bytes = 0, scale_bytes = 0;
+    const char* operation = nullptr;
+    if (partition == 0 && n == 1024 && k == 1024) {
+        entry = abi::Entry::VisionOMxint8;
+        weight_bytes = 1024ULL * 1024;
+        scale_bytes = 1024ULL * 64;
+        operation = "O projection";
+    } else if (partition == 0 && n == 1024 && k == 4096) {
+        entry = abi::Entry::VisionDownMxint8;
+        weight_bytes = 1024ULL * 4096;
+        scale_bytes = 1024ULL * 128;
+        operation = "down projection";
+    } else if (partition == 0 && n == 2048 && k == 4096) {
+        entry = abi::Entry::MergerFc2Mxint8;
+        weight_bytes = 2048ULL * 4096;
+        scale_bytes = 2048ULL * 128;
+        operation = "merger fc2";
+    } else {
+        return false;
+    }
+    if (entry == abi::Entry::MergerFc2Mxint8) {
+        launch(abi::vision_projection({
+            entry, offset(output), offset(input), offset(bias),
+            static_cast<unsigned>(rows),
+            mx_ddr(weight, weight_bytes, "Wall vision MXINT8 weight"),
+            mx_ddr(scales, scale_bytes, "Wall vision MXINT8 weight scale")}));
+    } else {
+        launch(abi::vision_gemm({
+            entry, offset(output), offset(input), offset(bias),
+            static_cast<unsigned>(rows),
+            mx_ddr(weight, weight_bytes, "Wall vision MXINT8 weight"),
+            0, 0,
+            mx_ddr(scales, scale_bytes, "Wall vision MXINT8 weight scale")}));
+    }
+    return true;
+}
+
+// MXINT8 twins of the fused Wall Vision programs. Address conventions are
+// identical to the FP16 launches at the same sites (the callers pass local
+// SPM offsets / pre-offset biases exactly as they do today). Each returns
+// false on a build without the MXINT8 programs so the FP16 twin launches.
+inline bool qkv_rope_mxint8(const at::Tensor& weight, const at::Tensor& scales,
+                             std::uint32_t q, std::uint32_t src,
+                             std::uint32_t bias, std::uint32_t rows,
+                             std::uint32_t k, std::uint32_t v,
+                             std::uint32_t cosine, std::uint32_t sine,
+                             std::uint32_t table_rows) {
+    launch(abi::vision_qkv_rope_mxint8({
+        q, src, bias, rows,
+        mx_ddr(weight, 3072ULL * 1024, "Wall vision MXINT8 weight"),
+        mx_ddr(scales, 3072ULL * 32, "Wall vision MXINT8 weight scale"),
+        k, v, cosine, sine, table_rows}));
+    return true;
+}
+
+inline bool up_gelu_mxint8(const at::Tensor& weight, const at::Tensor& scales,
+                           std::uint32_t out, std::uint32_t src,
+                           std::uint32_t bias, std::uint32_t rows) {
+    launch(abi::vision_up_gelu_mxint8(
+        out, src, bias, rows,
+        mx_ddr(weight, 4096ULL * 1024, "Wall vision MXINT8 weight"),
+        mx_ddr(scales, 4096ULL * 32, "Wall vision MXINT8 weight scale")));
+    return true;
+}
+
+inline bool merger_fc1_gelu_mxint8(const at::Tensor& weight,
+                                   const at::Tensor& scales,
+                                   std::uint32_t out, std::uint32_t src,
+                                   std::uint32_t bias, std::uint32_t rows) {
+    launch(abi::merger_fc1_gelu_mxint8(
+        out, src, bias, rows,
+        mx_ddr(weight, 4096ULL * 4096, "Wall vision MXINT8 weight"),
+        mx_ddr(scales, 4096ULL * 128, "Wall vision MXINT8 weight scale")));
+    return true;
+}
+#else
+[[noreturn]] inline void vision_mxint8_unavailable() {
+    TORCH_CHECK(false, "Wall vision MXINT8 requires an rpu_ops SDK with the "
+                       "vision MXINT8 GEMMs and a rebuilt RhinoForge");
+}
+inline bool mxint8_available() { return false; }
+inline void quant_col_weight_k1024(const at::Tensor&, const at::Tensor&,
+                                    const at::Tensor&, std::uint32_t) {
+    vision_mxint8_unavailable();
+}
+inline void quant_col_weight_k4096(const at::Tensor&, const at::Tensor&,
+                                    const at::Tensor&, std::uint32_t) {
+    vision_mxint8_unavailable();
+}
+inline void quant_row_weight_k1024(const at::Tensor&, const at::Tensor&,
+                                    const at::Tensor&, std::uint32_t) {
+    vision_mxint8_unavailable();
+}
+inline void quant_row_weight_k4096(const at::Tensor&, const at::Tensor&,
+                                    const at::Tensor&, std::uint32_t) {
+    vision_mxint8_unavailable();
+}
+inline bool linear_mxint8(const at::Tensor&, const at::Tensor&,
+                          std::uint32_t, std::uint32_t, int64_t, int64_t,
+                          int64_t, int, std::uint32_t) {
+    vision_mxint8_unavailable();
+}
+inline bool qkv_rope_mxint8(const at::Tensor&, const at::Tensor&,
+                            std::uint32_t, std::uint32_t, std::uint32_t,
+                            std::uint32_t, std::uint32_t, std::uint32_t,
+                            std::uint32_t, std::uint32_t, std::uint32_t) {
+    return false;
+}
+inline bool up_gelu_mxint8(const at::Tensor&, const at::Tensor&,
+                           std::uint32_t, std::uint32_t, std::uint32_t,
+                           std::uint32_t) {
+    return false;
+}
+inline bool merger_fc1_gelu_mxint8(const at::Tensor&, const at::Tensor&,
+                                   std::uint32_t, std::uint32_t, std::uint32_t,
+                                   std::uint32_t) {
+    return false;
+}
+#endif
 
 inline void gelu(std::uint32_t input, std::uint32_t output, int64_t elements,
                  ValuOpType op, GeluMode mode, int cores) {

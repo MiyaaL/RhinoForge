@@ -198,6 +198,23 @@ def _convert_vision_block_weights_for_rpu(
         k_b = qkv_b[hidden_size : 2 * hidden_size].contiguous()
         v_b = qkv_b[2 * hidden_size : 3 * hidden_size].contiguous()
 
+        # Pre-conversion snapshots for the optional Wall vision MXINT8 byte
+        # verification: the swizzles below are in-place/irreversible, so the
+        # logical reference must be captured here (mirrors the language
+        # adapter's pre-conversion snapshots).
+        from rpu_backend.adapters.wall_qwen35 import mxint8 as wall_mxint8
+
+        if wall_mxint8.vision_verify_requested():
+            def snap(tensor):
+                return tensor.detach().to("cpu", torch.float16).contiguous().clone()
+
+            block._rpu_vision_mxint8_snapshot = {
+                "q": snap(q_w), "k": snap(k_w), "v": snap(v_w),
+                "up": snap(block.mlp.linear_fc1.weight.data),
+                "o": snap(block.attn.proj.weight.data),
+                "down": snap(block.mlp.linear_fc2.weight.data),
+            }
+
         q_w = tp_col_swizzle_mc_weight(q_w)
         k_w = tp_col_swizzle_mc_weight(k_w)
         v_w = tp_col_swizzle_mc_weight(v_w)
@@ -1057,7 +1074,59 @@ def _install_qwen3_5_vision_for_rpu_impl(
             fc1_w_swz, fc1_b, fc2_w_swz, fc2_b, norm_w, norm_b)
         torch.ops.rpu.qwen3_5_vision_set_merger(
             handle, fc1_w_swz, fc1_b, fc2_w_swz, fc2_b, norm_w, norm_b, out_hidden_size)
+        from rpu_backend.adapters.wall_qwen35 import mxint8 as wall_mxint8
+
+        if wall_mxint8.vision_verify_requested():
+            # Pre-swizzle logical merger weights (fc1_w/fc2_w above).
+            vision_model._rpu_vision_merger_mxint8_raw = {
+                "fc1": fc1_w, "fc2": fc2_w}
     vision_model._rpu_vision_has_merger = use_rpu_merger
+
+    # ------------------------------------------------------------------ #
+    # Step 7.5: Vision tower + merger MXINT8 W8A16 (Wall profile): quantize
+    # the installed FP16 GEMM weights on the device. The optional byte-level
+    # verification compares against the pre-conversion snapshots captured
+    # during the block swizzles above; by this point the in-place conversion
+    # has already swizzled every weight, so re-deriving the reference from
+    # the module would compare against permuted tensors.
+    # ------------------------------------------------------------------ #
+    from rpu_backend.adapters.wall_qwen35 import mxint8 as wall_mxint8
+
+    vision_mxint8_weights = None
+    if wall_mxint8.resolve_vision_precision() == "mxint8":
+        if not use_rpu_merger:
+            raise RuntimeError(
+                "vision MXINT8 requires the in-graph merger (RPU_VISION_MERGER)")
+        if not hasattr(torch.ops.rpu, "qwen3_5_quantize_vision_mxint8_weights"):
+            raise RuntimeError(
+                "The loaded RhinoForge extension lacks "
+                "qwen3_5_quantize_vision_mxint8_weights; rebuild it "
+                "before installation")
+        vision_verify = wall_mxint8.vision_verify_requested()
+        raw_layers = None
+        raw_merger = None
+        if vision_verify:
+            raw_layers = [
+                getattr(block, "_rpu_vision_mxint8_snapshot", None)
+                for block in vision_model.blocks
+            ]
+            raw_merger = getattr(
+                vision_model, "_rpu_vision_merger_mxint8_raw", None)
+            if any(s is None for s in raw_layers) or raw_merger is None:
+                raise RuntimeError(
+                    "vision MXINT8 verification requires the pre-conversion "
+                    "weight snapshots")
+        vision_mxint8_weights = (
+            torch.ops.rpu.qwen3_5_quantize_vision_mxint8_weights(handle)
+        )
+        if vision_verify:
+            wall_mxint8.verify_vision_device_weights(
+                raw_layers, raw_merger, vision_mxint8_weights)
+            for block in vision_model.blocks:
+                block._rpu_vision_mxint8_snapshot = None
+            vision_model._rpu_vision_merger_mxint8_raw = None
+    # Hold refs: these uint8 tensors own the quantized DDR storage.
+    vision_model._rpu_vision_mxint8_weights = vision_mxint8_weights
 
     # ------------------------------------------------------------------ #
     # Step 8: allocate dummy KV caches and the optional debug graph.

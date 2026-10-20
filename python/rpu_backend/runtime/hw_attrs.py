@@ -207,6 +207,13 @@ INTERNAL_HW_ATTRS_TRANSITIONAL: frozenset[str] = frozenset({
     "_rpu_vision_step0_pos_temporal_num_frames",
     "_rpu_vision_step0_pos_camera_batch_count",
     "_rpu_vision_merger_refs", "_rpu_vision_has_merger",
+    # Wall vision MXINT8 verify: pre-swizzle FP16 weight snapshots (per-block
+    # and merger) kept until the device bytes are checked, then cleared to
+    # None after install → NOT monotonic. The installed device tensor list is
+    # published alongside.
+    "_rpu_vision_mxint8_snapshot",
+    "_rpu_vision_merger_mxint8_raw",
+    "_rpu_vision_mxint8_weights",
     "_rpu_vision_kv_cache",
     "_rpu_vision_packed_spatial",
     "_rpu_vision_source",
