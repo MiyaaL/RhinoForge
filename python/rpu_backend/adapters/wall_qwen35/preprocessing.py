@@ -587,7 +587,57 @@ def _resize_band(image, width, height, start, end):
     )
 
 
-def _processor_resize_and_pack(parts, size, processor_size, dtype, output):
+def _processor_pack_split(processor_size):
+    """Two-way split of one camera's packed patch rows, or None.
+
+    Packed rows are laid out per merge block (2x2 patches) with row index
+    ``4 * (merge_row * merge_columns + merge_col) + 2 * a + b`` for patch row
+    ``2*merge_row+a`` and patch column ``2*merge_col+b``, so any whole
+    16-pixel output-row band owns a fixed set of packed rows and the two
+    halves can be packed by independent pool jobs. Returns the pixel-row
+    split point, or None when the processor height does not admit one.
+    """
+    height = processor_size[0]
+    if height < 64 or height % 2:
+        return None
+    half = height // 2
+    return half if half % 16 == 0 else None
+
+
+def _pack_image_rows(array, dtype, output, patch_row0):
+    """Pack consecutive 16-pixel patch rows into a camera patch buffer.
+
+    Same per-patch content as :func:`_pack_image_array`, restricted to whole
+    patch rows starting at camera patch row ``patch_row0``; the rows scatter
+    to their merge-block positions. Pure data movement.
+    """
+    height, width = array.shape[:2]
+    patch_rows = height // 16
+    patch_columns = width // 16
+    channels = array.shape[2]
+    if dtype == np.float16:
+        values = _UINT8_TO_FP16[array]
+    else:
+        values = array.astype(np.float32)
+        values -= np.float32(127.5)
+        values /= np.float32(127.5)
+    patches = values.reshape(patch_rows, 16, patch_columns, 16, channels)
+    # (patch_row, patch_col, channel, row, col); the packed row duplicates
+    # each patch across the merge sub-axis exactly as the full pack does.
+    patches = patches.transpose(0, 2, 4, 1, 3)
+    rows = np.repeat(patches, 2, axis=2).reshape(
+        patch_rows * patch_columns, channels * 2 * 256)
+    patch = patch_row0 + np.arange(patch_rows)[:, None]
+    column = np.arange(patch_columns)[None, :]
+    targets = (
+        4 * ((patch // 2) * (width // 32) + column // 2)
+        + (patch % 2) * 2 + column % 2
+    ).ravel()
+    output[targets] = rows
+
+
+def _processor_resize_image(parts, size, processor_size):
+    """Compose the Dataset-V2 bands and run the processor resize (no pack)."""
     with _worker_profile_scope("wall_qwen35_preprocess_resize"):
         if len(parts) == 1:
             image = parts[0]
@@ -597,28 +647,63 @@ def _processor_resize_and_pack(parts, size, processor_size, dtype, output):
             for part in parts:
                 image.paste(part, (0, top))
                 top += part.height
-        resized = _processor_resize(image, processor_size)
-    with _worker_profile_scope("wall_qwen35_preprocess_fp16_normalize_patch_pack"):
-        return _pack_image_array(resized, dtype, output)
+        return _processor_resize(image, processor_size)
 
 
 def _chain_camera(executor, bands, size, processor_size, dtype, output):
     """Future for one camera: after its last band, resize and pack it.
 
     The band that completes the camera schedules the processor resize and
-    packing, so no pool thread blocks on another pool job.
+    packing, so no pool thread blocks on another pool job. When the packed
+    height admits an exact two-way split, the pack runs as two patch-row
+    jobs with disjoint output rows after the single resize, instead of one
+    serial resize+pack chain.
     """
     camera = Future()
     remaining = [len(bands)]
     lock = threading.Lock()
 
-    def finish(job):
-        if job.cancelled():
-            camera.set_exception(RuntimeError("Wall image job was cancelled"))
-        elif job.exception() is not None:
-            camera.set_exception(job.exception())
-        else:
-            camera.set_result(None)
+    def finish(jobs):
+        for job in jobs:
+            if job.cancelled():
+                camera.set_exception(
+                    RuntimeError("Wall image job was cancelled"))
+                return
+            if job.exception() is not None:
+                camera.set_exception(job.exception())
+                return
+        camera.set_result(None)
+
+    def run_packs(resized):
+        half = _processor_pack_split(processor_size)
+        if half is None:
+            return [executor.submit(
+                _pack_image_array, resized, dtype, output)]
+        return [executor.submit(
+            _pack_image_rows, resized[start:stop], dtype, output,
+            start // 16)
+            for start, stop in ((0, half), (half, 2 * half))]
+
+    def resized_done(job):
+        if job.cancelled() or job.exception() is not None:
+            finish([job])
+            return
+        try:
+            jobs = run_packs(job.result())
+        except BaseException as exc:
+            camera.set_exception(exc)
+            return
+        pending = [len(jobs)]
+
+        def pack_done(_):
+            with lock:
+                pending[0] -= 1
+                if pending[0]:
+                    return
+            finish(jobs)
+
+        for job in jobs:
+            job.add_done_callback(pack_done)
 
     def band_done(_):
         with lock:
@@ -630,11 +715,11 @@ def _chain_camera(executor, bands, size, processor_size, dtype, output):
         try:
             parts = [band.result() for band in bands]
             job = executor.submit(
-                _processor_resize_and_pack, parts, size, processor_size, dtype, output)
+                _processor_resize_image, parts, size, processor_size)
         except BaseException as exc:
             camera.set_exception(exc)
             return
-        job.add_done_callback(finish)
+        job.add_done_callback(resized_done)
 
     for band in bands:
         band.add_done_callback(band_done)
