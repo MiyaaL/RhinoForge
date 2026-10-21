@@ -285,10 +285,12 @@ def test_preprocess_profile_scopes_have_stable_semantic_boundaries(
     _prepare_with_prefix(64)
 
     names = [name for event, name in events if event == "enter"]
+    # Image work is submitted before state preparation so the pool overlaps
+    # the band resizes with text and state digitization.
     assert names == [
-        "wall_qwen35_preprocess_state_preparation",
         "wall_qwen35_preprocess_resize",
         "wall_qwen35_preprocess_fp16_normalize_patch_pack",
+        "wall_qwen35_preprocess_state_preparation",
         "wall_qwen35_preprocess_tokenizer",
         "wall_qwen35_preprocess_mrope",
     ]

@@ -1063,17 +1063,6 @@ def prepare_wall_qwen35_input(
     if tuple(image_targets) != (224, 224, 224):
         raise ValueError("Wall image execution admits three 224-long-edge targets")
 
-    with _profile_scope("wall_qwen35_preprocess_state_preparation"):
-        apos_mask = _mask26(agent_pos_mask, name="agent_pos_mask")
-        action_mask = _mask26(dof_mask, name="dof_mask")
-        normalized = normalize_vector(state, state_min, state_delta, name="state")
-        state_string = digitize_state(normalized, apos_mask, bins=state_bins)
-        prefix, postfix = build_prompt(
-            instruction, camera_names, state_string=state_string,
-            dataset_key=dataset_key, robot_id=robot_id, action_horizon=action_horizon,
-            embodiment_name=embodiment_name, frequency_hz=frequency_hz,
-        )
-
     values = []
     for name in camera_names:
         if name not in images:
@@ -1171,6 +1160,20 @@ def prepare_wall_qwen35_input(
                 executor=image_executor,
             )
         grids = image_inputs["image_grid_thw"]
+
+    # State preparation runs after the image jobs are submitted: the pool is
+    # already busy with band resizes while text and M-RoPE work proceeds here.
+    with _profile_scope("wall_qwen35_preprocess_state_preparation"):
+        apos_mask = _mask26(agent_pos_mask, name="agent_pos_mask")
+        action_mask = _mask26(dof_mask, name="dof_mask")
+        normalized = normalize_vector(state, state_min, state_delta, name="state")
+        state_string = digitize_state(normalized, apos_mask, bins=state_bins)
+        prefix, postfix = build_prompt(
+            instruction, camera_names, state_string=state_string,
+            dataset_key=dataset_key, robot_id=robot_id, action_horizon=action_horizon,
+            embodiment_name=embodiment_name, frequency_hz=frequency_hz,
+        )
+
     try:
         if prefix.count("<|image_pad|>") != len(grids):
             raise ValueError("image placeholder/grid count mismatch")
