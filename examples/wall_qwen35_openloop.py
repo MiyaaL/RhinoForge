@@ -2472,6 +2472,49 @@ def main() -> int:
     ground_truth_chunks: list[np.ndarray] = []
     time_chunks: list[np.ndarray] = []
     segment_results: list[dict[str, Any]] = []
+
+    def _write_request_artifacts() -> None:
+        """Write the accumulated predictions, GT and segments once.
+
+        Measurement output, not inference work: rewriting every array plus a
+        full ``indent=2`` segments.json inside the request loop cost about
+        14 ms per request (0.6 ms at the first request, 19 ms for
+        segments.json alone by the last one). The loop now only appends to
+        memory and this runs in the caller's ``finally``, so a partial run
+        still leaves artifacts for the requests it completed.
+        """
+        if not segment_results:
+            return
+        _numpy_save(
+            output_dir / "pred_relative26.npy",
+            np.stack(predictions_relative).astype(np.float32),
+        )
+        _numpy_save(
+            output_dir / "pred_abs14.npy",
+            np.concatenate(predictions_absolute).astype(np.float32),
+        )
+        _numpy_save(
+            output_dir / "pred_concat.npy",
+            np.concatenate(predictions_absolute).astype(np.float32),
+        )
+        _numpy_save(
+            output_dir / "gt_abs14.npy",
+            np.concatenate(ground_truth_chunks).astype(np.float32),
+        )
+        _numpy_save(
+            output_dir / "gt_concat.npy",
+            np.concatenate(ground_truth_chunks).astype(np.float32),
+        )
+        _numpy_save(
+            output_dir / "time.npy",
+            np.concatenate(time_chunks).astype(np.int64),
+        )
+        _numpy_save(
+            output_dir / "time_concat.npy",
+            np.concatenate(time_chunks).astype(np.int64),
+        )
+        _json_dump(output_dir / "segments.json", segment_results)
+
     try:
         for request_index, segment in enumerate(parsed["segments"]):
             start = int(segment["start"])
@@ -2612,35 +2655,6 @@ def main() -> int:
                     "graph": graph,
                 }
             )
-            _numpy_save(
-                output_dir / "pred_relative26.npy",
-                np.stack(predictions_relative).astype(np.float32),
-            )
-            _numpy_save(
-                output_dir / "pred_abs14.npy",
-                np.concatenate(predictions_absolute).astype(np.float32),
-            )
-            _numpy_save(
-                output_dir / "pred_concat.npy",
-                np.concatenate(predictions_absolute).astype(np.float32),
-            )
-            _numpy_save(
-                output_dir / "gt_abs14.npy",
-                np.concatenate(ground_truth_chunks).astype(np.float32),
-            )
-            _numpy_save(
-                output_dir / "gt_concat.npy",
-                np.concatenate(ground_truth_chunks).astype(np.float32),
-            )
-            _numpy_save(
-                output_dir / "time.npy",
-                np.concatenate(time_chunks).astype(np.int64),
-            )
-            _numpy_save(
-                output_dir / "time_concat.npy",
-                np.concatenate(time_chunks).astype(np.int64),
-            )
-            _json_dump(output_dir / "segments.json", segment_results)
             print(
                 f"[wall-qwen35-openloop] request {request_index + 1}/"
                 f"{len(parsed['segments'])} anchor={start} "
@@ -2658,8 +2672,20 @@ def main() -> int:
             )
         # A failure inside the request loop must stay the reported one: the
         # ExitStack teardown can raise its own (graph cache cleanup etc.)
-        # error, which would otherwise replace the primary exception.
+        # error, which would otherwise replace the primary exception. The
+        # artifact write is deferred to here, so it reports the same way.
         primary_failure = sys.exc_info()[1]
+        try:
+            _write_request_artifacts()
+        except BaseException as artifact_failure:
+            if primary_failure is None:
+                raise
+            print(
+                "[wall-qwen35-openloop] secondary artifact-write failure "
+                f"while the primary exception propagates: {artifact_failure!r}",
+                file=sys.stderr,
+                flush=True,
+            )
         try:
             runtime_stack.close()
         except BaseException as close_failure:

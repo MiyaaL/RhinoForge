@@ -427,6 +427,9 @@ run inference; use the documented non-sudo host check above.
 
 The output directory contains `run.log`, `report.json`, `meta.json`,
 `segments.json`, predictions, GT, frame indices, common flow noise and a plot.
+The prediction/GT/time arrays and `segments.json` are written when the run
+ends, including a run that fails partway (it writes the requests it completed),
+so the per-request stdout line is the only progress signal while it runs.
 The Chinese report prints position and gripper MAE in original recording
 units, rotation geodesic error in degrees, installation and first-request
 times, and mean/P50/P95 plus requests/s and generated action rows/s. It reports

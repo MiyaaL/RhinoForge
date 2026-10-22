@@ -136,6 +136,8 @@ bash run_wall_qwen35_openloop.sh --max-requests 1
 初始化/BUILD，不额外插入 warmup/repeat，也不代表 READY 数值或任务质量门禁通过。
 `segments.json` 记录 Graph 诊断，`meta.json` 记录
 `vision_execution` 与实际安装包、native 扩展和运行时资产 provenance。
+预测/GT/帧号数组和 `segments.json` 在整轮结束时一次写出（中途失败时写出已完成
+的请求），运行过程中的进度信号只有每请求的 stdout 行。
 
 统一冷开关为 `WALL_QWEN35_OPT`，默认 `1`，无需逐阶段选项：
 
