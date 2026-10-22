@@ -27,15 +27,17 @@ bash start_server_shunfeng.sh --stop
 # Also record 5090-format alignment dumps (under /mnt/nvme/miyaa/work/openloop).
 bash start_server_shunfeng.sh --dump
 
-# MXINT8 W8A16 Action GEMMs (candidate, pending board validation).
+# MXINT8 W8A16 Action and vision tower GEMMs (candidate, pending board validation).
 bash start_server_shunfeng.sh --prec mxint8
 ```
 
 `--prec fp16|mxint8` (default `fp16`, also `PREC=`) is shared with
 `run_wall_qwen35_shunfeng_openloop.sh` through `scripts/shunfeng_profile.sh`.
 `mxint8` selects MXINT8 for every module that has an MXINT8 path; today that is
-the Action expert's q/k/v/gate, o, gate/up and down GEMMs, whose weights the
-device quantizes at startup from the loaded FP16 weights (nothing on disk).
+the Action expert's q/k/v/gate, o, gate/up and down GEMMs and the vision
+tower + merger GEMMs, whose weights the device quantizes at startup from the
+loaded FP16 weights (nothing on disk). The language prefill GEMMs have no
+MXINT8 arm and run FP16 regardless of `--prec`.
 The server reports `action_precision` in `/healthz`; a running server with a
 different precision is reported, not restarted.
 

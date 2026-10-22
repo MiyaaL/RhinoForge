@@ -37,10 +37,8 @@ WALL_VISION_FUSION="${RPU_QWEN35_VISION_FUSION:-$RPU_SOURCE_OPS}"
 WALL_DEFERRED_GRAPHS="${RPU_WALL_QWEN35_DEFERRED_GRAPHS:-0}"
 WALL_ACTION_PRECISION="${RPU_WALL_QWEN35_ACTION_PRECISION:-fp16}"
 WALL_ACTION_MXINT8_VERIFY="${RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY:-0}"
-# Empty follows the action precision (the runtime's LANG->ACTION->fp16 chain).
-WALL_LANG_PRECISION="${RPU_WALL_QWEN35_LANG_PRECISION:-}"
-WALL_LANG_MXINT8_VERIFY="${RPU_WALL_QWEN35_LANG_MXINT8_VERIFY:-0}"
-# Empty follows the action precision too (VISION->ACTION->fp16 chain).
+# Empty follows the action precision (VISION->ACTION->fp16 chain). The language
+# prefill has no MXINT8 arm and runs FP16 under every precision.
 WALL_VISION_PRECISION="${RPU_WALL_QWEN35_VISION_PRECISION:-}"
 WALL_VISION_MXINT8_VERIFY="${RPU_WALL_QWEN35_VISION_MXINT8_VERIFY:-0}"
 # Empty keeps the runtime's own budget (one packed signature). A profile whose
@@ -145,11 +143,11 @@ Environment overrides:
                         GEMMs quantized on the device at startup, needs Action
                         fusion), RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY (0 default;
                         1 checks the device-quantized weights against the CPU),
-  RPU_WALL_QWEN35_LANG_PRECISION / RPU_WALL_QWEN35_VISION_PRECISION (fp16
-                        default, or empty to follow the Action precision; mxint8
-                        = MXINT8 W8A16 language prefill / vision tower GEMMs,
-                        vision needs Vision fusion), plus matching
-                        RPU_WALL_QWEN35_{LANG,VISION}_MXINT8_VERIFY (0 default),
+  RPU_WALL_QWEN35_VISION_PRECISION (fp16 default, or empty to follow the
+                        Action precision; mxint8 = MXINT8 W8A16 vision tower
+                        GEMMs, needs Vision fusion), plus
+                        RPU_WALL_QWEN35_VISION_MXINT8_VERIFY (0 default);
+                        the language prefill GEMMs always run FP16,
   QWEN3_5_VISION_GRAPH_MAX_ENTRIES (default: the runtime's own budget; raise it
                         when one Vision signature per prefix bucket is retained),
   RPU_OPS_ROOT (default: ../rpu_ops beside this script),
@@ -471,14 +469,6 @@ case "$WALL_ACTION_MXINT8_VERIFY" in
     0|1) ;;
     *) fatal "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY accepts only 0 or 1" ;;
 esac
-case "$WALL_LANG_PRECISION" in
-    ""|fp16|mxint8) ;;
-    *) fatal "RPU_WALL_QWEN35_LANG_PRECISION accepts only fp16 or mxint8" ;;
-esac
-case "$WALL_LANG_MXINT8_VERIFY" in
-    0|1) ;;
-    *) fatal "RPU_WALL_QWEN35_LANG_MXINT8_VERIFY accepts only 0 or 1" ;;
-esac
 case "$WALL_VISION_PRECISION" in
     ""|fp16|mxint8) ;;
     *) fatal "RPU_WALL_QWEN35_VISION_PRECISION accepts only fp16 or mxint8" ;;
@@ -680,7 +670,7 @@ printf '  %-22s %s\n' 'Action fusion:' "$WALL_ACTION_FUSION"
 printf '  %-22s %s\n' 'Vision fusion:' "$WALL_VISION_FUSION"
 printf '  %-22s %s\n' 'Deferred Graphs:' "$WALL_DEFERRED_GRAPHS"
 printf '  %-22s %s\n' 'Action precision:' "$WALL_ACTION_PRECISION"
-printf '  %-22s %s\n' 'Language precision:' "${WALL_LANG_PRECISION:-<follows action>}"
+printf '  %-22s %s\n' 'Language precision:' 'fp16'
 printf '  %-22s %s\n' 'Vision precision:' "${WALL_VISION_PRECISION:-<follows action>}"
 printf '  %-22s %s\n' 'Vision cache entries:' "${VISION_GRAPH_MAX_ENTRIES:-runtime default}"
 printf '  %-22s %s\n' 'mode:' "$([[ $check_only == 1 ]] && printf check || printf controlled-RPU-evaluation)"
@@ -699,8 +689,6 @@ ENV_ARGS=(
     "RPU_WALL_QWEN35_DEFERRED_GRAPHS=$WALL_DEFERRED_GRAPHS"
     "RPU_WALL_QWEN35_ACTION_PRECISION=$WALL_ACTION_PRECISION"
     "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY=$WALL_ACTION_MXINT8_VERIFY"
-    "RPU_WALL_QWEN35_LANG_PRECISION=$WALL_LANG_PRECISION"
-    "RPU_WALL_QWEN35_LANG_MXINT8_VERIFY=$WALL_LANG_MXINT8_VERIFY"
     "RPU_WALL_QWEN35_VISION_PRECISION=$WALL_VISION_PRECISION"
     "RPU_WALL_QWEN35_VISION_MXINT8_VERIFY=$WALL_VISION_MXINT8_VERIFY"
     "RHINO_LAUNCH_LIB_DIR=$RHINO_LAUNCH_LIB_DIR"

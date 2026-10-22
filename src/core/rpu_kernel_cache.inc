@@ -723,31 +723,13 @@ void KernelCache::initialize() {
                              std::make_pair("mxint8_quant_col_weight_f16",
                                             rpu_source_ops::action_fusion_enabled()),
                              std::make_pair("mxint8_quant_row_weight_f16",
-                                            rpu_source_ops::action_fusion_enabled() ||
-                                                source.lang),
+                                            rpu_source_ops::action_fusion_enabled()),
                              std::make_pair("action_gate_up_silu_mxint8_m16n256k1024",
                                             rpu_source_ops::action_fusion_enabled()),
                              std::make_pair("action_qkv_rope_mxint8_m16k1024",
                                             rpu_source_ops::action_fusion_enabled()),
                              std::make_pair("action_down_allreduce_rmsnorm_mxint8_m16n1024k256",
                                             rpu_source_ops::action_fusion_enabled()),
-#endif
-#ifdef RPU_HAS_SOURCE_LANG_MXINT8
-                             // MXINT8 W8A16 language prefill GEMMs (selected
-                             // per handle at install).
-#ifndef RPU_HAS_SOURCE_ACTION_MXINT8
-                             std::make_pair("mxint8_quant_row_weight_f16",
-                                            source.lang),
-#endif
-                             std::make_pair("mxint8_quant_col_weight_k2048_f16",
-                                            source.lang),
-                             std::make_pair("mxint8_quant_row_weight_k6144_f16",
-                                            source.lang),
-                             std::make_pair("lang_qkv_mxint8", source.lang),
-                             std::make_pair("lang_qkv_zba_mxint8", source.lang),
-                             std::make_pair("lang_gateup_mxint8", source.lang),
-                             std::make_pair("lang_o_mxint8", source.lang),
-                             std::make_pair("lang_down_mxint8", source.lang),
 #endif
 #ifdef RPU_HAS_SOURCE_VISION_MXINT8
                              // MXINT8 W8A16 vision tower + merger (selected

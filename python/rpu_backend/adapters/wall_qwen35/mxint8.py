@@ -1,4 +1,4 @@
-"""MXINT8 W8A16 Action and language prefill GEMMs for the Wall Qwen3.5 H16 profile.
+"""MXINT8 W8A16 Action and vision GEMMs for the Wall Qwen3.5 H16 profile.
 
 Activations stay FP16 in the fusion programs' SPM buffers; only the GEMM
 weights are MXINT8. Weights are quantized on the device during installation:
@@ -12,12 +12,10 @@ device-quantized byte with the CPU reference (``rpu_backend.quant.mxint8``) at
 installation; it costs several seconds of host time and is meant for
 validation runs.
 
-The language prefill GEMMs (qkv / qkv_zba / gateup / o / down) follow the same
-pattern through ``qwen3_5_quantize_lang_mxint8_weights`` inside the base text
-install, selected by ``RPU_WALL_QWEN35_LANG_PRECISION`` (which defaults to
-``RPU_WALL_QWEN35_ACTION_PRECISION``, so one environment turns everything on).
-``RPU_WALL_QWEN35_LANG_MXINT8_VERIFY=1`` compares the device bytes with the
-CPU reference at installation.
+The language prefill GEMMs have no MXINT8 path: W8A16 lost at every bucket the
+serving profile reaches once the FP16 kernels ran K128 (25-27% on the three
+GEMMs at 448/512 rows) and the routing was removed. The rpu_ops programs
+remain in the library for a future shape.
 
 The vision tower + merger GEMMs (fused QKV+RoPE, up+GELU, o, down, merger
 fc1+GELU, merger fc2) follow the same pattern through
@@ -38,9 +36,6 @@ PRECISIONS = ("fp16", "mxint8")
 PRECISION_ENV = "RPU_WALL_QWEN35_ACTION_PRECISION"
 VERIFY_ENV = "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY"
 SUPPORTED_PROFILES = ("ces-v1010-h16",)
-LANG_PRECISION_ENV = "RPU_WALL_QWEN35_LANG_PRECISION"
-LANG_VERIFY_ENV = "RPU_WALL_QWEN35_LANG_MXINT8_VERIFY"
-LANG_SUPPORTED_PROFILES = ("ces-v1010-h16",)
 
 _LAYERS = 24
 _FULL_LAYERS = (3, 7, 11, 15, 19, 23)
@@ -130,84 +125,6 @@ def verify_device_weights(sources: list[dict[str, torch.Tensor]],
         expected = expected_device_bytes(entry)
         for slot, key in enumerate(DEVICE_KEYS):
             got = device[index * len(DEVICE_KEYS) + slot]
-            want = expected.get(key)
-            if want is None:
-                if got.numel():
-                    raise RuntimeError(f"layer {index} {key}: unexpected MXINT8 weight")
-                continue
-            got = got.to("cpu").reshape(-1)
-            if got.shape != want.shape or not torch.equal(got, want):
-                bad = int((got != want).sum()) if got.shape == want.shape else -1
-                raise RuntimeError(
-                    f"layer {index} {key}: device MXINT8 bytes differ from the CPU "
-                    f"reference ({bad} of {want.numel()} bytes)")
-
-
-# ── Language prefill GEMMs ────────────────────────────────────────────────
-# Order of the per-layer tensors returned by the native lang quantizer.
-LANG_DEVICE_KEYS = ("qkv", "qkv_scale", "qkv_zba", "qkv_zba_scale",
-                    "gateup", "gateup_scale", "down", "down_scale",
-                    "o", "o_scale")
-
-
-def resolve_lang_precision(value: str | None = None) -> str:
-    """Explicit argument, else ``RPU_WALL_QWEN35_LANG_PRECISION``, else the
-    Action precision environment, else fp16 (one env turns everything on)."""
-    if value is None:
-        value = (os.environ.get(LANG_PRECISION_ENV, "")
-                 or os.environ.get(PRECISION_ENV, "") or "fp16")
-    if value not in PRECISIONS:
-        raise ValueError(f"Wall language precision must be one of {PRECISIONS}, got {value!r}")
-    return value
-
-
-def lang_verify_requested() -> bool:
-    value = os.environ.get(LANG_VERIFY_ENV, "0")
-    if value not in ("0", "1"):
-        raise ValueError(f"{LANG_VERIFY_ENV} accepts only 0 or 1")
-    return value == "1"
-
-
-def expected_lang_device_bytes(snapshot: dict) -> dict[str, torch.Tensor]:
-    """CPU reference of one layer's device tensors (flat uint8, LANG_DEVICE_KEYS).
-
-    ``snapshot`` holds the layer's pre-conversion FP16 weights: the assembled
-    packed qkv (or GDN qkv_zba) and gateup plus the raw o/down projections.
-    They must be captured before the adapter's in-place swizzle."""
-    def col(weight):
-        q, e8m0 = mx.quantize_rows(weight)
-        return (mx.col_tiles(q).reshape(-1),
-                mx.col_scales_strided(e8m0, 64).reshape(-1))
-
-    def row(weight, stride):
-        q, e8m0 = mx.quantize_rows(weight)
-        return (mx.row_tiles(q).reshape(-1),
-                mx.row_scales_strided(e8m0, stride).reshape(-1))
-
-    out = {}
-    if snapshot.get("qkv") is not None:
-        out["qkv"], out["qkv_scale"] = col(snapshot["qkv"])
-    if snapshot.get("qkv_zba") is not None:
-        out["qkv_zba"], out["qkv_zba_scale"] = col(snapshot["qkv_zba"])
-    out["gateup"], out["gateup_scale"] = col(snapshot["gateup"])
-    out["down"], out["down_scale"] = row(snapshot["down"], 64)
-    if snapshot.get("o") is not None:
-        out["o"], out["o_scale"] = row(snapshot["o"], 16)
-    return out
-
-
-def verify_lang_device_weights(snapshots, device: list[torch.Tensor]) -> None:
-    """Require the device-quantized lang bytes to equal the CPU reference.
-
-    ``snapshots`` are the per-layer pre-conversion weight references captured
-    while building the source tensors; expected tensors are materialized one
-    layer at a time."""
-    if len(device) != len(LANG_DEVICE_KEYS) * len(snapshots):
-        raise RuntimeError("unexpected language MXINT8 device weight list")
-    for index, snapshot in enumerate(snapshots):
-        expected = expected_lang_device_bytes(snapshot)
-        for slot, key in enumerate(LANG_DEVICE_KEYS):
-            got = device[index * len(LANG_DEVICE_KEYS) + slot]
             want = expected.get(key)
             if want is None:
                 if got.numel():

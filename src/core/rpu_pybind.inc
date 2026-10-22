@@ -57,22 +57,6 @@ PYBIND11_MODULE(rpu_backend, m) {
     return false;
 #endif
   });
-  // MXINT8 W8A16 language prefill GEMMs (rpu_ops kernel_abi lang_gemm scales
-  // plus the fixed-K weight quantizers).
-  m.def("_source_lang_mxint8_available", []() {
-#if defined(RPU_HAS_SOURCE_LANG_MXINT8)
-    return rpu_ops::has_kernel("lang_qkv_mxint8") &&
-        rpu_ops::has_kernel("lang_qkv_zba_mxint8") &&
-        rpu_ops::has_kernel("lang_gateup_mxint8") &&
-        rpu_ops::has_kernel("lang_o_mxint8") &&
-        rpu_ops::has_kernel("lang_down_mxint8") &&
-        rpu_ops::has_kernel("mxint8_quant_col_weight_k2048_f16") &&
-        rpu_ops::has_kernel("mxint8_quant_row_weight_f16") &&
-        rpu_ops::has_kernel("mxint8_quant_row_weight_k6144_f16");
-#else
-    return false;
-#endif
-  });
   // MXINT8 W8A16 Vision tower + merger GEMMs (rpu_ops vision_fusion_abi /
   // vision_projection scales plus the fixed-K weight quantizers).
   m.def("_source_vision_mxint8_available", []() {

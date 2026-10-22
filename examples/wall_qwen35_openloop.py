@@ -2400,12 +2400,10 @@ def main() -> int:
             "RPU_QWEN35_ACTION_FUSION": os.environ.get(
                 "RPU_QWEN35_ACTION_FUSION"
             ),
-            # MXINT8 W8A16 arms (lang/vision unset follow the Action precision).
+            # MXINT8 W8A16 arms (vision unset follows the Action precision;
+            # language prefill has no MXINT8 arm).
             "RPU_WALL_QWEN35_ACTION_PRECISION": os.environ.get(
                 "RPU_WALL_QWEN35_ACTION_PRECISION"
-            ),
-            "RPU_WALL_QWEN35_LANG_PRECISION": os.environ.get(
-                "RPU_WALL_QWEN35_LANG_PRECISION"
             ),
             "RPU_WALL_QWEN35_VISION_PRECISION": os.environ.get(
                 "RPU_WALL_QWEN35_VISION_PRECISION"

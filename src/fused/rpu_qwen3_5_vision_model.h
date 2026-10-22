@@ -144,7 +144,7 @@ public:
     // profile of the fixed-K rpu_ops quantizers; requires set_weights (and
     // set_merger when the merger is in the profile) and must run once,
     // before the first forward. The returned tensors own the quantized DDR
-    // storage (keepalive mirrors quantize_action/lang_mxint8_weights).
+    // storage (keepalive mirrors quantize_action_mxint8_weights).
     std::vector<at::Tensor> quantize_vision_mxint8_weights();
 
     // Expose the keepalive bases for adapter-side copy_in.

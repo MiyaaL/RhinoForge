@@ -28,8 +28,9 @@ SHUNFENG_RPU_ENV=(
 )
 
 # --prec fp16|mxint8. mxint8 selects MXINT8 W8A16 for every module that has an
-# accuracy-checked MXINT8 path; today that is the Action expert's GEMMs, whose
-# weights the device quantizes at startup from the loaded FP16 weights.
+# accuracy-checked MXINT8 path: the Action expert's GEMMs and the vision
+# tower's, whose weights the device quantizes at startup from the loaded FP16
+# weights. The language prefill GEMMs have no MXINT8 arm and stay FP16.
 # Set SHUNFENG_PRECISION_ENV (environment) and SHUNFENG_PRECISION_ARGS (server
 # options) for one --prec value.
 shunfeng_precision() {

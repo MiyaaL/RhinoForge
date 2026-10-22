@@ -174,7 +174,6 @@ if(TARGET rpu_ops::rpu_ops)
     unset(RPU_OPS_HAS_LANG_DYNAMIC_SCRATCH CACHE)
     unset(RPU_OPS_HAS_ACTION_FUSION CACHE)
     unset(RPU_OPS_HAS_ACTION_MXINT8 CACHE)
-    unset(RPU_OPS_HAS_LANG_MXINT8 CACHE)
     unset(RPU_OPS_HAS_VISION_MXINT8 CACHE)
     unset(RPU_OPS_HAS_VISION_FUSION CACHE)
     unset(RPU_OPS_HAS_VISION_SMALL_ITEMS_FUSION CACHE)
@@ -296,18 +295,6 @@ int main() {
   return quant && gate_up && qkv && weights ? 0 : 1;
 }" RPU_OPS_HAS_ACTION_MXINT8)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
-#include <rpu_ops/mxint8_abi.hpp>
-int main() {
-  using rpu_ops::abi::Entry;
-  rpu_ops::abi::LangGemmArgs args{};
-  args.weight_scales_ddr_bytes = 256;
-  auto gemm = &rpu_ops::abi::lang_gemm;
-  auto col = &rpu_ops::mxint8::quant_col_weight_k2048;
-  auto row6144 = &rpu_ops::mxint8::quant_row_weight_k6144;
-  return gemm && col && row6144 &&
-         Entry::LangQkvMxint8 != Entry::LangQkv ? 0 : 1;
-}" RPU_OPS_HAS_LANG_MXINT8)
-    check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/vision_fusion_abi.hpp>
 #include <rpu_ops/vision_projection.hpp>
 #include <rpu_ops/mxint8_abi.hpp>
@@ -375,11 +362,6 @@ int main() {
             target_compile_definitions(rpu_backend PRIVATE
                 RPU_HAS_SOURCE_LANG_DYNAMIC_SCRATCH=1)
         endif()
-    endif()
-    if(RPU_OPS_HAS_LANG_FEATURES AND RPU_OPS_HAS_LANG_PLANAR_GEMM AND
-       RPU_OPS_HAS_LANG_MXINT8)
-        target_compile_definitions(rpu_backend PRIVATE
-            RPU_HAS_SOURCE_LANG_MXINT8=1)
     endif()
     if(RPU_OPS_HAS_VISION_ABI6 AND RPU_OPS_HAS_VISION_FUSION)
         target_compile_definitions(rpu_backend PRIVATE
