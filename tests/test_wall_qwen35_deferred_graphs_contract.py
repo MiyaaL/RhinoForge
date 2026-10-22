@@ -10,8 +10,10 @@ batch, frees are deferred until it completes, and only the Wall Vision+Prefill
 call opts in.
 """
 
+import contextlib
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -168,6 +170,85 @@ def test_reentry_cleanup_and_eager_paths_wait_for_a_deferred_batch():
     assert "if (!RpuKernelGraph::has_active()) rpu_inflight::wait();" in proxy
     retry = _after(_read("src/core/rpu_caching_allocator.cpp"), "stats_.num_alloc_retries++;", 300)
     assert retry.index("rpu_inflight::wait();") < retry.index("release_blocks(small_blocks_);")
+
+
+def _capturing_scope(log):
+    """A _GraphCaptureScope over fake cache/signature/graph objects."""
+
+    class _Graph:
+        def begin(self, sig):
+            log.append("begin")
+
+        def state(self):
+            return 3  # REPLAYING: end() leaves the cache untouched
+
+        def end(self):
+            log.append("end")
+
+        def abort(self):
+            log.append("abort")
+
+    class _Cache:
+        _impl = object()
+
+        def _graph_for_capture(self, sig):
+            return _Graph()
+
+    from rpu_backend.graph._runtime import _GraphCaptureScope
+
+    return _GraphCaptureScope(_Cache(), SimpleNamespace(_impl=object()))
+
+
+def _record_function_names(names):
+    def factory(name):
+        names.append(name)
+        return contextlib.nullcontext()
+
+    return factory
+
+
+def test_deferred_wait_span_is_profiler_only_and_precedes_the_submission(
+        monkeypatch):
+    """The drain is named only under a profiler; the served path is untouched."""
+    import torch.profiler as torch_profiler
+
+    from rpu_backend.graph import _runtime
+
+    log, names = [], []
+    monkeypatch.setattr(_runtime, "wait_inflight", lambda: log.append("wait"))
+    monkeypatch.setattr(torch_profiler, "record_function",
+                        _record_function_names(names))
+
+    monkeypatch.setattr(_runtime, "_profiler_active", lambda: False)
+    with _capturing_scope(log):
+        pass
+    # No profiler: no extra wait and no idle record_function (25 us each).
+    assert log == ["begin", "end"]
+    assert "rpu_graph:wait_inflight" not in names
+
+    monkeypatch.setattr(_runtime, "_profiler_active", lambda: True)
+    log.clear()
+    names.clear()
+    with _capturing_scope(log):
+        pass
+    # Profiler: the drain is named and completed before end() submits.
+    assert log == ["begin", "wait", "end"]
+    assert "rpu_graph:wait_inflight" in names
+
+
+def test_deferred_wait_span_never_breaks_the_graph(monkeypatch):
+    from rpu_backend.graph import _runtime
+
+    log = []
+    monkeypatch.setattr(_runtime, "_profiler_active", lambda: True)
+
+    def _fail():
+        raise RuntimeError("wait failed")
+
+    monkeypatch.setattr(_runtime, "wait_inflight", _fail)
+    with _capturing_scope(log):
+        pass
+    assert log == ["begin", "end"]
 
 
 def test_action_mask_is_a_host_write_and_errors_complete_the_batch():

@@ -124,6 +124,19 @@ def _skip_idle_record_function():
 _SKIP_IDLE_RF_ENV = None
 
 
+def _profiler_active() -> bool:
+    """True while a torch profiler session is recording.
+
+    Gates spans that only a profile can consume: an idle ``record_function``
+    costs about 25 us on the RPU host, and the fused Wall path runs three
+    Graphs per request.
+    """
+    try:
+        return bool(torch.autograd._profiler_enabled())
+    except Exception:
+        return False
+
+
 class _GraphCaptureScope:
     """Exception-safe BUILD/REPLAY scope with profiler attribution."""
 
@@ -169,11 +182,37 @@ class _GraphCaptureScope:
             self._prof_ctx = None
         return self._graph
 
+    def _name_deferred_wait(self) -> None:
+        """Complete an in-flight deferred batch inside a named span.
+
+        With deferred completion a REPLAY's ``end()`` first completes the
+        previous Graph, so a profile attributes that stage's device time to
+        whatever scope opened next (the Vision bar shrinks to its enqueue and
+        the Action bar grows by the Prefill drain). Waiting here — a no-op
+        when nothing is in flight — splits the drain from the submission.
+        Both the span and the extra wait exist only while a profiler is
+        active, so the served path keeps its current ordering and cost.
+        """
+        if not _profiler_active():
+            return
+        try:
+            from torch.profiler import record_function
+
+            with record_function("rpu_graph:wait_inflight"):
+                wait_inflight()
+        except Exception:
+            import logging
+
+            logging.getLogger("rpu_backend").debug(
+                "deferred wait span failed", exc_info=True
+            )
+
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
             if self._graph is None:
                 return False
             if exc_type is None:
+                self._name_deferred_wait()
                 try:
                     self._graph.end()
                 except BaseException as end_error:
