@@ -123,6 +123,26 @@ def test_operator_kernel_manifest_is_strict_and_asset_stays_opaque(
     )
 
 
+def test_lang_bucket_source_entries_cover_every_routable_bucket_pair() -> None:
+    """kernel_abi.hpp routes 385..448 rows to *_m448 and 449..512 to *_m512.
+
+    Callers keep passing the base entry, so a bucket a plan can resolve to but
+    the source table does not list fails at graph recording with
+    "program not found for kernel name ...". Keeping both bucket names listed
+    and guarded by has_kernel also keeps older SDKs (no bucket entries) working.
+    """
+    cache = (ROOT / "src/core/rpu_kernel_cache.inc").read_text(encoding="utf-8")
+
+    for family in ("lang_qkv_zba", "lang_qkv", "lang_gateup"):
+        for bucket in ("m448", "m512"):
+            name = f"{family}_{bucket}"
+            entry = f'std::make_pair("{name}",'
+            assert entry in cache, name
+            tail = cache[cache.index(entry) :]
+            following = tail.index("std::make_pair(", len(entry))
+            assert f'rpu_ops::has_kernel("{name}")' in tail[:following], name
+
+
 def test_eager_bmm_allowlist_matches_preloaded_kernels() -> None:
     bmm = (ROOT / "src/ops/rpu_bmm.cpp").read_text(encoding="utf-8")
     cache = (ROOT / "src/core/rpu_kernel_cache.inc").read_text(

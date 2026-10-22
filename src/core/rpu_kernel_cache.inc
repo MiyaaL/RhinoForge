@@ -573,7 +573,14 @@ void KernelCache::initialize() {
                                             rpu_source_ops::vision_small_items_fusion_enabled()),
                              std::make_pair("lang_qkv_zba",
                                  lang_selected(rpu_source_ops::LangOp::QkvZba)),
-                             // CES v1010 448/512-row prefill tiles (ABI 11 SDKs only).
+                             // CES v1010 448/512-row prefill tiles (ABI 11 SDKs
+                             // only). kernel_abi.hpp keeps callers on the base
+                             // entry and routes buckets above 384 rows to one
+                             // column-split entry per bucket pair, so both
+                             // bucket names are reachable at 448 rows.
+                             std::make_pair("lang_qkv_zba_m448",
+                                 lang_selected(rpu_source_ops::LangOp::QkvZba) &&
+                                 rpu_ops::has_kernel("lang_qkv_zba_m448")),
                              std::make_pair("lang_qkv_zba_m512",
                                  lang_selected(rpu_source_ops::LangOp::QkvZba) &&
                                  rpu_ops::has_kernel("lang_qkv_zba_m512")),
@@ -583,6 +590,9 @@ void KernelCache::initialize() {
                                  rpu_source_ops::lang_fusion_enabled()),
                              std::make_pair("lang_qkv",
                                  lang_selected(rpu_source_ops::LangOp::Qkv)),
+                             std::make_pair("lang_qkv_m448",
+                                 lang_selected(rpu_source_ops::LangOp::Qkv) &&
+                                 rpu_ops::has_kernel("lang_qkv_m448")),
                              std::make_pair("lang_qkv_m512",
                                  lang_selected(rpu_source_ops::LangOp::Qkv) &&
                                  rpu_ops::has_kernel("lang_qkv_m512")),
@@ -590,6 +600,9 @@ void KernelCache::initialize() {
                                  lang_selected(rpu_source_ops::LangOp::O)),
                              std::make_pair("lang_gateup",
                                  lang_selected(rpu_source_ops::LangOp::GateUp)),
+                             std::make_pair("lang_gateup_m448",
+                                 lang_selected(rpu_source_ops::LangOp::GateUp) &&
+                                 rpu_ops::has_kernel("lang_gateup_m448")),
                              std::make_pair("lang_gateup_m512",
                                  lang_selected(rpu_source_ops::LangOp::GateUp) &&
                                  rpu_ops::has_kernel("lang_gateup_m512")),
