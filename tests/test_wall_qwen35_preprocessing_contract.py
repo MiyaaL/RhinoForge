@@ -4,6 +4,7 @@ import bisect
 import contextlib
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -728,3 +729,47 @@ def test_static_scaffold_matches_live_full_tokenization():
         for name in ("input_ids", "attention_mask", "mm_token_type_ids", "normalized_state"):
             assert torch.equal(getattr(actual, name), getattr(reference, name))
         assert actual.prefix_length == reference.prefix_length
+
+
+def test_split_pack_writes_the_same_bytes_as_the_full_pack():
+    """The two-row-band pack is a pure reordering of the full camera pack."""
+    rng = np.random.default_rng(7)
+    for height, width in ((224, 352), (224, 320), (256, 448), (128, 256), (64, 192)):
+        assert wall_preprocessing._processor_pack_split((height, width)) == height // 2
+        array = rng.integers(0, 256, size=(height, width, 3), dtype=np.uint8)
+        for dtype, bits in ((np.float16, np.uint16), (np.float32, np.float32)):
+            full = np.full((height * width // 256, 1536), 77, dtype=dtype)
+            reference = wall_preprocessing._pack_image_array(array, dtype, full)
+            split = np.full_like(full, 77)
+            half = height // 2
+            for start, stop in ((0, half), (half, height)):
+                wall_preprocessing._pack_image_rows(
+                    array[start:stop], dtype, split, start // 16)
+            assert np.array_equal(split.view(bits), reference.view(bits)), (height, width, dtype)
+
+
+def test_pack_split_is_refused_for_a_height_that_is_not_merge_aligned():
+    assert wall_preprocessing._processor_pack_split((240, 352)) is None
+    assert wall_preprocessing._processor_pack_split((224, 352)) == 112
+
+
+def test_digitize_state_matches_the_bucketize_reference_for_other_bin_counts():
+    """512 bins is the CES v1010 profile: the search is numpy, not torch."""
+    for bins in (128, 512, 1024):
+        boundaries = torch.linspace(-1.0, 1.0, bins + 1)[:-1]
+        values = torch.cat([
+            boundaries[:10],
+            torch.nextafter(boundaries[:10], torch.tensor(float("inf"))),
+            torch.tensor([-1.0, 1.0, 0.0, -0.5, 0.5, 0.25], dtype=torch.float32),
+        ]).view(1, 1, 26)
+        mask = torch.tensor(([1, 0] * 13), dtype=torch.float32).view(1, 1, 26)
+        expected = torch.bucketize(values, boundaries, right=True) - 1
+        expected_string = " ".join(
+            map(str, expected[0, 0, mask[0, 0].bool()].tolist()))
+        assert wall_preprocessing.digitize_state(values, mask, bins=bins) == expected_string
+        # Out-of-range and exact-boundary values must land in the same bucket.
+        edges = torch.tensor(
+            [boundaries[0], boundaries[-1], -1.0, 1.0] + [0.0] * 22,
+            dtype=torch.float32).view(1, 1, 26)
+        assert (wall_preprocessing.digitize_state(edges, torch.ones_like(edges), bins=bins)
+                == " ".join(map(str, (torch.bucketize(edges, boundaries, right=True) - 1)[0, 0].tolist())))
