@@ -85,6 +85,9 @@ and source remain authoritative; see [the schema](SCHEMA.md) and
   review fragments, one translation unit, and lifecycle verification.
 - [Live model and policy lifecycle](concepts/live-instance-lifecycle.md):
   transactional installation, one process owner, failure cleanup, and teardown.
+- [Operator precision profiles](concepts/operator-precision-profiles.md): FP16
+  default, opt-in MXINT8 programs, present-when-compiled kernel probing, and
+  the fallback/strict contract.
 
 ## Task guides
 

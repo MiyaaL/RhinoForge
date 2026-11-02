@@ -759,6 +759,17 @@ void KernelCache::initialize() {
         if (!item.second) continue;
         TORCH_CHECK(!available.count(item.first),
                     "source/reference kernel name collision: ", item.first);
+        // The MXINT8 W8A16 programs are a build option (rpu_ops
+        // -DRPU_OPS_BUILD_MXINT8, off by default). A build that leaves them out
+        // resolves every MXINT8 precision to FP16 before installation, so an
+        // absent optional program is skipped here; every other entry stays a
+        // hard load failure. The name test mirrors the build-side exclusion.
+        if (!rpu_ops::has_kernel(item.first)) {
+            TORCH_CHECK(std::string(item.first).find("mxint8") != std::string::npos,
+                        "cannot load source operator ", item.first, ": ",
+                        rpu_ops::last_error());
+            continue;
+        }
         CachedKernel cached;
         cached.program = std::make_unique<::rhino_lkn::Program_t>();
         const auto rc = rpu_ops::load_program(*cached.program, item.first);

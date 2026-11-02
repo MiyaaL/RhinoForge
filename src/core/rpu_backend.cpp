@@ -42,6 +42,9 @@ void process_guarded_spm_alloc_reset_all();
 // PASSTHROUGH direct-kernel queues live in graph_runtime_execute.cpp and must
 // release their DDR command buffers before RpuDdrShutdown().
 void graph_clear_passthrough_kernel_queues();
+// Graph arena plan: Launch Kernel 1.2.0 reserves Graph command/instruction
+// space up front, so the plan must be submitted before the first Queue exists.
+void rpu_plan_graph_arena_pool();
 #include "rpu_spm_allocator.h"
 #include "rpu_caching_allocator.h"
 #include "graph/graph_pybind.h"  // Graph / GraphCache / GraphSignature bindings
@@ -361,6 +364,8 @@ static void initialize_rpu_backend_runtime() {
         "RPU backend runtime cannot be reinitialized after shutdown");
 
     initialize_rpu_tensor_runtime();
+    // Declare the Graph arena plan before any instruction Queue exists.
+    rpu_plan_graph_arena_pool();
     KernelCache::instance().initialize();
     g_rpu_backend_lifecycle = RpuBackendLifecycleState::kReady;
 }

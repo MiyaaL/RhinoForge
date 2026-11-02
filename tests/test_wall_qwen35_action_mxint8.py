@@ -125,6 +125,9 @@ def test_replicated_kv_planes_are_quantized_per_row():
 
 
 def test_precision_resolution(monkeypatch):
+    # Environment precedence, independent of which programs the loaded
+    # extension carries.
+    monkeypatch.setattr(wall_mx, "_mxint8_programs_available", lambda kind: True)
     monkeypatch.delenv(wall_mx.PRECISION_ENV, raising=False)
     assert wall_mx.resolve_precision() == "fp16"
     monkeypatch.setenv(wall_mx.PRECISION_ENV, "mxint8")
@@ -134,6 +137,20 @@ def test_precision_resolution(monkeypatch):
     monkeypatch.setenv(wall_mx.VERIFY_ENV, "2")
     with pytest.raises(ValueError):
         wall_mx.verify_requested()
+
+
+def test_mxint8_falls_back_to_fp16_when_programs_are_absent(monkeypatch):
+    # rpu_ops does not compile the MXINT8 programs by default, so a requested
+    # MXINT8 Action degrades to fp16 instead of failing; strict mode keeps the
+    # hard failure so a validation run cannot record fp16 under an mxint8 label.
+    monkeypatch.setattr(wall_mx, "_mxint8_programs_available", lambda kind: False)
+    monkeypatch.delenv(wall_mx.STRICT_ENV, raising=False)
+    monkeypatch.setenv(wall_mx.PRECISION_ENV, "mxint8")
+    with pytest.warns(RuntimeWarning, match="Falling back to fp16"):
+        assert wall_mx.resolve_precision() == "fp16"
+    monkeypatch.setenv(wall_mx.STRICT_ENV, "1")
+    with pytest.raises(RuntimeError, match="Falling back to fp16"):
+        wall_mx.resolve_precision()
 
 
 def test_mxint8_install_rejects_before_any_transform(monkeypatch):

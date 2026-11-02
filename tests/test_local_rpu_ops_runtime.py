@@ -34,7 +34,7 @@ def make_runtime(root):
     (launch / "include").mkdir()
     (runtime / ASSET).touch()
     (runtime / f"{ASSET}.kernels").touch()
-    (runtime / "RELEASE.txt").write_text("launch_version=1.0.0\n")
+    (runtime / "RELEASE.txt").write_text("launch_version=1.2.0\n")
     (launch / "lib/librhino_launch.so").touch()
     for header in HEADERS:
         (launch / "include" / header).touch()
@@ -304,13 +304,13 @@ def make_launch_package(root):
     library = root / "lib/librhino_launch.so"
     library.touch()
     (package / "rhino_launchConfig.cmake").write_text(
-        'if(NOT rhino_launch_FIND_VERSION STREQUAL "1.0.0" OR NOT rhino_launch_FIND_VERSION_EXACT)\n'
-        '  message(FATAL_ERROR "Missing exact Launch 1.0.0 requirement")\nendif()\n'
+        'if(NOT rhino_launch_FIND_VERSION STREQUAL "1.2.0" OR NOT rhino_launch_FIND_VERSION_EXACT)\n'
+        '  message(FATAL_ERROR "Missing exact Launch 1.2.0 requirement")\nendif()\n'
         'add_library(rhino_launch::rhino_launch SHARED IMPORTED)\n'
         f'set_target_properties(rhino_launch::rhino_launch PROPERTIES IMPORTED_LOCATION "{library}")\n'
     )
     (package / "rhino_launchConfigVersion.cmake").write_text(
-        'set(PACKAGE_VERSION "1.0.0")\nset(PACKAGE_VERSION_COMPATIBLE TRUE)\n'
+        'set(PACKAGE_VERSION "1.2.0")\nset(PACKAGE_VERSION_COMPATIBLE TRUE)\n'
         'set(PACKAGE_VERSION_EXACT TRUE)\n'
     )
     return package, library
@@ -390,7 +390,7 @@ def test_explicit_cmake_runtime_never_uses_another_install(tmp_path, change):
     elif change == "version":
         (runtime / "RELEASE.txt").write_text("launch_version=1.1.0\n")
     elif change == "duplicate":
-        (runtime / "RELEASE.txt").write_text("launch_version=1.0.0\nlaunch_version=1.0.0\n")
+        (runtime / "RELEASE.txt").write_text("launch_version=1.2.0\nlaunch_version=1.2.0\n")
     elif change == "header":
         (runtime / "launch/include/rhino_launch_queue.h").unlink()
     else:

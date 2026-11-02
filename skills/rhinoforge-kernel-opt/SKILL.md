@@ -229,7 +229,7 @@ end-to-end smoke before `preflight.py`:
 python scripts/hxcc_preflight.py \
   --compiler "${RHINOFORGE_HXCC:-hxcc}" \
   --expected-host-arch "${RHINOFORGE_HXCC_HOST_ARCH:-aarch64}" \
-  --manual-archive "${RHINOFORGE_HXCC_ARCHIVE:-/home/hx/miyaa/work/src/hxcc.zip}" \
+  --manual-archive "${RHINOFORGE_HXCC_ARCHIVE:-${VENDOR_ROOT:-/mnt/nvme/miyaa/work/src/vendor}/active/archives/hxcc.zip}" \
   --output <workspace>/runs/hxcc-preflight.json
 ```
 
@@ -247,7 +247,7 @@ python scripts/hxcc_preflight.py --compiler /home/hx/.local/bin/hxcc \
   --expected-clang-sha256 <clang-17-sha256> \
   --expected-rpuas-sha256 <rpuas-sha256> \
   --expected-oplib-sha256 <rhino_gen_oplib-sha256> \
-  --manual-archive /home/hx/miyaa/work/src/hxcc.zip \
+  --manual-archive "${VENDOR_ROOT:-/mnt/nvme/miyaa/work/src/vendor}/active/archives/hxcc.zip" \
   --output <workspace>/runs/hxcc-preflight.json
 ```
 

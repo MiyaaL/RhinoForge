@@ -1070,6 +1070,58 @@ static SegmentResourceBudget segment_resource_budget(bool require_single_segment
     };
 }
 
+// Launch Kernel 1.2.0 keeps a bounded Graph arena pool: command and instruction
+// space is reserved per retained Graph, and an undeclared pool admits only a
+// few simultaneous Graphs. A backend that caches one Graph per
+// (stage, prefix bucket) must declare its plan before the first instruction
+// Queue exists (Launch Kernel guide 7.3); otherwise the next bucket transition
+// fails with "graph arena pool capacity exhausted" and build_batch rc=5.
+//
+// Per-arena capacity is the largest segment this process may build, which is
+// exactly the soft budget segment_resource_budget() enforces, so the plan never
+// reserves more than one batch buffer per retained Graph. The arena count is
+// the number of Graph instances that can be live at once: one per stage plus
+// one per retained previous-bucket Graph. Callers widen it with
+// RPU_GRAPH_ARENA_COUNT when a profile keeps more cache entries.
+static constexpr size_t kGraphArenaDefaultCount = 8;
+
+void rpu_plan_graph_arena_pool() {
+    const SegmentResourceBudget budget = segment_resource_budget(false);
+    const size_t count = std::max<size_t>(
+        1, segment_env_limit("RPU_GRAPH_ARENA_COUNT",
+                             kGraphArenaDefaultCount, 64, false));
+    const ::rhino_lkn::GraphArenaRequirement requirement{
+        static_cast<uint64_t>(budget.kd_bytes),
+        static_cast<uint64_t>(budget.instr_bytes),
+        static_cast<uint32_t>(count),
+        0};
+    const auto rc = ::rhino_lkn::ConfigureGraphArenaPool(&requirement, 1);
+    if (rc != ::rhino_lkn::GRAPH_ARENA_POOL_SUCCESS) {
+        // Keep the undeclared pool rather than abort: it still serves a small
+        // number of Graphs, and failing here would take down the whole process
+        // before any workload runs.
+        std::cerr << "[GRAPH-ARENA] plan rejected rc=" << static_cast<unsigned>(rc)
+                  << " command_bytes=" << budget.kd_bytes
+                  << " instruction_bytes=" << budget.instr_bytes
+                  << " count=" << count << "; keeping the default pool\n";
+        return;
+    }
+    if (log_at(3)) {
+        ::rhino_lkn::GraphArenaPoolStats stats{};
+        const bool have_stats =
+            ::rhino_lkn::QueryGraphArenaPoolStats(&stats) ==
+            ::rhino_lkn::GRAPH_ARENA_POOL_SUCCESS;
+        std::cerr << "[GRAPH-ARENA] plan command_bytes=" << budget.kd_bytes
+                  << " instruction_bytes=" << budget.instr_bytes
+                  << " count=" << count;
+        if (have_stats) {
+            std::cerr << " pool_capacity=" << stats.capacity
+                      << " capacity_bytes=" << stats.capacity_bytes;
+        }
+        std::cerr << "\n";
+    }
+}
+
 static SegmentResourceUse segment_node_resources(
         const GraphNode& node,
         const std::vector<std::unique_ptr<::rhino_lkn::Kernel_t>>& kernels) {

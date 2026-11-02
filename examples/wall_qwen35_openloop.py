@@ -551,7 +551,9 @@ def _runtime_provenance(policy: Any) -> dict[str, Any]:
     rpu_ops_root = Path(os.environ["RPU_OPS_ROOT"]).resolve(strict=True)
     operator_asset = Path(os.environ["RPU_KERNEL_LIB_PATH"]).resolve(strict=True)
     launch_dir = Path(os.environ["RHINO_LAUNCH_LIB_DIR"]).resolve(strict=True)
-    launch_library = (launch_dir / "librhino_launch.so.1.0.0").resolve(strict=True)
+    # The soname is the ABI-stable name; the fully versioned file moved from
+    # 1.0.0 to 1.2.0 and the provenance record wants the resolved target anyway.
+    launch_library = (launch_dir / "librhino_launch.so.1").resolve(strict=True)
     source_operator_libraries: dict[str, str] = {}
     verified_source_ops = getattr(
         getattr(rpu_backend, "_cpp_ext", None),
@@ -2352,7 +2354,10 @@ def main() -> int:
         "graph_plan": [1, 1, 1] if opt else [3, 3, args.inference_steps],
         "action_execution": {
             "mode": action_mode,
-            "precision": os.environ.get("RPU_WALL_QWEN35_ACTION_PRECISION") or "fp16",
+            # The resolved precision, so a requested MXINT8 run that fell back
+            # to fp16 cannot be recorded under an mxint8 label.
+            "precision": policy.action_precision,
+            "requested_precision": os.environ.get("RPU_WALL_QWEN35_ACTION_PRECISION") or "fp16",
             "steps_per_graph": args.inference_steps if opt else 1,
             "require_single_segment": True,
             "time_ada_precompute": "cpu_fp32_then_fp16",
@@ -2360,6 +2365,7 @@ def main() -> int:
         "numeric_blocked_vision_opt_in": True,
         "vision_execution": {
             "mode": "packed_spatial" if opt else "per_image",
+            "precision": policy.vision_precision,
             "images_per_graph": 3 if opt else 1,
             "attention_calls_per_layer": 3,
             "encoder_residual_reduce": "per_image_spans",

@@ -30,8 +30,8 @@ if(RHINO_LAUNCH_DIR)
         message(FATAL_ERROR "RHINO_LAUNCH_DIR requires adjacent runtime/RELEASE.txt: ${_rhino_release}")
     endif()
     file(STRINGS "${_rhino_release}" _rhino_version REGEX "^launch_version=")
-    if(NOT _rhino_version STREQUAL "launch_version=1.0.0")
-        message(FATAL_ERROR "RHINO_LAUNCH_DIR requires launch_version=1.0.0 in ${_rhino_release}")
+    if(NOT _rhino_version STREQUAL "launch_version=1.2.0")
+        message(FATAL_ERROR "RHINO_LAUNCH_DIR requires launch_version=1.2.0 in ${_rhino_release}")
     endif()
     foreach(_rhino_header IN ITEMS
             rhino_launch_def.h rhino_launch_features.h rhino_launch_program.h
@@ -49,7 +49,7 @@ if(RHINO_LAUNCH_DIR)
     set_target_properties(rhino_launch::rhino_launch PROPERTIES
         IMPORTED_LOCATION "${_rhino_library}"
         INTERFACE_INCLUDE_DIRECTORIES "${RHINO_LAUNCH_DIR}/include")
-    message(STATUS "Rhino Launch 1.0.0 (repository runtime): ${_rhino_library}")
+    message(STATUS "Rhino Launch 1.2.0 (repository runtime): ${_rhino_library}")
 else()
     # A bad explicit package path must not silently select a different SDK.
     if(rhino_launch_DIR AND NOT EXISTS "${rhino_launch_DIR}/rhino_launchConfig.cmake"
@@ -57,9 +57,9 @@ else()
         message(FATAL_ERROR "Invalid rhino_launch_DIR: ${rhino_launch_DIR}")
     endif()
     if(rhino_launch_DIR)
-        find_package(rhino_launch 1.0.0 EXACT CONFIG REQUIRED
+        find_package(rhino_launch 1.2.0 EXACT CONFIG REQUIRED
             PATHS "${rhino_launch_DIR}" NO_DEFAULT_PATH)
     else()
-        find_package(rhino_launch 1.0.0 EXACT CONFIG REQUIRED)
+        find_package(rhino_launch 1.2.0 EXACT CONFIG REQUIRED)
     endif()
 endif()

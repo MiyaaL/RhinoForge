@@ -2,7 +2,7 @@
 
 Read this reference before a Campaign or Resume that compiles `.rc`, inspects
 RPU assembly, or uses the Rhino Launch SDK.  It is a compact, clean-room
-operational digest of the official files in `/home/hx/miyaa/work/src/hxcc.zip`;
+operational digest of the official files in `vendor/active/archives/hxcc.zip`;
 the archive itself is not vendored into this repository and its opaque `.ref`
 and hardware traces must stay outside Git.
 

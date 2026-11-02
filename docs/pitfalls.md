@@ -111,6 +111,25 @@ to change a cold setting.
 admitted setting in a fresh process reports and executes the expected resolved
 plan.
 
+## P6 — MXINT8 W8A16 sites under hxcc 1.1.0
+
+**Symptom:** one MXINT8 site returns finite but wrong values (the vision `o`
+projection) or a full MXINT8 run returns non-finite rows, while the same
+sources built by hxcc 1.0.0 are bit-identical to the FP16 reference.
+
+**Cause:** the compiler. A single-variable bisect (same sources, only the build
+compiler changes) reproduces it, the MXINT8 partial is bitwise correct, and the
+FP16 run is bit-identical under both compilers, so the sources are exonerated
+before any kernel edit.
+
+**Fix:** none in the sources. rpu_ops does not compile the MXINT8 programs by
+default (`-DRPU_OPS_BUILD_MXINT8=ON` restores them) and RhinoForge falls back to
+FP16 when they are absent. Do not add a kernel workaround, and do not treat a
+mixed-compiler library as a precision oracle.
+
+**Gate:** the FP16 profile must be bit-identical across compilers; any MXINT8
+claim needs hxcc 1.0.0 or a vendor fix plus its own board gate.
+
 ## Other high-value checks
 
 | Check | Failure pattern | Required correction |

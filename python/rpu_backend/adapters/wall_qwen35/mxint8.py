@@ -23,10 +23,18 @@ fc1+GELU, merger fc2) follow the same pattern through
 by ``RPU_WALL_QWEN35_VISION_PRECISION`` (which also defaults to
 ``RPU_WALL_QWEN35_ACTION_PRECISION``). ``RPU_WALL_QWEN35_VISION_MXINT8_VERIFY=1``
 compares the device bytes with the CPU reference at installation.
+
+FP16 is the served default. rpu_ops does not compile the MXINT8 programs
+unless ``-DRPU_OPS_BUILD_MXINT8=ON`` builds them (hxcc 1.1.0 miscompiles
+several of them), so a requested MXINT8 profile falls back to fp16 with a
+warning instead of failing. ``RPU_WALL_QWEN35_MXINT8_STRICT=1`` turns that
+fallback back into an error, so a validation run cannot silently record FP16
+numbers under an MXINT8 label.
 """
 from __future__ import annotations
 
 import os
+import warnings
 
 import torch
 
@@ -35,6 +43,7 @@ from rpu_backend.quant import mxint8 as mx
 PRECISIONS = ("fp16", "mxint8")
 PRECISION_ENV = "RPU_WALL_QWEN35_ACTION_PRECISION"
 VERIFY_ENV = "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY"
+STRICT_ENV = "RPU_WALL_QWEN35_MXINT8_STRICT"
 SUPPORTED_PROFILES = ("ces-v1010-h16",)
 
 _LAYERS = 24
@@ -48,12 +57,35 @@ DEVICE_KEYS = ("gate", "gate_scale", "up", "up_scale", "down", "down_scale",
                "o", "o_scale", "qkvg", "qkvg_scale")
 
 
+def _mxint8_programs_available(kind: str) -> bool:
+    """Whether the loaded extension and rpu_ops expose the MXINT8 programs."""
+    import rpu_backend
+
+    probe = getattr(getattr(rpu_backend, "_cpp_ext", None),
+                    f"_source_{kind}_mxint8_available", None)
+    return callable(probe) and bool(probe())
+
+
+def _fall_back_to_fp16(kind: str) -> str:
+    """fp16, after saying why; strict mode keeps the hard failure."""
+    message = (
+        f"Wall {kind} MXINT8 was requested but rpu_ops carries no MXINT8 "
+        "programs (they are not compiled by default; see RPU_OPS_BUILD_MXINT8). "
+        f"Falling back to fp16; set {STRICT_ENV}=1 to fail instead.")
+    if os.environ.get(STRICT_ENV, "0") == "1":
+        raise RuntimeError(message)
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
+    return "fp16"
+
+
 def resolve_precision(value: str | None = None) -> str:
     """Explicit argument, else ``RPU_WALL_QWEN35_ACTION_PRECISION``, else fp16."""
     if value is None:
         value = os.environ.get(PRECISION_ENV, "") or "fp16"
     if value not in PRECISIONS:
         raise ValueError(f"Wall Action precision must be one of {PRECISIONS}, got {value!r}")
+    if value == "mxint8" and not _mxint8_programs_available("action"):
+        return _fall_back_to_fp16("Action")
     return value
 
 
@@ -157,6 +189,8 @@ def resolve_vision_precision(value: str | None = None) -> str:
                  or os.environ.get(PRECISION_ENV, "") or "fp16")
     if value not in PRECISIONS:
         raise ValueError(f"Wall vision precision must be one of {PRECISIONS}, got {value!r}")
+    if value == "mxint8" and not _mxint8_programs_available("vision"):
+        return _fall_back_to_fp16("vision tower")
     return value
 
 

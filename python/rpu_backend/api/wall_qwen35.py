@@ -247,6 +247,16 @@ class WallQwen35Policy:
     def robot_id(self) -> str:
         return self._robot_id
 
+    @property
+    def action_precision(self) -> str:
+        """Resolved Action GEMM precision, after any MXINT8 fallback."""
+        return self._action_precision
+
+    @property
+    def vision_precision(self) -> str:
+        """Resolved vision GEMM precision, after any MXINT8 fallback."""
+        return self._vision_precision
+
     def to(self, device: str | torch.device) -> "WallQwen35Policy":
         if str(device) != "rpu":
             raise ValueError("WallQwen35Policy supports only .to('rpu')")

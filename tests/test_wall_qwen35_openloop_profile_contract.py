@@ -141,7 +141,7 @@ def runtime_provenance_env(openloop_namespace, tmp_path, monkeypatch):
     launch.mkdir(parents=True)
     asset = runtime / "operators.ref"
     asset.write_bytes(b"operator fixture")
-    (launch / "librhino_launch.so.1.0.0").write_bytes(b"launch fixture")
+    (launch / "librhino_launch.so.1").write_bytes(b"launch fixture")
     monkeypatch.setenv("RPU_OPS_ROOT", str(runtime.parent))
     monkeypatch.setenv("RPU_KERNEL_LIB_PATH", str(asset))
     monkeypatch.setenv("RHINO_LAUNCH_LIB_DIR", str(launch))

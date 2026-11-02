@@ -39,6 +39,13 @@ FP16 常驻 SPM，不做激活量化。安装时
 FP16 Action 权重进入 DDR 后由板卡完成量化，本地硬盘不保存量化权重。启动脚本的
 `--prec mxint8` 会设置它。
 
+对外服务档是 FP16。rpu_ops 默认不编 MXINT8 W8A16 程序，只有构建时加
+`-DRPU_OPS_BUILD_MXINT8=ON` 才编译：当前厂商编译器（hxcc 1.1.0）会把其中若干程序
+编译错误，而被排除的程序在 `rpu_ops::has_kernel()` 里就是不存在，因此请求
+`mxint8` 的 Action 或 vision tower 会告警并回退到 `fp16`，而不是报错。设置
+`RPU_WALL_QWEN35_MXINT8_STRICT=1` 可把回退变回报错，避免验证运行把 FP16 结果
+记成 MXINT8。记录下来的运行元数据里，精度字段是解析后的实际值。
+
 `RPU_QWEN35_VISION_FUSION` 控制四个 Wall Vision 融合程序：带 Q/K 2D RoPE 的
 q/k/v 投影；直接从 SPM 读取 K/V 的 varlen attention（不再逐图写入 DDR cache）；
 带 tanh GELU 的 fc1；以及序列并行的 TP8 reduce + residual + LayerNorm，用来替换
@@ -174,6 +181,7 @@ profiler 字段和所有适用的 `rpu_execution` stage。
 | `RPU_QWEN35_ACTION_FUSION` | 未设置（选择了 Action source 算子且 SDK 提供 `rpu_ops/action_fusion_abi.hpp` 时开启）；`0` 或 `1` | 首次原生调用 / **NATIVE** | 选择三个 Wall Action 融合程序（gate/up + SiLU-mul；q/k/v/gate + Q/K RMSNorm + M-RoPE；down/o + TP8 reduce + residual gate + 下一次 adaptive RMSNorm，包括其后的 identity 层），与未融合的 Action source 链逐位一致。`0` 保留未融合链。`1` 要求选择 Action source、具备融合 SDK 和打包的 q/k/v/gate 权重；未设置时若缺少打包权重，则回退到未融合链并给出警告。其他取值直接报错。 |
 | `RPU_WALL_QWEN35_ACTION_PRECISION` | `fp16`（默认）或 `mxint8` | 策略/运行时构造 / **COLD** | 候选配置，尚待上板验证。`mxint8` 在融合 Action 程序内为 CES v1010 H16 的 Action GEMM 选择 OCP MXINT8 W8A16（INT8 权重元素，每 32 个 K 一个 E8M0 scale），激活保持 FP16 常驻程序 SPM，不做激活量化。安装时 FP16 Action 权重进入 DDR 后由板卡量化（rpu_ops `mxint8_quant_{col,row}_weight_f16`，约 84 次 launch）。要求 Action 融合、one-Graph Action、带 `rpu_ops/mxint8_abi.hpp` 的 rpu_ops SDK 与重新编译的扩展（`_source_action_mxint8_available()`）；不满足时在变换权重之前报错。显式 `action_precision` 参数优先。其他取值直接报错。 |
 | `RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY` | `0`（默认）或 `1` | Action 安装 / **COLD** | 仅用于验证：`1` 时逐字节比较板上量化的 MXINT8 权重与 CPU 参考（`rpu_backend.quant.mxint8`），任一不同即安装失败；额外耗时数秒。 |
+| `RPU_WALL_QWEN35_MXINT8_STRICT` | `0`（默认）或 `1` | 精度解析 / **COLD** | `0` 时若请求的 `mxint8` Action 或 vision 精度在已加载的 rpu_ops 中没有对应程序（默认构建即如此），告警并回退到 `fp16`。`1` 时改为报错，避免验证运行把 FP16 结果当成 MXINT8 记录。运行元数据（`action_execution.precision`、`vision_execution.precision`）始终是解析后的实际值，另设 `requested_precision` 保留请求值。 |
 | `RPU_WALL_QWEN35_VISION_PRECISION` | `fp16`（默认）或 `mxint8` | Vision 安装 / **COLD** | 候选配置，尚待上板验证。`mxint8` 为 CES v1010 H16 的 vision tower + merger GEMM（融合 QKV+RoPE、up+GELU、o、down、merger fc1+GELU、merger fc2；temporal 层保持 FP16）选择 OCP MXINT8 W8A16，激活保持 FP16 常驻 SPM。默认跟随 `RPU_WALL_QWEN35_ACTION_PRECISION`，一个环境变量同时开启全部模块；显式 `vision_precision` 参数或本变量优先。惰性 Vision 安装时由板卡量化 swizzle 后的 FP16 production tiles（rpu_ops 固定-K `mxint8_quant_{col,row}_weight_*` 变体）。要求 Vision 融合、图内 merger、带 vision MXINT8 条目的 rpu_ops SDK 与重新编译的扩展（`_source_vision_mxint8_available()`）；不满足时在变换权重之前报错。其他取值直接报错。 |
 | `RPU_WALL_QWEN35_VISION_MXINT8_VERIFY` | `0`（默认）或 `1` | Vision 安装 / **COLD** | 仅用于验证：`1` 时逐字节比较板上量化的 vision/merger MXINT8 权重与 CPU 参考（`rpu_backend.quant.mxint8`，含每核 Q/K/V 交错的逻辑矩阵），任一不同即安装失败；额外耗时数秒。 |
 | `RPU_QWEN35_VISION_FUSION` | 未设置（选择了 Vision source 算子且 SDK 提供 `rpu_ops/vision_fusion_abi.hpp` 时开启）；`0` 或 `1` | 首次原生调用 / **NATIVE** | 选择四个 Wall Vision 融合程序（q/k/v + Q/K 2D RoPE；从 SPM 读取 K/V 的 varlen attention；fc1 + tanh GELU；对行数为 4 的倍数且位于 [128, 588] 的 packed 输入执行 TP8 reduce + residual + LayerNorm），以及 merger fc1 + erf GELU 和 prefix 行数为 64 的倍数时的八核 embedding gather，与未融合的 Vision source 链逐位一致。`0` 保留未融合链。`1` 要求选择 Vision source 并具备融合 SDK。其他取值直接报错。 |
@@ -266,6 +274,7 @@ Full Attention 与 GDN 临时区使用互斥生命周期。容量不足会报错
 | `RPU_GRAPH_MAX_SEGMENT_ENTRIES` | `8192`；严格十进制整数 `1..32768`；非法/空/零报错 | 首次原生 segment 规划 / **NATIVE**；修改后使用新进程 | 节点软预算，限制在 `LKN_MAX_BATCH_ENTRIES` 的一半以内；保留其他资源检查和 DMA fence。更大的 batch 需精确配置实板验证。 |
 | `RPU_GRAPH_MAX_SEGMENT_COMMAND_MB` | `4`；严格十进制整数 `1..8` | 首次原生 segment 规划 / **NATIVE** | command 软预算，单位 MiB，限制在 `LKN_KD_BUF_MB` 的一半以内。Wall 实验 preset 请求 `8` 及 SDK 容量 `16` MiB；更小的 SDK 容量仍可能触发切段。 |
 | `RPU_GRAPH_MAX_SEGMENT_INSTRUCTION_MB` | `32`；严格十进制整数 `1..64` | 首次原生 segment 规划 / **NATIVE** | instruction 软预算，单位 MiB，限制在 `LKN_INSTR_BUF_MB` 的一半以内。Wall 实验 preset 请求 `64` 及 SDK 容量 `128` MiB；更大的容量可能增加 host batch 内存，不改变算子数学或 SPM 分块拓扑。 |
+| `RPU_GRAPH_ARENA_COUNT` | `8`；十进制整数，空/非法/零回退到 `8`，大于 `64` 时钳到 `64` | 后端 import、首次指令 Queue 之前 / **NATIVE**；切换需新进程 | 向 Launch Kernel 1.2.0 声明的并存 Graph arena 数量，每个 arena 预留上面的 segment command/instruction 软预算。数量必须覆盖可能同时存活的所有 Graph：每 stage 一个，加上保留的上一 bucket Graph。Launch Kernel 1.2.0 会一次性预留 arena 空间，未声明或数量不足时后续 bucket 切换会以 `graph arena pool capacity exhausted` 和 `build_batch` rc 5 失败。 |
 | `RPU_DEEP_FAST_REPLAY` | 关闭；首字符不是 `0` 的任意非空值会启用 | Fused handle 构造 / **MODEL** | full-body replay 时跳过已审计的 setup 工作。配置必须证明每个被跳过的 input/layout 仍有效。 |
 | `RPU_FASTREPLAY_SKIP_SYNC` | 关闭；不以 `0` 开头的非空值会启用 | Graph BUILD / **BUILD** | 仅在完全跳过的 replay 中省略冗余 mutable-parameter scan。错误使用可能 replay 过期参数。 |
 | `RPU_FUSED_COEXIST_KEEP_PERSISTENT_GEN` | 关闭；精确 `1`、`true`、`True` 或 `on` 会启用 | 首次原生 coexistence 使用 / **NATIVE** | 在配置负责的 subsystem handoff 之间保留 persistent SPM generation。归属错误可能破坏后续执行。 |
