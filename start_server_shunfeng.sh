@@ -129,6 +129,11 @@ ENV_ARGS=(
     "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY=${RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY:-0}"
     "RPU_GRAPH_MAX_SEGMENT_ENTRIES=32768" "RPU_GRAPH_MAX_SEGMENT_COMMAND_MB=8"
     "RPU_GRAPH_MAX_SEGMENT_INSTRUCTION_MB=64"
+    # Launch 1.2.0 reserves one arena per live Graph up front. The auto warmup
+    # keeps every bucket's Vision, Prefill and nine Action Graphs: 3 buckets x
+    # 11 = 33 today (space for the 384/448/512 request envelope). The default 8
+    # fails the next bucket transition with "graph arena pool capacity exhausted".
+    "RPU_GRAPH_ARENA_COUNT=${RPU_GRAPH_ARENA_COUNT:-48}"
     "LKN_MAX_BATCH_ENTRIES=131072" "LKN_KD_BUF_MB=32" "LKN_INSTR_BUF_MB=256"
     "WALL_QWEN35_WAIT_BOARD_IDLE=1"
     "PYTHONDONTWRITEBYTECODE=1" "PYTHONUNBUFFERED=1" "TOKENIZERS_PARALLELISM=false"
