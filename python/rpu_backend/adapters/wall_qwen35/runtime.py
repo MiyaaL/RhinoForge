@@ -120,7 +120,10 @@ def _configure_padded_embedding(text_owner, text_state, *, max_prefix_length: in
     text_state.wall_embedding_ids = torch.empty(
         max_prefix_length, dtype=torch.int32, device="rpu"
     )
-    text_state.wall_embedding_buckets = tuple(range(64, max_prefix_length + 1, 64))
+    buckets = list(range(64, max_prefix_length + 1, 64))
+    if max_prefix_length >= 512 and 464 not in buckets:
+        buckets.insert(buckets.index(512), 464)
+    text_state.wall_embedding_buckets = tuple(buckets)
 
 
 def _profile_scope(name: str):
@@ -373,9 +376,9 @@ class WallQwen35Runtime:
             raise RuntimeError("another Wall Qwen3.5 installation is in progress")
         checkpoint_module, action_module = _wall_modules()
         try:
-            from .profile import CES_V1010_PROFILE, require_ces_v1010_runtime
+            from .profile import require_ces_v1010_runtime
 
-            if self.profile == CES_V1010_PROFILE:
+            if self.profile.uses_v1010_envelope:
                 require_ces_v1010_runtime()
             from .execution import configure_wall_qwen35_execution
             configure_wall_qwen35_execution(
@@ -448,8 +451,7 @@ class WallQwen35Runtime:
             _text_config(self.base_model.config)._attn_implementation = "eager"
             self.base_model.eval()
             self.base_model.model.visual._wall_qwen35_packed_vision = self.wall_qwen35_opt
-            from .profile import CES_V1010_PROFILE
-            is_ces = self.profile == CES_V1010_PROFILE
+            is_ces = self.profile.uses_v1010_envelope
             if is_ces:
                 self.base_model.model.visual._wall_qwen35_v1010 = True
                 self.base_model.model.visual._wall_qwen35_checkpoint_manifest = self._manifest
@@ -543,6 +545,13 @@ class WallQwen35Runtime:
                 raise RuntimeError(
                     "Wall Qwen3.5 action install did not publish runtime state"
                 )
+            if (
+                self.wall_qwen35_opt
+                and os.environ.get("RPU_WALL_QWEN35_SHARED_PREFIX_KV", "1") != "0"
+            ):
+                bind_shared = getattr(action_module, "bind_wall_qwen35_shared_prefix_kv", None)
+                if bind_shared is not None:
+                    bind_shared(self.action_expert, self.base_cache)
             if getattr(self, "_deferred_graphs", False) and not (
                 getattr(action_state, "action_one_graph", False)
                 and getattr(action_state, "action_prefix_source", False)
@@ -553,7 +562,7 @@ class WallQwen35Runtime:
                     f"{_DEFERRED_GRAPHS_ENV}=1 requires the one-Graph Action "
                     "with the in-Graph source prefix copy"
                 )
-            worker_count = 6
+            worker_count = min(16, max(6, os.cpu_count() or 6))
             self._image_executor = ThreadPoolExecutor(
                 max_workers=worker_count, thread_name_prefix="wall-image"
             )
@@ -569,6 +578,16 @@ class WallQwen35Runtime:
             except BaseException:
                 ready.abort()
                 raise
+            if (
+                os.environ.get("WALL_QWEN35_NEON_PREPROCESS", "1") != "0"
+                and hasattr(torch.ops, "rpu")
+                and hasattr(torch.ops.rpu, "wall_qwen35_neon_warmup")
+            ):
+                try:
+                    n_thr = int(os.environ.get("WALL_QWEN35_NEON_THREADS", "0"))
+                except ValueError:
+                    n_thr = 0
+                torch.ops.rpu.wall_qwen35_neon_warmup(n_thr)
             self._installed = True
             return self
         except BaseException:

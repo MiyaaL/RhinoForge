@@ -130,7 +130,7 @@ def _select_prefill_bucket(real_len, bucket_sizes):
         buckets = tuple(int(item) for item in bucket_sizes)
     except (TypeError, ValueError) as exc:
         raise ValueError("prefill_bucket_sizes must be an iterable of integers") from exc
-    if not buckets or any(item <= 0 or item % 64 for item in buckets):
+    if not buckets or any(item <= 0 or (item % 64 and item != 464) for item in buckets):
         raise ValueError(
             "prefill_bucket_sizes must contain positive 64-row-aligned buckets"
         )
@@ -160,7 +160,7 @@ def _plan_prefill_bucket(real_len, bucket_len, physical_limit, padding_budget,
     bucket_len = int(bucket_len)
     physical_limit = int(physical_limit)
     padding_budget = int(padding_budget)
-    if bucket_len < real_len or bucket_len % 64:
+    if bucket_len < real_len or (bucket_len % 64 and bucket_len != 464):
         raise ValueError(
             f"invalid prefill bucket {bucket_len} for real length {real_len}; "
             "bucket must be >= real length and 64-row aligned"
@@ -577,18 +577,55 @@ def _build_interleaved_mrope_cos_sin(position_ids, rotary_dim, rope_theta,
     return cos, sin
 
 
+_PREFILL_ROPE_TABLE_CACHE_LIMIT = 16
+
+
+def _prefill_rope_pid_key(position_ids):
+    if position_ids.device.type == "cpu" and position_ids.is_contiguous():
+        return (
+            tuple(position_ids.shape),
+            position_ids.dtype,
+            position_ids.numpy().tobytes(),
+        )
+    pid_cpu = position_ids.detach().to("cpu").contiguous()
+    return (tuple(pid_cpu.shape), pid_cpu.dtype, pid_cpu.numpy().tobytes())
+
+
 def _get_prefill_mrope_tables(state, position_ids, rotary_dim, rope_theta,
                               mrope_section):
-    """Build M-RoPE tables, or reuse an adapter-opted-in exact one-entry cache."""
+    """Build M-RoPE tables, or reuse an adapter-opted-in exact cache."""
     import torch
 
     cached = getattr(state, "prefill_rope_cache", None)
-    if cached is not None and torch.equal(cached[0], position_ids):
+    if (
+        cached is not None
+        and cached[0].shape == position_ids.shape
+        and torch.equal(cached[0], position_ids)
+    ):
         return cached[1], cached[2]
+    use_cache = hasattr(state, "prefill_rope_cache")
+    if use_cache:
+        tables = getattr(state, "_prefill_rope_tables", None)
+        if cached is None and tables:
+            # Caller explicitly cleared prefill_rope_cache (e.g. validation
+            # harness reset): discard secondary table cache too.
+            tables.clear()
+        if tables is None:
+            tables = {}
+            state._prefill_rope_tables = tables
+        pid_key = _prefill_rope_pid_key(position_ids)
+        entry = tables.get(pid_key)
+        if entry is not None:
+            state.prefill_rope_cache = entry
+            return entry[1], entry[2]
     cos, sin = _build_interleaved_mrope_cos_sin(
         position_ids, rotary_dim, rope_theta, mrope_section)
-    if hasattr(state, "prefill_rope_cache"):
-        state.prefill_rope_cache = (position_ids.clone(), cos, sin)
+    if use_cache:
+        entry = (position_ids.clone(), cos, sin)
+        state.prefill_rope_cache = entry
+        if len(tables) >= _PREFILL_ROPE_TABLE_CACHE_LIMIT:
+            tables.pop(next(iter(tables)))
+        tables[pid_key] = entry
     return cos, sin
 
 
@@ -600,7 +637,9 @@ def _normalize_prefill_position_ids(position_ids, *, real_len, padded_len):
     """
     import torch
 
-    pid = position_ids.detach().to("cpu")
+    pid = position_ids.detach()
+    if pid.device.type != "cpu":
+        pid = pid.to("cpu")
     if pid.dim() == 3:
         if pid.size(1) != 1:
             raise ValueError(
@@ -709,7 +748,7 @@ def install_qwen3_5_text_for_rpu(
     exact_chunk_size = (
         0 if requested_chunk == "auto" else int(requested_chunk)
     )
-    if exact_chunk_size and exact_chunk_size % 64:
+    if exact_chunk_size and exact_chunk_size % 64 and exact_chunk_size != 464:
         raise ValueError(
             "Qwen3.5 prefill chunk_size must be a multiple of 64, got "
             f"{exact_chunk_size}"
@@ -1276,16 +1315,46 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
         # allocations can change between calls even for the same logical
         # length, so resolve against the current budget before selecting a
         # retained Graph. The resolved chunk size is included in its signature.
-        if prefill_bucket is None and st.prefill_plan_key == plan_key:
+        # Once the retained prefill GraphCache is frozen (READY phase),
+        # persistent SPM cannot grow; reuse the validated chunk plan and still
+        # verify native resolved_chunk_size after forward.
+        prefill_cache = getattr(st, "prefill_graph_cache", None)
+        prefill_cache_frozen = bool(
+            prefill_cache is not None
+            and callable(getattr(prefill_cache, "is_frozen", None))
+            and prefill_cache.is_frozen()
+        )
+        if not prefill_cache_frozen:
+            frozen_chunks = getattr(st, "_frozen_prefill_bucket_chunks", None)
+            if frozen_chunks:
+                frozen_chunks.clear()
+        if (prefill_bucket is None or prefill_cache_frozen) and st.prefill_plan_key == plan_key:
             pad_len, planned_chunk_size = st.prefill_plan
         elif prefill_bucket is not None:
+            frozen_chunks = (
+                getattr(st, "_frozen_prefill_bucket_chunks", None)
+                if prefill_cache_frozen
+                else None
+            )
+            chunk_key = (
+                prefill_bucket,
+                int(cache.allocated_max_seq_len),
+                st.padding_budget,
+                st.padding_rows,
+                st.exact_chunk_size,
+            )
+            if frozen_chunks is not None and chunk_key in frozen_chunks:
+                cached_chunk = frozen_chunks[chunk_key]
+                resolver = lambda _n, _cs=cached_chunk: _cs
+            else:
+                resolver = lambda n: torch.ops.rpu.qwen3_5_resolve_prefill_chunk_size(
+                    handle, n)
             pad_len, planned_chunk_size = _plan_prefill_bucket(
                 real_len,
                 prefill_bucket,
                 cache.allocated_max_seq_len,
                 st.padding_budget,
-                lambda n: torch.ops.rpu.qwen3_5_resolve_prefill_chunk_size(
-                    handle, n),
+                resolver,
                 padding_rows=st.padding_rows,
                 exact_chunk_size=st.exact_chunk_size,
             )
@@ -1300,6 +1369,11 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
                     "The current co-resident SPM budget rejected that contract; "
                     "split Prefill dispatch is not admitted."
                 )
+            if prefill_cache_frozen:
+                if frozen_chunks is None:
+                    frozen_chunks = {}
+                    st._frozen_prefill_bucket_chunks = frozen_chunks
+                frozen_chunks[chunk_key] = planned_chunk_size
             st.prefill_plan_key = plan_key
             st.prefill_plan = (pad_len, planned_chunk_size)
         else:
@@ -1333,9 +1407,20 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
         else:
             pid = _normalize_prefill_position_ids(
                 pid, real_len=real_len, padded_len=seq_len)
-        pcos, psin = _get_prefill_mrope_tables(
-            st, pid, rotary_dim, rope_theta, mrope_section)
-        torch.ops.rpu.qwen3_5_set_prefill_rope(handle, pcos, psin)
+        cached_rope = getattr(st, "prefill_rope_cache", None)
+        if not (
+            cached_rope is not None
+            and getattr(st, "_prefill_rope_uploaded", None) is cached_rope
+            and cached_rope[0].shape == pid.shape
+            and torch.equal(cached_rope[0], pid)
+        ):
+            pcos, psin = _get_prefill_mrope_tables(
+                st, pid, rotary_dim, rope_theta, mrope_section)
+            if hasattr(st, "prefill_rope_cache"):
+                st._prefill_rope_uploaded = None
+            torch.ops.rpu.qwen3_5_set_prefill_rope(handle, pcos, psin)
+            if hasattr(st, "prefill_rope_cache"):
+                st._prefill_rope_uploaded = st.prefill_rope_cache
     # Prefill is normally a non-retained oneshot because its lengths vary. A
     # checked-in fixed-profile adapter may provide a bounded one-entry cache.
     # Decode keeps its separate stable GraphCache entry across positions.
@@ -1389,12 +1474,29 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
                         real_len, prefill_bucket, planned_chunk_size
                     )
                 )
-            sig = _rb.graph.GraphSignature(
-                op_id=op_id,
-                shapes=[seq_len, hidden_size],
-                dyn_dims=dyn_dims,
-                dtypes=[torch.float16],
+            sig_cache = getattr(st, "_prefill_sig_cache", None)
+            if sig_cache is None:
+                sig_cache = {}
+                st._prefill_sig_cache = sig_cache
+            sig_ctor = _rb.graph.GraphSignature
+            sig_key = (
+                id(sig_ctor),
+                op_id,
+                seq_len,
+                hidden_size,
+                tuple(dyn_dims),
             )
+            sig = sig_cache.get(sig_key)
+            if sig is None:
+                sig = sig_ctor(
+                    op_id=op_id,
+                    shapes=[seq_len, hidden_size],
+                    dyn_dims=dyn_dims,
+                    dtypes=[torch.float16],
+                )
+                if len(sig_cache) >= 64:
+                    sig_cache.pop(next(iter(sig_cache)))
+                sig_cache[sig_key] = sig
             old_sig = getattr(st, sig_attr, None)
             # Bucketed caches intentionally retain one entry per configured
             # bucket.  The legacy G05 one-entry cache still evicts on a shape

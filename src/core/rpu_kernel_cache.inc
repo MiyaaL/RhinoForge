@@ -581,6 +581,9 @@ void KernelCache::initialize() {
                              std::make_pair("lang_qkv_zba_m448",
                                  lang_selected(rpu_source_ops::LangOp::QkvZba) &&
                                  rpu_ops::has_kernel("lang_qkv_zba_m448")),
+                             std::make_pair("lang_qkv_zba_m464",
+                                 lang_selected(rpu_source_ops::LangOp::QkvZba) &&
+                                 rpu_ops::has_kernel("lang_qkv_zba_m464")),
                              std::make_pair("lang_qkv_zba_m512",
                                  lang_selected(rpu_source_ops::LangOp::QkvZba) &&
                                  rpu_ops::has_kernel("lang_qkv_zba_m512")),
@@ -593,6 +596,9 @@ void KernelCache::initialize() {
                              std::make_pair("lang_qkv_m448",
                                  lang_selected(rpu_source_ops::LangOp::Qkv) &&
                                  rpu_ops::has_kernel("lang_qkv_m448")),
+                             std::make_pair("lang_qkv_m464",
+                                 lang_selected(rpu_source_ops::LangOp::Qkv) &&
+                                 rpu_ops::has_kernel("lang_qkv_m464")),
                              std::make_pair("lang_qkv_m512",
                                  lang_selected(rpu_source_ops::LangOp::Qkv) &&
                                  rpu_ops::has_kernel("lang_qkv_m512")),
@@ -603,9 +609,16 @@ void KernelCache::initialize() {
                              std::make_pair("lang_gateup_m448",
                                  lang_selected(rpu_source_ops::LangOp::GateUp) &&
                                  rpu_ops::has_kernel("lang_gateup_m448")),
+                             std::make_pair("lang_gateup_m464",
+                                 lang_selected(rpu_source_ops::LangOp::GateUp) &&
+                                 rpu_ops::has_kernel("lang_gateup_m464")),
                              std::make_pair("lang_gateup_m512",
                                  lang_selected(rpu_source_ops::LangOp::GateUp) &&
                                  rpu_ops::has_kernel("lang_gateup_m512")),
+                             std::make_pair("lang_all_reduce_rmsnorm",
+                                 lang_selected(rpu_source_ops::LangOp::AllReduce) &&
+                                 lang_selected(rpu_source_ops::LangOp::RmsNorm) &&
+                                 rpu_ops::has_kernel("lang_all_reduce_rmsnorm")),
                              std::make_pair("lang_down",
                                  lang_selected(rpu_source_ops::LangOp::Down)),
                              std::make_pair("patch_embedding", source.vision),

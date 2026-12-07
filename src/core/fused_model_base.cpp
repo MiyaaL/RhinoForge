@@ -14011,8 +14011,10 @@ at::Tensor FusedModelBase::run_all_layers_impl(
     // lines from an upstream embedding op that wrote via host memcpy.
     current_hidden_in_src_base() =
         ::rhino_lkn::RpuGetDevAddr(hidden_states.data_ptr());
-    rpu_ddr_flush_force_sized(
-        hidden_states.data_ptr<c10::Half>(), hidden_states.nbytes());
+    if (!static_cfg.skip_hidden_in_flush) {
+        rpu_ddr_flush_force_sized(
+            hidden_states.data_ptr<c10::Half>(), hidden_states.nbytes());
+    }
     // Keep the source tensor alive until graph execution completes.
     // The two lines above capture only hidden_states' DEVICE ADDRESS: layer 0's
     // chunk DMA reads `*hidden_in_src_base_ + offset`, and no graph node holds a
@@ -14329,7 +14331,7 @@ at::Tensor FusedModelBase::run_all_layers_impl(
     }
 
     // 14. flush output + cleanup
-    if (!pimpl_->post_output_tensor_.defined()) {
+    if (!pimpl_->post_output_tensor_.defined() && !static_cfg.skip_output_flush) {
         rpu_ddr_flush(pimpl_->output_tensor_.data_ptr<c10::Half>());
     }
     // ⚠️ Pre-existing orphan, NOT the graph's keepalive: nothing in the repo ever

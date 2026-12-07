@@ -44,7 +44,7 @@ PRECISIONS = ("fp16", "mxint8")
 PRECISION_ENV = "RPU_WALL_QWEN35_ACTION_PRECISION"
 VERIFY_ENV = "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY"
 STRICT_ENV = "RPU_WALL_QWEN35_MXINT8_STRICT"
-SUPPORTED_PROFILES = ("ces-v1010-h16",)
+SUPPORTED_PROFILES = ("ces-v1010-h16", "yicheng-v1116-h16")
 
 _LAYERS = 24
 _FULL_LAYERS = (3, 7, 11, 15, 19, 23)
@@ -173,7 +173,7 @@ def verify_device_weights(sources: list[dict[str, torch.Tensor]],
 # ── Vision tower + merger GEMMs ─────────────────────────────────────────────
 VISION_PRECISION_ENV = "RPU_WALL_QWEN35_VISION_PRECISION"
 VISION_VERIFY_ENV = "RPU_WALL_QWEN35_VISION_MXINT8_VERIFY"
-VISION_SUPPORTED_PROFILES = ("ces-v1010-h16",)
+VISION_SUPPORTED_PROFILES = ("ces-v1010-h16", "yicheng-v1116-h16")
 # Per-layer tensors of the native vision quantizer, then the four merger
 # tensors appended once after the layer loop.
 VISION_DEVICE_KEYS = ("qkv", "qkv_scale", "up", "up_scale",

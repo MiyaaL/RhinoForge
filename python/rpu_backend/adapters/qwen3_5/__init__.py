@@ -192,7 +192,7 @@ def _wall_qwen35_padded_embedding(text_model, input_ids, *, defer_to_vision=Fals
     buckets = tuple(int(value) for value in state.wall_embedding_buckets)
     v1010 = getattr(state, "wall_v1010_profile", False) is True
     maximum = 512 if v1010 else _WALL_QWEN35_MAX_PREFIX_ROWS
-    expected_buckets = tuple(range(64, maximum + 1, 64))
+    expected_buckets = (64, 128, 192, 256, 320, 384, 448, 464, 512) if v1010 else tuple(range(64, maximum + 1, 64))
     if buckets != expected_buckets:
         raise RuntimeError(
             "Wall Qwen3.5 embedding buckets drifted from the exact profile: "
@@ -403,7 +403,7 @@ class Qwen3_5Adapter:
             fixed_chunk = normalized_execution.get("prefill", {}).get(
                 "chunk_size"
             )
-            if isinstance(fixed_chunk, int) and fixed_chunk % 64:
+            if isinstance(fixed_chunk, int) and fixed_chunk % 64 and fixed_chunk != 464:
                 raise ValueError(
                     "Qwen3_5Adapter: prefill chunk_size must be a multiple of "
                     f"64, got {fixed_chunk}"
@@ -493,7 +493,7 @@ class Qwen3_5Adapter:
         requested = prefill.get("chunk_size", "auto")
         if not isinstance(requested, int):
             return
-        if requested % 64:
+        if requested % 64 and requested != 464:
             raise ValueError(
                 "Qwen3.5 prefill chunk_size must be a multiple of 64, got "
                 f"{requested}. Refusing before loading model weights."
@@ -644,7 +644,8 @@ class Qwen3_5Adapter:
             if cache_only:
                 # The readiness predicate owns this exact exception directly;
                 # do not overload the tensor keepalive field with a sentinel.
-                pass
+                if hasattr(torch.ops.rpu, "qwen3_5_set_wall_cache_only"):
+                    torch.ops.rpu.qwen3_5_set_wall_cache_only(handle, True)
             else:
                 _lm_head_w = (
                     _out_emb.weight if _out_emb is not None else embed.weight

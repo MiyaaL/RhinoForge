@@ -18,6 +18,7 @@
 //   SETUP            set_weights() (store swizzled weights)
 //   C-API (bottom)   rpu_qwen3_5_* free funcs — Python handle ↔ object bridges
 #include "rpu_qwen3_5_model.h"
+#include "wall_qwen35_neon_preprocess.h"
 #include "rpu_qwen3_5_lang_source.h"
 #include "rpu_qwen3_5_lang_packed_source.h"
 #include "rpu_qwen3_5_lang_attention_source.h"
@@ -186,15 +187,16 @@ void Qwen3_5Model::set_chunk_size_cap(int64_t cap) {
 
 void Qwen3_5Model::set_prefill_chunk_size(int64_t chunk_size) {
     TORCH_CHECK(chunk_size == 0
-                    || (chunk_size >= 64 && chunk_size % 64 == 0),
-                "Qwen3.5 text chunk size must be 0 (auto) or a positive "
-                "multiple of 64, got ", chunk_size);
+                    || (chunk_size >= 64 && (chunk_size % 64 == 0 || chunk_size == 464)),
+                "Qwen3.5 text chunk size must be 0 (auto), a positive "
+                "multiple of 64, or 464, got ", chunk_size);
     // Prefill is a bounded raw-Graph one-shot, not a retained GraphCache entry.
     // It is therefore safe for the certification harness to switch this exact
     // request between independent cache-reset legs on one loaded model.  The
     // public execution configuration remains cold/per-instance; this internal
     // setter invalidates the FMB layout before the next one-shot build.
     set_chunk_size_override(chunk_size);
+    prefill_chunk_cache_.clear();
     invalidate_model_state();
 }
 
@@ -393,11 +395,22 @@ void Qwen3_5Model::set_wall_action_residual_scale(double scale) {
 }
 
 int64_t Qwen3_5Model::resolve_prefill_chunk_size(int64_t execution_len) {
-    TORCH_CHECK(execution_len >= 64 && execution_len % 64 == 0,
-                "Qwen3.5 prefill execution length must be a positive multiple of 64, got ",
+    TORCH_CHECK(is_admitted_prefill_bucket(execution_len),
+                "Qwen3.5 prefill execution length must be a valid prefill bucket, got ",
                 execution_len);
-    return resolve_chunk_size_for_shape(
+    const uint64_t gen = SPM_ALLOC.persistent_generation();
+    if (prefill_chunk_cache_gen_ != gen) {
+        prefill_chunk_cache_.clear();
+        prefill_chunk_cache_gen_ = gen;
+    }
+    auto it = prefill_chunk_cache_.find(execution_len);
+    if (it != prefill_chunk_cache_.end()) {
+        return it->second;
+    }
+    const int64_t resolved = resolve_chunk_size_for_shape(
         execution_len, /*position=*/0, std::nullopt, /*is_causal=*/true);
+    prefill_chunk_cache_[execution_len] = resolved;
+    return resolved;
 }
 
 at::Tensor Qwen3_5Model::forward_action(
@@ -505,8 +518,18 @@ at::Tensor Qwen3_5Model::forward_action(
     adaptive_mod_ref_ = adaptive_mod;
     adaptive_mod_live_base_ =
         ::rhino_lkn::RpuGetDevAddr(adaptive_mod.data_ptr<c10::Half>());
-    rpu_ddr_flush_force_sized(
-        adaptive_mod.data_ptr<c10::Half>(), adaptive_mod.nbytes());
+    {
+        const uint32_t mod_ver = adaptive_mod.is_inference() ? 0 : adaptive_mod._version();
+        if (adaptive_mod.data_ptr() != last_flushed_mod_ptr_ ||
+            adaptive_mod.nbytes() != last_flushed_mod_bytes_ ||
+            mod_ver != last_flushed_mod_ver_) {
+            rpu_ddr_flush_force_sized(
+                adaptive_mod.data_ptr<c10::Half>(), adaptive_mod.nbytes());
+            last_flushed_mod_ptr_ = adaptive_mod.data_ptr();
+            last_flushed_mod_bytes_ = adaptive_mod.nbytes();
+            last_flushed_mod_ver_ = mod_ver;
+        }
+    }
     if (wall_action_fusion_) refresh_action_mod_fixed(adaptive_mod);
     action_step_active_ = false;
     fast_replay_active_ = fast_replay_enabled_;
@@ -707,8 +730,18 @@ at::Tensor Qwen3_5Model::forward_action_step(
     adaptive_mod_ref_ = adaptive_mod;
     adaptive_mod_live_base_ =
         ::rhino_lkn::RpuGetDevAddr(adaptive_mod.data_ptr<c10::Half>());
-    rpu_ddr_flush_force_sized(
-        adaptive_mod.data_ptr<c10::Half>(), adaptive_mod.nbytes());
+    {
+        const uint32_t mod_ver = adaptive_mod.is_inference() ? 0 : adaptive_mod._version();
+        if (adaptive_mod.data_ptr() != last_flushed_mod_ptr_ ||
+            adaptive_mod.nbytes() != last_flushed_mod_bytes_ ||
+            mod_ver != last_flushed_mod_ver_) {
+            rpu_ddr_flush_force_sized(
+                adaptive_mod.data_ptr<c10::Half>(), adaptive_mod.nbytes());
+            last_flushed_mod_ptr_ = adaptive_mod.data_ptr();
+            last_flushed_mod_bytes_ = adaptive_mod.nbytes();
+            last_flushed_mod_ver_ = mod_ver;
+        }
+    }
     if (wall_action_fusion_) refresh_action_mod_fixed(adaptive_mod);
     wall_action_rtc_prefix_ref_ = rtc_prefix;
     if (rtc_delay > 0) {
@@ -796,9 +829,9 @@ at::Tensor Qwen3_5Model::forward_impl(
     int64_t position, bool is_causal) {
     qwen35_lang_source::PrefillEnvelopeScope source_envelope(wall_v1010_profile_);
     const int64_t seq_len = hidden_states.size(1);
-    TORCH_CHECK(seq_len == 1 || seq_len % 64 == 0,
-                "Qwen3.5 text expects decode length 1 or a prefill execution "
-                "length divisible by 64; use the Python adapter for ragged prefill");
+    TORCH_CHECK(seq_len == 1 || is_admitted_prefill_bucket(seq_len),
+                "Qwen3.5 text expects decode length 1 or a valid prefill execution "
+                "length; use the Python adapter for ragged prefill");
     const auto& lang_ops = rpu_source_ops::configuration().lang_ops;
     const bool packed_source_selected =
         lang_ops.selected(rpu_source_ops::LangOp::Qkv)
@@ -898,15 +931,17 @@ at::Tensor Qwen3_5Model::forward_impl(
             ::rhino_lkn::RpuGetDevAddr(st->data_ptr<c10::Half>());
         conv_state_live_addr_[layer_idx] =
             ::rhino_lkn::RpuGetDevAddr(cv->data_ptr<c10::Half>());
-        // Cache tensors normally own dense storage, but the native cache
-        // binding does not require contiguity. Keep its complete storage
-        // coherent without flushing unrelated allocator suballocations.
-        const auto state_storage = st->storage();
-        const auto conv_storage = cv->storage();
-        rpu_ddr_flush_force_sized(
-            state_storage.data_ptr().get(), state_storage.nbytes());
-        rpu_ddr_flush_force_sized(
-            conv_storage.data_ptr().get(), conv_storage.nbytes());
+        // Initial wall cache-only prefill (position == 0) synthesizes zero
+        // GDN/conv state inside the kernels and never reads prior DDR state.
+        if (!(wall_cache_only_ && !action_mode_ && seq_len > 1
+              && position == 0 && !get_debug_export())) {
+            const auto state_storage = st->storage();
+            const auto conv_storage = cv->storage();
+            rpu_ddr_flush_force_sized(
+                state_storage.data_ptr().get(), state_storage.nbytes());
+            rpu_ddr_flush_force_sized(
+                conv_storage.data_ptr().get(), conv_storage.nbytes());
+        }
     }
 
     at::Tensor out = run_all_layers(hidden_states, k_caches, v_caches,
@@ -1004,6 +1039,7 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
             rpu_launch_spm_copy_ddr_dma_fenced(
                 input_residual, norm_input_base, chunk.len * h, NUM_CORES);
         }
+        if (!(can_fuse_lang_ar_norm(chunk.len) && ctx().input_in_spm)) {
 #ifdef RPU_HAS_SOURCE_LANG
         // Diagnostic: retain only GDN RMSNorm as source in this
         // mixed model Graph; all other RMSNorm sites use the release path.
@@ -1013,6 +1049,7 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
             input_residual, addr(0, "input_norm"),
             layer_addr(layer_idx, 0, "norm_w"), chunk.len, h, eps_,
             action_mode_);
+        }
 #ifdef RPU_HAS_SOURCE_LANG
         qwen35_lang_source::diagnostic_input_rmsnorm_allow = false;
 #endif
@@ -1041,6 +1078,9 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
     } else if (layer_is_full_[layer_idx]) {
         // full-attn's all_reduce leaves the stream in residual2 (== input_norm) directly.
         build_full_attention(layer_idx, chunk);
+        if (skip_last_layer_tail(layer_idx)) {
+            return;
+        }
     } else {
         // decode = recurrent single step (chunk.len<=1); prefill = chunked delta-rule (L>1).
         // GDN's all_reduce leaves the stream in residual2 (== input_norm), like full-attn.
@@ -1698,29 +1738,32 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         int64_t local_kv_heads = nkv / tp;
         // Q: norm + partial RoPE stay in-place because the partial kernels write
         // only the rotary span. The legacy full-RoPE path remains out-of-place.
-        if (has_mrope_) {
-            if (source_action) {
-                qwen35_action_source::qk_rmsnorm_mrope(
-                    addr(0, "q"), addr(0, "q"),
-                    layer_addr(layer_idx, 0, "q_norm_w"),
-                    rope_cos, rope_sin,
-                    static_cast<std::uint32_t>(cos_sin_start),
-                    static_cast<float>(eps_), static_cast<std::uint32_t>(action_len_));
+        // Cache-only last layer only publishes K/V caches and skips Q/SDPA/MLP.
+        if (!skip_last_layer_tail(layer_idx)) {
+            if (has_mrope_) {
+                if (source_action) {
+                    qwen35_action_source::qk_rmsnorm_mrope(
+                        addr(0, "q"), addr(0, "q"),
+                        layer_addr(layer_idx, 0, "q_norm_w"),
+                        rope_cos, rope_sin,
+                        static_cast<std::uint32_t>(cos_sin_start),
+                        static_cast<float>(eps_), static_cast<std::uint32_t>(action_len_));
+                } else {
+                    qwen35_lang_source::rmsnorm(
+                        addr(0, "q"), addr(0, "q"),
+                        layer_addr(layer_idx, 0, "q_norm_w"),
+                        seq_len * local_q_heads, hd, eps_, action_mode_);
+                    emit_partial_rope(addr(0, "q"), local_q_heads);
+                }
             } else {
                 qwen35_lang_source::rmsnorm(
-                    addr(0, "q"), addr(0, "q"),
+                    addr(0, "q"), addr(0, "output"),
                     layer_addr(layer_idx, 0, "q_norm_w"),
                     seq_len * local_q_heads, hd, eps_, action_mode_);
-                emit_partial_rope(addr(0, "q"), local_q_heads);
+                rpu_launch_rope_spm_kernel(
+                    addr(0, "output"), addr(0, "q"), cos_ptr, sin_ptr,
+                    seq_len, local_q_heads, hd, cos_sin_start);
             }
-        } else {
-            qwen35_lang_source::rmsnorm(
-                addr(0, "q"), addr(0, "output"),
-                layer_addr(layer_idx, 0, "q_norm_w"),
-                seq_len * local_q_heads, hd, eps_, action_mode_);
-            rpu_launch_rope_spm_kernel(
-                addr(0, "output"), addr(0, "q"), cos_ptr, sin_ptr,
-                seq_len, local_q_heads, hd, cos_sin_start);
         }
         // K: norm + rope (same as Q), ONLY when each core owns >=1 whole head.
         // No GQA weight replication: attn runs on tp = min(NUM_CORES, nkv) cores,
@@ -1778,6 +1821,12 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         rpu_launch_insert_kcache_spm_unified(
             k_cache, kv_insert_pos, addr_offset("k").value,
             seq_len, nkv, hd, tp);
+        if (skip_last_layer_tail(layer_idx)) {
+            rpu_launch_insert_vcache_spm_unified(
+                v_cache, kv_insert_pos, addr_offset("v").value,
+                seq_len, nkv, hd, tp);
+            return;
+        }
     }
 
     int64_t kv_seq_len = action_mode_
@@ -1881,6 +1930,11 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     if (source_action) {
         qwen35_action_source::reduce(
             addr(0, "oproj"), addr(0, "residual2"), static_cast<std::uint32_t>(action_len_));
+    } else if (can_fuse_lang_ar_norm(seq_len) && tp == NUM_CORES) {
+        qwen35_lang_source::all_reduce_rmsnorm(
+            addr(0, "residual2"), addr(0, "oproj"), addr(0, "residual1"),
+            addr(0, "residual1"), layer_addr(layer_idx, 0, "post_norm_w"),
+            seq_len, eps_, 2u * static_cast<unsigned>(layer_idx));
     } else {
         qwen35_lang_source::all_reduce(
             addr(0, "oproj"),
@@ -2058,8 +2112,9 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     //    unset. conv/halo run on Lv (→ conv_state cso = last-3 REAL tokens), and rows [Lv:L] of
     //    k/β/g are zero-filled so the pad tokens contribute NOTHING to the carried recurrent_state
     //    (exact). Pad rows' output is garbage; the adapter slices it off the padded logits. ──
-    TORCH_CHECK(L % 64 == 0, "build_gdn: prefill chunk.len (", L,
-                ") must be a multiple of 64 (route B: adapter pads the prefill sequence)");
+    TORCH_CHECK(L % 64 == 0 || (fused_prefill && is_admitted_prefill_bucket(L)),
+                "build_gdn: prefill chunk.len (", L,
+                ") must be a valid prefill bucket (64*k or fused 464)");
     int64_t Lv = L;
     if (valid_prefill_len_ > 0)
         Lv = std::max<int64_t>(0, std::min<int64_t>(L, valid_prefill_len_ - chunk.offset));
@@ -2470,10 +2525,17 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         fused_prefill ? D("gdn_c_fused_cs") : D("gdn_cs"),
         &conv_state_live_addr_[layer_idx], 0, Kc * lconv, Kc * lconv * 2, nc);
     // AllReduce the out_proj partials + h_in residual → post-mixer stream (== HF `mixer_out`).
-    qwen35_lang_source::all_reduce(
-        m_buf, addr(0, "residual1"),
-        D("residual2"), L, hidden, nc, NUM_CORES,
-        2u * static_cast<unsigned>(layer_idx), action_mode_);
+    if (!decode && can_fuse_lang_ar_norm(L) && nc == NUM_CORES) {
+        qwen35_lang_source::all_reduce_rmsnorm(
+            D("residual2"), m_buf, addr(0, "residual1"),
+            addr(0, "residual1"), layer_addr(layer_idx, 0, "post_norm_w"),
+            L, eps_, 2u * static_cast<unsigned>(layer_idx));
+    } else {
+        qwen35_lang_source::all_reduce(
+            m_buf, addr(0, "residual1"),
+            D("residual2"), L, hidden, nc, NUM_CORES,
+            2u * static_cast<unsigned>(layer_idx), action_mode_);
+    }
     return;
 }
 
@@ -2530,10 +2592,18 @@ void Qwen3_5Model::emit_lang_mlp_pipeline(
     launch_linear(
         addr(0, "gate"), down_w, addr(0, "down"),
         seq_len, h, intermediate, /*partition=*/0, NUM_CORES);
-    qwen35_lang_source::all_reduce(
-        addr(0, "down"), addr(0, "residual2"), addr(0, "residual1"),
-        seq_len, h, NUM_CORES, NUM_CORES,
-        2u * static_cast<unsigned>(layer_idx) + 1u, action_mode_);
+    if (can_fuse_lang_ar_norm(seq_len) &&
+        layer_idx + 1 < num_layers() && ctx().output_to_spm) {
+        qwen35_lang_source::all_reduce_rmsnorm(
+            addr(0, "residual1"), addr(0, "down"), addr(0, "residual2"),
+            addr(0, "input_norm"), layer_addr(layer_idx + 1, 0, "norm_w"),
+            seq_len, eps_, 2u * static_cast<unsigned>(layer_idx) + 1u);
+    } else {
+        qwen35_lang_source::all_reduce(
+            addr(0, "down"), addr(0, "residual2"), addr(0, "residual1"),
+            seq_len, h, NUM_CORES, NUM_CORES,
+            2u * static_cast<unsigned>(layer_idx) + 1u, action_mode_);
+    }
 }
 
 // Post-mixer layer tail, shared by full-attn and GDN (HF: residual add is fused into
@@ -2565,10 +2635,12 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
             rpu_launch_spm_copy_ddr_dma_fenced(
                 addr(0, "input_norm"), stage, seq_len * h, NUM_CORES);
         }
+        if (!can_fuse_lang_ar_norm(seq_len)) {
         qwen35_lang_source::rmsnorm(
             addr(0, "input_norm"), addr(0, "residual1"),
             layer_addr(layer_idx, 0, "post_norm_w"), seq_len, h, eps_,
             action_mode_);
+        }
         if (get_debug_export() && ctx().seq_len > 1
             && per_layer_post_norm_output_debug_buf_.defined()) {
             c10::Half* stage =
@@ -2636,11 +2708,19 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
                 addr(0, "gate"), lw.down_w, addr(0, "down"),
                 seq_len, h, intermediate_size(),
                 /*partition=*/0, NUM_CORES);
-            qwen35_lang_source::all_reduce(
-                addr(0, "down"), addr(0, "residual2"),
-                addr(0, "residual1"), seq_len, h,
-                NUM_CORES, NUM_CORES,
-                2u * static_cast<unsigned>(layer_idx) + 1u, action_mode_);
+            if (can_fuse_lang_ar_norm(seq_len) &&
+                !is_last_layer && ctx().output_to_spm) {
+                qwen35_lang_source::all_reduce_rmsnorm(
+                    addr(0, "residual1"), addr(0, "down"), addr(0, "residual2"),
+                    addr(0, "input_norm"), layer_addr(layer_idx + 1, 0, "norm_w"),
+                    seq_len, eps_, 2u * static_cast<unsigned>(layer_idx) + 1u);
+            } else {
+                qwen35_lang_source::all_reduce(
+                    addr(0, "down"), addr(0, "residual2"),
+                    addr(0, "residual1"), seq_len, h,
+                    NUM_CORES, NUM_CORES,
+                    2u * static_cast<unsigned>(layer_idx) + 1u, action_mode_);
+            }
         }
     } else {
         // Decode and action retain the established reference MLP path.
@@ -3167,6 +3247,14 @@ int64_t Qwen3_5Model::subclass_layout_hash() const {
     int64_t hash =
         io_hash ^ (action_prefix_mask_.defined() ? (int64_t(1) << 40) : 0);
     if (wall_v1010_profile_) hash = detail::layout_mix(hash, 0x43455310);
+    if (wall_cache_only_ && !action_mode_) {
+        hash = detail::layout_mix(hash, 0x57434f01);
+        hash = detail::layout_mix(hash, get_debug_export());
+    }
+    if (!action_mode_ && !get_debug_export() &&
+        qwen35_lang_source::all_reduce_rmsnorm_env_enabled()) {
+        hash = detail::layout_mix(hash, 0x41524e4d);
+    }
     if (wall_action_rtc_enabled_) hash = detail::layout_mix(hash, 0x52544301);
     // The fused Action programs use a packed q/k/v/gate plane block, packed
     // QK norm weights and an X scratch buffer.
@@ -3212,6 +3300,10 @@ ModelStaticConfig Qwen3_5Model::static_config() {
 #endif
     cfg.fast_replay_skip_layer_loop =
         fast_replay_active_ && !source_conv_requires_rebind;
+    if (wall_cache_only_ && !action_mode_ && !get_debug_export()) {
+        cfg.skip_hidden_in_flush = true;
+        cfg.skip_output_flush = true;
+    }
     if (action_step_active_) {
         cfg.pre_layers_fn = reinterpret_cast<void (FusedModelBase::*)()>(
             &Qwen3_5Model::emit_action_input_projection);
@@ -3246,7 +3338,7 @@ bool Qwen3_5Model::subclass_chunk_size_valid(int64_t cs, int64_t seq_len,
     // Decode uses the recurrent single-token path and does not have the 64-row
     // chunk constraint. Prefill consists of C=64 GDN sub-chunks.
     if (seq_len <= 1 || !has_gdn_) return true;
-    if (cs % 64 != 0) return false;
+    if (cs % 64 != 0 && !(wall_v1010_profile_ && cs == 464 && qwen35_lang_source::fusion_enabled(false))) return false;
 
     // Enforce the certified envelope per candidate. Unlike CausalDecoderModel this
     // class already closed the explicit-override route below (the cap check was
@@ -3277,9 +3369,18 @@ int64_t Qwen3_5Model::subclass_chunk_size_cap(int64_t seq_len,
 void Qwen3_5Model::set_wall_action_prefix_bucket(int64_t prefix_len, int64_t bucket_len) {
     TORCH_CHECK(wall_action_mode_ && action_input_w_.defined() && (action_len_ == 16 || action_len_ == 32),
                 "Wall Action bucketing requires the installed FP16 I/O profile");
+    const bool m464_bucket = wall_v1010_profile_ &&
+        prefix_len > 448 && prefix_len <= 464 && bucket_len == 464;
     TORCH_CHECK(prefix_len >= 1 && prefix_len <= wall_max_prefix_rows()
-                && bucket_len == ((prefix_len + 63) / 64) * 64,
-                "Wall Action requires a prefix within its cold cap and its 64-row bucket");
+                && (bucket_len == ((prefix_len + 63) / 64) * 64 || m464_bucket),
+                "Wall Action requires a prefix within its cold cap and its admitted bucket");
+    if (action_prefix_mask_.defined() &&
+        last_action_mask_prefix_ == prefix_len &&
+        last_action_mask_bucket_ == bucket_len &&
+        last_action_mask_delay_ == 0) {
+        wall_action_rtc_delay_ = 0;
+        return;
+    }
     // [real prefix | masked gap | action]. RoPE stays logical, independently
     // refreshed by set_prefill_rope; this changes only physical KV placement.
     auto host_mask = at::zeros({action_len_, bucket_len + action_len_},
@@ -3291,6 +3392,9 @@ void Qwen3_5Model::set_wall_action_prefix_bucket(int64_t prefix_len, int64_t buc
         host_mask, false, action_len_, bucket_len + action_len_,
         sdpa_stable_mask_cache()).ddr_tensor;
     wall_action_rtc_delay_ = 0;
+    last_action_mask_prefix_ = prefix_len;
+    last_action_mask_bucket_ = bucket_len;
+    last_action_mask_delay_ = 0;
     // Subsequent setters refresh a stable slot without invalidating allocation
     // or any cached Graph, including when returning to an older bucket.
     if (first) invalidate_model_state();
@@ -3321,6 +3425,28 @@ void Qwen3_5Model::set_wall_v1010() {
     invalidate_model_state();
 }
 
+bool Qwen3_5Model::skip_last_layer_tail(int layer_idx) const {
+    return wall_cache_only_ && !action_mode_ && !get_debug_export()
+        && layer_idx == num_layers() - 1
+        && layer_idx >= 0
+        && static_cast<size_t>(layer_idx) < layer_is_full_.size()
+        && layer_is_full_[layer_idx];
+}
+
+bool Qwen3_5Model::can_fuse_lang_ar_norm(int64_t seq_len) const {
+    return !action_mode_ && !get_debug_export() &&
+           qwen35_lang_source::all_reduce_rmsnorm_selected(
+               seq_len, hidden_size(), eps_, action_mode_);
+}
+
+void Qwen3_5Model::set_wall_cache_only(bool enabled) {
+    TORCH_CHECK(!action_mode_,
+                "Wall cache-only pruning applies only to the base language prefill model");
+    if (wall_cache_only_ == enabled) return;
+    wall_cache_only_ = enabled;
+    invalidate_model_state();
+}
+
 void Qwen3_5Model::enable_wall_action_rtc() {
     TORCH_CHECK(wall_action_mode_ && action_input_w_.defined()
                 && (action_len_ == 16 || action_len_ == 32) && action_dim_pad_ == 64,
@@ -3348,8 +3474,24 @@ void Qwen3_5Model::set_wall_action_rtc_context(
     int64_t prefix_len, int64_t bucket_len, int64_t delay) {
     TORCH_CHECK(wall_action_rtc_enabled_ && delay >= 0 && delay <= 8,
                 "Wall RTC requires cold admission and training delay in [0,8]");
-    set_wall_action_prefix_bucket(prefix_len, bucket_len);
-    if (delay == 0) return;
+    if (delay == 0) {
+        set_wall_action_prefix_bucket(prefix_len, bucket_len);
+        return;
+    }
+    TORCH_CHECK(wall_action_mode_ && action_input_w_.defined() && (action_len_ == 16 || action_len_ == 32),
+                "Wall Action bucketing requires the installed FP16 I/O profile");
+    const bool m464_bucket = wall_v1010_profile_ &&
+        prefix_len > 448 && prefix_len <= 464 && bucket_len == 464;
+    TORCH_CHECK(prefix_len >= 1 && prefix_len <= wall_max_prefix_rows()
+                && (bucket_len == ((prefix_len + 63) / 64) * 64 || m464_bucket),
+                "Wall Action requires a prefix within its cold cap and its admitted bucket");
+    if (action_prefix_mask_.defined() &&
+        last_action_mask_prefix_ == prefix_len &&
+        last_action_mask_bucket_ == bucket_len &&
+        last_action_mask_delay_ == delay) {
+        wall_action_rtc_delay_ = delay;
+        return;
+    }
     auto host_mask = at::zeros({action_len_, bucket_len + action_len_},
                               at::TensorOptions().dtype(at::kHalf).device(at::kCPU));
     host_mask.narrow(1, prefix_len, bucket_len - prefix_len)
@@ -3359,10 +3501,15 @@ void Qwen3_5Model::set_wall_action_rtc_context(
     host_mask.narrow(0, 0, delay)
         .narrow(1, bucket_len + delay, action_len_ - delay)
         .fill_(-std::numeric_limits<float>::infinity());
+    const bool first = !action_prefix_mask_.defined();
     action_prefix_mask_ = sdpa_prepare_mask(
         host_mask, false, action_len_, bucket_len + action_len_,
         sdpa_stable_mask_cache()).ddr_tensor;
     wall_action_rtc_delay_ = delay;
+    last_action_mask_prefix_ = prefix_len;
+    last_action_mask_bucket_ = bucket_len;
+    last_action_mask_delay_ = delay;
+    if (first) invalidate_model_state();
 }
 
 // Per-forward prefill M-RoPE tables. Generic Qwen3.5 uses a fresh oneshot graph;
@@ -3400,7 +3547,7 @@ void Qwen3_5Model::set_prefill_rope(const at::Tensor& cos, const at::Tensor& sin
         qwen35_lang_attention_source::selected(
             rpu_source_ops::LangOp::Rope, action_mode_) &&
         cos.size(0) >= 64 && cos.size(0) <= wall_max_prefix_rows() &&
-        cos.size(0) % 64 == 0 && cos.size(1) == 32) {
+        is_admitted_prefill_bucket(cos.size(0)) && cos.size(1) == 32) {
         const int64_t kMaxRows = wall_max_prefix_rows();
         constexpr int64_t kTableCols = 32;
         if (!prefill_cos_.defined() || prefill_cos_.dim() != 2 ||
@@ -3413,26 +3560,61 @@ void Qwen3_5Model::set_prefill_rope(const at::Tensor& cos, const at::Tensor& sin
                 at::zeros({kMaxRows, kTableCols}, sin.options()),
                 "set_prefill_rope: stable source sin");
         }
+        const uint32_t cver = cos.is_inference() ? 0 : cos._version();
+        const uint32_t sver = sin.is_inference() ? 0 : sin._version();
+        if (cos.data_ptr() == last_rope_cos_ptr_ &&
+            sin.data_ptr() == last_rope_sin_ptr_ &&
+            cos.size(0) == last_rope_rows_ &&
+            cver == last_rope_cos_ver_ &&
+            sver == last_rope_sin_ver_) {
+            return;
+        }
         refresh(prefill_cos_.narrow(0, 0, cos.size(0)), cos);
         refresh(prefill_sin_.narrow(0, 0, sin.size(0)), sin);
+        last_rope_cos_ptr_ = cos.data_ptr();
+        last_rope_sin_ptr_ = sin.data_ptr();
+        last_rope_rows_ = cos.size(0);
+        last_rope_cos_ver_ = cver;
+        last_rope_sin_ver_ = sver;
         return;
     }
     if (prefill_cos_.defined() && prefill_cos_.sizes() == cos.sizes()) {
         // Retain the DDR addresses baked into an existing action GraphCache
         // entry. Text prefill also benefits from reusing the aligned backing.
+        const uint32_t cver = cos.is_inference() ? 0 : cos._version();
+        const uint32_t sver = sin.is_inference() ? 0 : sin._version();
+        if (cos.data_ptr() == last_rope_cos_ptr_ &&
+            sin.data_ptr() == last_rope_sin_ptr_ &&
+            cos.size(0) == last_rope_rows_ &&
+            cver == last_rope_cos_ver_ &&
+            sver == last_rope_sin_ver_) {
+            return;
+        }
         refresh(prefill_cos_, cos);
         refresh(prefill_sin_, sin);
+        last_rope_cos_ptr_ = cos.data_ptr();
+        last_rope_sin_ptr_ = sin.data_ptr();
+        last_rope_rows_ = cos.size(0);
+        last_rope_cos_ver_ = cver;
+        last_rope_sin_ver_ = sver;
         return;
     }
-    prefill_cos_ = keep_256b_aligned_rpu_copy(cos, "set_prefill_rope: cos");
-    prefill_sin_ = keep_256b_aligned_rpu_copy(sin, "set_prefill_rope: sin");
+    // Always own a private backing copy so later in-place refresh() calls
+    // never overwrite a caller's cached RoPE table (e.g. action_rope_tables).
+    prefill_cos_ = keep_256b_aligned_rpu_copy(cos.clone(), "set_prefill_rope: cos");
+    prefill_sin_ = keep_256b_aligned_rpu_copy(sin.clone(), "set_prefill_rope: sin");
+    last_rope_cos_ptr_ = cos.data_ptr();
+    last_rope_sin_ptr_ = sin.data_ptr();
+    last_rope_rows_ = cos.size(0);
+    last_rope_cos_ver_ = cos.is_inference() ? 0 : cos._version();
+    last_rope_sin_ver_ = sin.is_inference() ? 0 : sin._version();
 }
 
 // ═══════════════════════════ SETUP (weights) ═══════════════════════════════
 
 void Qwen3_5Model::require_source_lang_prefill_profile(
     const char* operation, int64_t rows, bool require_gdn) const {
-    TORCH_CHECK(!action_mode_ && rows >= 64 && rows <= wall_max_prefix_rows() && rows % 64 == 0,
+    TORCH_CHECK(!action_mode_ && rows >= 64 && rows <= wall_max_prefix_rows() && is_admitted_prefill_bucket(rows),
                 operation,
                 " base prefill physical bucket exceeds its cold profile cap");
     TORCH_CHECK(num_layers() == 24 && hidden_size() == 2048
@@ -4209,4 +4391,230 @@ at::Tensor rpu_qwen3_5_wall_action_rtc_loop(
         adaptive_mod, kc, vc, prefix_lens, num_steps, padding_velocity,
         rtc_prefix, rtc_delay);
     return action_out;
+}
+
+void rpu_qwen3_5_set_wall_cache_only(int64_t handle, bool enabled) {
+    Qwen3_5Registry::get(handle, "rpu_qwen3_5_set_wall_cache_only")
+        ->set_wall_cache_only(enabled);
+}
+
+void rpu_wall_qwen35_pack_chw_fp16(
+    const at::Tensor& chw, const at::Tensor& out, int64_t row_start, int64_t row_end) {
+    TORCH_CHECK(chw.device().is_cpu() && chw.scalar_type() == at::kByte
+                && chw.is_contiguous() && chw.dim() == 3 && chw.size(0) == 3,
+                "wall_qwen35_pack_chw_fp16 requires contiguous CPU uint8 [3, H, W]");
+    const int64_t H = chw.size(1);
+    const int64_t W = chw.size(2);
+    TORCH_CHECK(H > 0 && W > 0 && (H % 32) == 0 && (W % 32) == 0,
+                "wall_qwen35_pack_chw_fp16 requires H and W divisible by 32");
+    TORCH_CHECK(row_start >= 0 && row_end >= row_start && row_end <= H
+                && (row_start % 32) == 0 && (row_end % 32) == 0,
+                "wall_qwen35_pack_chw_fp16 requires 32-row aligned [row_start, row_end]");
+    const int64_t total_patches = (H / 16) * (W / 16);
+    TORCH_CHECK(out.device().is_cpu() && out.scalar_type() == at::kHalf
+                && out.is_contiguous() && out.dim() == 2
+                && out.size(0) == total_patches && out.size(1) == 1536,
+                "wall_qwen35_pack_chw_fp16 requires contiguous CPU float16 [patches, 1536]");
+
+    static const std::array<uint16_t, 256> kLut = []() {
+        std::array<uint16_t, 256> lut{};
+        for (int i = 0; i < 256; ++i) {
+            const float f = (static_cast<float>(i) - 127.5f) / 127.5f;
+            lut[static_cast<size_t>(i)] = c10::Half(f).x;
+        }
+        return lut;
+    }();
+
+    const uint8_t* __restrict__ src_base = chw.data_ptr<uint8_t>();
+    uint16_t* __restrict__ dst_base = reinterpret_cast<uint16_t*>(out.data_ptr<c10::Half>());
+    const int64_t merge_cols = W / 32;
+    const int64_t mr0 = row_start / 32;
+    const int64_t mr1 = row_end / 32;
+    const int64_t plane_stride = H * W;
+
+    for (int64_t mr = mr0; mr < mr1; ++mr) {
+        for (int64_t mc = 0; mc < merge_cols; ++mc) {
+            const int64_t block_patch0 = 4 * (mr * merge_cols + mc);
+            for (int64_t a = 0; a < 2; ++a) {
+                const int64_t y0 = mr * 32 + a * 16;
+                for (int64_t b = 0; b < 2; ++b) {
+                    const int64_t x0 = mc * 32 + b * 16;
+                    uint16_t* __restrict__ patch_dst =
+                        dst_base + (block_patch0 + a * 2 + b) * 1536;
+                    for (int64_t c = 0; c < 3; ++c) {
+                        uint16_t* __restrict__ d0 = patch_dst + c * 512;
+                        uint16_t* __restrict__ d1 = d0 + 256;
+                        const uint8_t* __restrict__ plane = src_base + c * plane_stride;
+                        for (int64_t py = 0; py < 16; ++py) {
+                            const uint8_t* __restrict__ srow = plane + (y0 + py) * W + x0;
+                            uint16_t* __restrict__ drow = d0 + py * 16;
+                            for (int64_t px = 0; px < 16; ++px) {
+                                drow[px] = kLut[srow[px]];
+                            }
+                        }
+                        std::memcpy(d1, d0, 256 * sizeof(uint16_t));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void rpu_wall_qwen35_hwc_bands_to_chw(
+    at::TensorList bands, const at::Tensor& out_chw) {
+    TORCH_CHECK(out_chw.device().is_cpu() && out_chw.scalar_type() == at::kByte
+                && out_chw.is_contiguous() && out_chw.dim() == 3 && out_chw.size(0) == 3,
+                "wall_qwen35_hwc_bands_to_chw requires contiguous CPU uint8 [3, H, W]");
+    const int64_t H = out_chw.size(1);
+    const int64_t W = out_chw.size(2);
+    uint8_t* __restrict__ dst0 = out_chw.data_ptr<uint8_t>();
+    uint8_t* __restrict__ dst1 = dst0 + H * W;
+    uint8_t* __restrict__ dst2 = dst1 + H * W;
+    int64_t y_off = 0;
+    for (const at::Tensor& band : bands) {
+        TORCH_CHECK(band.device().is_cpu() && band.scalar_type() == at::kByte
+                    && band.is_contiguous() && band.dim() == 3
+                    && band.size(1) == W && band.size(2) == 3,
+                    "wall_qwen35_hwc_bands_to_chw band must be contiguous CPU uint8 [bh, W, 3]");
+        const int64_t bh = band.size(0);
+        TORCH_CHECK(y_off + bh <= H, "bands exceed out_chw height");
+        const uint8_t* __restrict__ src = band.data_ptr<uint8_t>();
+        const int64_t n = bh * W;
+        const int64_t base = y_off * W;
+        uint8_t* __restrict__ p0 = dst0 + base;
+        uint8_t* __restrict__ p1 = dst1 + base;
+        uint8_t* __restrict__ p2 = dst2 + base;
+        for (int64_t i = 0; i < n; ++i) {
+            p0[i] = src[3 * i + 0];
+            p1[i] = src[3 * i + 1];
+            p2[i] = src[3 * i + 2];
+        }
+        y_off += bh;
+    }
+    TORCH_CHECK(y_off == H, "bands total height != out_chw height");
+}
+
+void rpu_wall_qwen35_resize_pack_fp16(
+    at::TensorList src_hwc_list,
+    at::IntArrayRef mid_hw,
+    at::IntArrayRef dst_hw,
+    const at::Tensor& out_packed,
+    int64_t num_threads,
+    int64_t stage2_mode) {
+    const int64_t n = static_cast<int64_t>(src_hwc_list.size());
+    TORCH_CHECK(n > 0, "wall_qwen35_resize_pack_fp16 requires at least one camera");
+    TORCH_CHECK(static_cast<int64_t>(mid_hw.size()) == 2 * n &&
+                static_cast<int64_t>(dst_hw.size()) == 2 * n,
+                "wall_qwen35_resize_pack_fp16 mid_hw/dst_hw length must be 2 * num_cameras");
+    TORCH_CHECK(out_packed.device().is_cpu() && out_packed.is_contiguous() &&
+                out_packed.dim() == 2 && out_packed.size(1) == 1536 &&
+                (out_packed.scalar_type() == at::kHalf || out_packed.scalar_type() == at::kFloat),
+                "wall_qwen35_resize_pack_fp16 out_packed must be contiguous CPU fp16/fp32 [patches, 1536]");
+    const bool is_fp16 = (out_packed.scalar_type() == at::kHalf);
+    uint16_t* out_f16 = is_fp16 ? reinterpret_cast<uint16_t*>(out_packed.data_ptr<c10::Half>()) : nullptr;
+    float* out_f32 = is_fp16 ? nullptr : out_packed.data_ptr<float>();
+    const auto s2_mode = (stage2_mode == 0)
+        ? wall_qwen35_neon::BicubicQuantMode::PillowInt32
+        : wall_qwen35_neon::BicubicQuantMode::TorchInt16;
+
+    std::vector<wall_qwen35_neon::CameraSpec> specs(static_cast<size_t>(n));
+    int64_t patch_offset = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const at::Tensor& src = src_hwc_list[static_cast<size_t>(i)];
+        TORCH_CHECK(src.device().is_cpu() && src.scalar_type() == at::kByte &&
+                    src.is_contiguous() && src.dim() == 3 &&
+                    (src.size(2) == 3 || src.size(2) == 4),
+                    "wall_qwen35_resize_pack_fp16 src must be contiguous CPU uint8 [H, W, 3|4]");
+        const int64_t dst_h = dst_hw[static_cast<size_t>(2 * i + 0)];
+        const int64_t dst_w = dst_hw[static_cast<size_t>(2 * i + 1)];
+        TORCH_CHECK(dst_h > 0 && dst_w > 0 && (dst_h % 32) == 0 && (dst_w % 32) == 0,
+                    "wall_qwen35_resize_pack_fp16 dst_h/dst_w must be positive multiples of 32");
+        const int64_t patches = (dst_h / 16) * (dst_w / 16);
+        TORCH_CHECK(patch_offset + patches <= out_packed.size(0),
+                    "wall_qwen35_resize_pack_fp16 out_packed too small");
+        auto& c = specs[static_cast<size_t>(i)];
+        c.src_rgb = src.data_ptr<uint8_t>();
+        c.src_h = static_cast<int>(src.size(0));
+        c.src_w = static_cast<int>(src.size(1));
+        c.src_pixel_stride = static_cast<int>(src.size(2));
+        c.src_row_stride = c.src_w * c.src_pixel_stride;
+        c.mid_h = static_cast<int>(mid_hw[static_cast<size_t>(2 * i + 0)]);
+        c.mid_w = static_cast<int>(mid_hw[static_cast<size_t>(2 * i + 1)]);
+        c.dst_h = static_cast<int>(dst_h);
+        c.dst_w = static_cast<int>(dst_w);
+        c.dst_fp16 = out_f16 ? (out_f16 + patch_offset * 1536) : nullptr;
+        c.dst_fp32 = out_f32 ? (out_f32 + patch_offset * 1536) : nullptr;
+        c.stage1_mode = wall_qwen35_neon::BicubicQuantMode::PillowInt32;
+        c.stage2_mode = s2_mode;
+        patch_offset += patches;
+    }
+    TORCH_CHECK(patch_offset == out_packed.size(0),
+                "wall_qwen35_resize_pack_fp16 out_packed patch count mismatch");
+    wall_qwen35_neon::resize_two_stage_pack_fp16_batch(
+        specs.data(), static_cast<int>(n), static_cast<int>(num_threads));
+}
+
+void rpu_wall_qwen35_resize_pack_rowptrs_fp16(
+    at::IntArrayRef row_ptr_tables,
+    at::IntArrayRef src_hw,
+    at::IntArrayRef pixel_strides,
+    at::IntArrayRef mid_hw,
+    at::IntArrayRef dst_hw,
+    const at::Tensor& out_packed,
+    int64_t num_threads,
+    int64_t stage2_mode) {
+    const int64_t n = static_cast<int64_t>(row_ptr_tables.size());
+    TORCH_CHECK(n > 0, "wall_qwen35_resize_pack_rowptrs_fp16 requires at least one camera");
+    TORCH_CHECK(static_cast<int64_t>(src_hw.size()) == 2 * n &&
+                static_cast<int64_t>(pixel_strides.size()) == n &&
+                static_cast<int64_t>(mid_hw.size()) == 2 * n &&
+                static_cast<int64_t>(dst_hw.size()) == 2 * n,
+                "wall_qwen35_resize_pack_rowptrs_fp16 array size mismatch");
+    TORCH_CHECK(out_packed.device().is_cpu() && out_packed.is_contiguous() &&
+                out_packed.dim() == 2 && out_packed.size(1) == 1536 &&
+                (out_packed.scalar_type() == at::kHalf || out_packed.scalar_type() == at::kFloat),
+                "wall_qwen35_resize_pack_rowptrs_fp16 out_packed must be contiguous CPU fp16/fp32 [patches, 1536]");
+    const bool is_fp16 = (out_packed.scalar_type() == at::kHalf);
+    uint16_t* out_f16 = is_fp16 ? reinterpret_cast<uint16_t*>(out_packed.data_ptr<c10::Half>()) : nullptr;
+    float* out_f32 = is_fp16 ? nullptr : out_packed.data_ptr<float>();
+    const auto s2_mode = (stage2_mode == 0)
+        ? wall_qwen35_neon::BicubicQuantMode::PillowInt32
+        : wall_qwen35_neon::BicubicQuantMode::TorchInt16;
+
+    std::vector<wall_qwen35_neon::CameraSpec> specs(static_cast<size_t>(n));
+    int64_t patch_offset = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const uintptr_t tbl = static_cast<uintptr_t>(row_ptr_tables[static_cast<size_t>(i)]);
+        TORCH_CHECK(tbl != 0, "wall_qwen35_resize_pack_rowptrs_fp16 null row_ptr table");
+        const int64_t dst_h = dst_hw[static_cast<size_t>(2 * i + 0)];
+        const int64_t dst_w = dst_hw[static_cast<size_t>(2 * i + 1)];
+        TORCH_CHECK(dst_h > 0 && dst_w > 0 && (dst_h % 32) == 0 && (dst_w % 32) == 0,
+                    "wall_qwen35_resize_pack_rowptrs_fp16 dst_h/dst_w must be positive multiples of 32");
+        const int64_t patches = (dst_h / 16) * (dst_w / 16);
+        TORCH_CHECK(patch_offset + patches <= out_packed.size(0),
+                    "wall_qwen35_resize_pack_rowptrs_fp16 out_packed too small");
+        auto& c = specs[static_cast<size_t>(i)];
+        c.src_row_ptrs = reinterpret_cast<const uint8_t* const*>(tbl);
+        c.src_h = static_cast<int>(src_hw[static_cast<size_t>(2 * i + 0)]);
+        c.src_w = static_cast<int>(src_hw[static_cast<size_t>(2 * i + 1)]);
+        c.src_pixel_stride = static_cast<int>(pixel_strides[static_cast<size_t>(i)]);
+        c.src_row_stride = c.src_w * c.src_pixel_stride;
+        c.mid_h = static_cast<int>(mid_hw[static_cast<size_t>(2 * i + 0)]);
+        c.mid_w = static_cast<int>(mid_hw[static_cast<size_t>(2 * i + 1)]);
+        c.dst_h = static_cast<int>(dst_h);
+        c.dst_w = static_cast<int>(dst_w);
+        c.dst_fp16 = out_f16 ? (out_f16 + patch_offset * 1536) : nullptr;
+        c.dst_fp32 = out_f32 ? (out_f32 + patch_offset * 1536) : nullptr;
+        c.stage1_mode = wall_qwen35_neon::BicubicQuantMode::PillowInt32;
+        c.stage2_mode = s2_mode;
+        patch_offset += patches;
+    }
+    TORCH_CHECK(patch_offset == out_packed.size(0),
+                "wall_qwen35_resize_pack_rowptrs_fp16 out_packed patch count mismatch");
+    wall_qwen35_neon::resize_two_stage_pack_fp16_batch(
+        specs.data(), static_cast<int>(n), static_cast<int>(num_threads));
+}
+
+void rpu_wall_qwen35_neon_warmup(int64_t num_threads) {
+    wall_qwen35_neon::warmup_default_tables(static_cast<int>(num_threads));
 }

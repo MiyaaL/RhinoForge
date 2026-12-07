@@ -115,6 +115,7 @@ public:
     void set_wall_action_prefix_bucket(int64_t prefix_len, int64_t bucket_len);
     // Exact CES caller opts in cold; old Wall handles keep their 384-row cap.
     void set_wall_v1010();
+    void set_wall_cache_only(bool enabled);
     void enable_wall_action_rtc();
     void set_wall_action_rtc_context(
         int64_t prefix_len, int64_t bucket_len, int64_t delay);
@@ -316,6 +317,12 @@ private:
     bool                       action_mode_ = false;
     bool                       wall_action_mode_ = false;
     bool                       wall_v1010_profile_ = false;
+    bool                       wall_cache_only_ = false;
+    bool skip_last_layer_tail(int layer_idx) const;
+    bool is_admitted_prefill_bucket(int64_t len) const {
+        return len >= 64 && (len % 64 == 0 || (wall_v1010_profile_ && len == 464));
+    }
+    bool can_fuse_lang_ar_norm(int64_t seq_len) const;
     int64_t wall_max_prefix_rows() const { return wall_v1010_profile_ ? 512 : 384; }
     // Wall Action fused programs selected (process-cold, fixed at mode enable).
     bool                       wall_action_fusion_ = false;
@@ -348,6 +355,19 @@ private:
     bool                       source_lang_weights_set_ = false;
     at::Tensor                 adaptive_mod_ref_;
     uint64_t                   adaptive_mod_live_base_ = 0;
+    const void*                last_flushed_mod_ptr_ = nullptr;
+    int64_t                    last_flushed_mod_bytes_ = 0;
+    uint32_t                   last_flushed_mod_ver_ = 0;
+    int64_t                    last_action_mask_prefix_ = -1;
+    int64_t                    last_action_mask_bucket_ = -1;
+    int64_t                    last_action_mask_delay_ = -1;
+    const void*                last_rope_cos_ptr_ = nullptr;
+    const void*                last_rope_sin_ptr_ = nullptr;
+    int64_t                    last_rope_rows_ = -1;
+    uint32_t                   last_rope_cos_ver_ = 0;
+    uint32_t                   last_rope_sin_ver_ = 0;
+    uint64_t                   prefill_chunk_cache_gen_ = UINT64_MAX;
+    std::unordered_map<int64_t, int64_t> prefill_chunk_cache_;
     int64_t                    adaptive_mod_row_ = 0;
     std::vector<int64_t>       action_prefix_lens_;
     at::Tensor                 action_prefix_mask_;

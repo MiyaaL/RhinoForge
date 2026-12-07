@@ -34,7 +34,8 @@ inline bool selected(rpu_source_ops::LangOp op, bool action_mode) {
 }
 
 inline bool physical_prefill_bucket(int64_t rows, int64_t maximum_rows = 384) {
-    return rows >= 64 && rows <= maximum_rows && rows % 64 == 0;
+    return rows >= 64 && rows <= maximum_rows &&
+           (rows % 64 == 0 || (maximum_rows >= 512 && rows == 464));
 }
 
 inline bool rope_exact_profile(

@@ -816,10 +816,10 @@ def _install_qwen3_5_vision_for_rpu_impl(
         raise ValueError("CES v1010 Vision mode must be a cold boolean setting")
     if v1010:
         from rpu_backend.adapters.wall_qwen35.checkpoint import _admit_manifest
-        from rpu_backend.adapters.wall_qwen35.profile import CES_V1010_PROFILE, require_ces_v1010_runtime
+        from rpu_backend.adapters.wall_qwen35.profile import require_ces_v1010_runtime
 
         manifest = getattr(vision_model, "_wall_qwen35_checkpoint_manifest", None)
-        if manifest is None or _admit_manifest(manifest.root, manifest).profile != CES_V1010_PROFILE:
+        if manifest is None or not _admit_manifest(manifest.root, manifest).profile.uses_v1010_envelope:
             raise ValueError("CES v1010 Vision requires the exact checkpoint admission capability")
         require_ces_v1010_runtime()
         if not packed_spatial:

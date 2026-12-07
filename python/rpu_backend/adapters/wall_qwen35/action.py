@@ -34,6 +34,7 @@ from numbers import Integral
 from pathlib import Path
 from typing import Mapping
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -68,6 +69,23 @@ _MODULATION_ROWS = 2 * ACTION_NUM_LAYERS + 1
 _MODULATION_WIDTH = 3 * ACTION_HIDDEN_SIZE
 _ACTION_INSTALL_LOCK = threading.Lock()
 _ACTION_PACKED_DIM = 64
+_ACTION_ROPE_CACHE_LIMIT = 64
+_FAST_MASK_DTYPES = frozenset({
+    torch.float32,
+    torch.float16,
+    torch.float64,
+    torch.int64,
+    torch.int32,
+    torch.int16,
+    torch.int8,
+    torch.uint8,
+    torch.bool,
+})
+_WALL_DOF_MASK_PACK_CACHE: dict[
+    tuple[tuple[int, ...], torch.dtype, bytes],
+    tuple[np.ndarray, np.ndarray, torch.Tensor, bytes],
+] = {}
+_WALL_FP16_TIMES_CACHE: dict[int, tuple[torch.Tensor, float]] = {}
 _NORMALIZER_RE = re.compile(
     r"^model\.action_processor\.normalizer_(action|propri)\."
     r"(min|delta)\.(.+)$"
@@ -483,7 +501,7 @@ def load_wall_qwen35_action_module(
     """
 
     admitted = _admit_manifest(checkpoint, manifest)
-    if admitted.profile == CES_V1010_PROFILE:
+    if admitted.profile.uses_v1010_envelope:
         require_ces_v1010_runtime()
     try:
         from safetensors import safe_open
@@ -540,14 +558,30 @@ def load_wall_qwen35_action_module(
                     )
                 )
 
-            gate_up = _cpu_tensor(
-                handle,
-                f"{stem}.mlp_action_expert.gate_up_proj.weight",
-                dtype=torch.float16,
-            )
-            gate, up = gate_up.chunk(2, dim=0)
-            _set_weight(layer.mlp.gate_proj, gate.contiguous())
-            _set_weight(layer.mlp.up_proj, up.contiguous())
+            up_scale = admitted.profile.fp16_action_up_scale
+            if up_scale != 1:
+                gate_up_f32 = _cpu_tensor(
+                    handle,
+                    f"{stem}.mlp_action_expert.gate_up_proj.weight",
+                    dtype=torch.float32,
+                )
+                gate_f32, up_f32 = gate_up_f32.chunk(2, dim=0)
+                _set_weight(
+                    layer.mlp.gate_proj, gate_f32.to(torch.float16).contiguous()
+                )
+                _set_weight(
+                    layer.mlp.up_proj,
+                    (up_f32 / up_scale).to(torch.float16).contiguous(),
+                )
+            else:
+                gate_up = _cpu_tensor(
+                    handle,
+                    f"{stem}.mlp_action_expert.gate_up_proj.weight",
+                    dtype=torch.float16,
+                )
+                gate, up = gate_up.chunk(2, dim=0)
+                _set_weight(layer.mlp.gate_proj, gate.contiguous())
+                _set_weight(layer.mlp.up_proj, up.contiguous())
             # Power-of-two layout scale; the MLP residual gate restores it.
             down_scale = admitted.profile.fp16_action_down_scale
             _set_weight(
@@ -855,7 +889,7 @@ def patch_wall_qwen35_action_for_rpu(
             torch.ops.rpu.qwen3_5_set_wall_action_residual_scale(
                 handle, expert.profile.fp16_residual_scale,
             )
-        if expert.profile.name == "ces-v1010-h16":
+        if expert.profile.uses_v1010_envelope:
             torch.ops.rpu.qwen3_5_set_wall_v1010(handle)
         if rtc_enabled:
             torch.ops.rpu.qwen3_5_enable_wall_action_rtc(handle)
@@ -879,10 +913,17 @@ def patch_wall_qwen35_action_for_rpu(
                 state.action_cache.v_caches[index] = empty_cache
         state.action_k_caches = state.action_cache.k_caches
         state.action_v_caches = state.action_cache.v_caches
+        state.action_shared_prefix_kv = False
         state.action_prefix_lens = [0] * ACTION_NUM_LAYERS
         state.action_prefix_len = None
         state.action_prefix_bucket = None
         state.action_rope_cache = None
+        state.action_rope_tables = {}
+        state.action_mask_key = None
+        state.action_sig_cache = {}
+        state.action_prefix_plan_cache = None
+        state.action_keep_rpu_cache = None
+        state.action_nan_sentinel = None
         state.action_modulation_cache = {}
         state.action_loop_modulation = None
         state.action_rtc_loop_modulation = None
@@ -1066,9 +1107,15 @@ def _adaptive_modulation_cpu(
         for index, projection in enumerate(expert._wall_ada_rows):
             raw = F.linear(cond, projection.weight, projection.bias)
             scale, shift, gate = raw.chunk(3, dim=-1)
-            # Odd rows gate the MLP branch, whose down_proj is stored /D.
+            # Odd rows gate the MLP branch, whose up_proj/down_proj are stored /(U*D).
             if index % 2:
                 gate = gate * expert.profile.fp16_action_down_scale
+                up_scale = getattr(expert.profile, "fp16_action_up_scale", 1)
+                if up_scale != 1:
+                    gate = gate * up_scale
+            extra_scale = getattr(expert.profile, "fp16_residual_extra_scale", 1)
+            if extra_scale != 1:
+                gate = gate / extra_scale
             # Pack the physical row completely in FP32.  There is exactly one
             # dtype boundary for the full [49, 3072] schedule below.
             rows.append(torch.cat((scale + 1.0, shift,
@@ -1288,33 +1335,115 @@ def _wall_fp16_io_weights(expert) -> tuple[torch.Tensor, torch.Tensor]:
     # folds only the extra power-of-two layout scale into W1 before that same
     # /4 kernel boundary. The final AdaNorm restores unscaled hidden values,
     # so the output projection needs no compensation.
-    scale = getattr(expert, "profile", LEGACY_PROFILE).fp16_residual_scale
+    profile = getattr(expert, "profile", LEGACY_PROFILE)
+    scale = profile.fp16_residual_scale * getattr(profile, "fp16_residual_extra_scale", 1)
     if scale != 4:
         wi = wi * (4.0 / scale)
     return (F.pad(_finite_half(wi, "Wall w1"), (0, 12)),
             F.pad(_finite_half(wo, "Wall projection"), (0, 0, 0, 38)))
 
 
-def _pack_wall_fp16_loop_inputs(action, dof_mask, padding_velocity):
-    action, mask, padding_velocity = validate_wall_qwen35_euler_profile(
-        action, dof_mask, padding_velocity
+def _pack_dof_mask_half(
+    dof_mask: torch.Tensor,
+) -> tuple[np.ndarray, np.ndarray, torch.Tensor, bytes]:
+    if not isinstance(dof_mask, torch.Tensor) or dof_mask.device.type != "cpu":
+        raise ValueError("Wall dof_mask must be a CPU tensor")
+    shape = tuple(dof_mask.shape)
+    dtype = dof_mask.dtype
+    cache_key = None
+    if (
+        shape in ((ACTION_DIM,), (1, ACTION_DIM), (1, 1, ACTION_DIM))
+        and dtype in _FAST_MASK_DTYPES
+        and dof_mask.is_contiguous()
+    ):
+        cache_key = (shape, dtype, dof_mask.detach().numpy().tobytes())
+        cached = _WALL_DOF_MASK_PACK_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    mask = _dof_mask(dof_mask)
+    mask_h = mask.half().reshape(1, ACTION_DIM).contiguous()
+    inv_mask_h = (1.0 - mask_h).contiguous()
+    keep_h = F.pad(mask_h.reshape(ACTION_DIM), (0, 38)).contiguous()
+    entry = (
+        mask_h.numpy().copy(),
+        inv_mask_h.numpy().copy(),
+        keep_h,
+        keep_h.numpy().tobytes(),
     )
-    action = _finite_half(action, "Wall action")
-    mask = mask.half()
-    padding = _finite_half(padding_velocity, "Wall padding velocity")
-    packed = F.pad(torch.cat((action, mask.expand_as(action)), dim=-1), (0, 12))
-    keep = F.pad(mask.reshape(26), (0, 38))
-    padding = F.pad(padding * (1 - mask), (0, 38))
-    return packed.contiguous(), keep.contiguous(), padding.contiguous()
+    if cache_key is not None:
+        if len(_WALL_DOF_MASK_PACK_CACHE) >= 16:
+            _WALL_DOF_MASK_PACK_CACHE.pop(next(iter(_WALL_DOF_MASK_PACK_CACHE)))
+        _WALL_DOF_MASK_PACK_CACHE[cache_key] = entry
+    return entry
+
+
+def _pack_wall_fp16_loop_inputs(action, dof_mask, padding_velocity):
+    horizon = int(action.shape[1]) if isinstance(action, torch.Tensor) and action.ndim == 3 else 0
+    if horizon not in (16, 32):
+        raise ValueError("Wall Euler action horizon must be 16 or 32")
+    expected_shape = (1, horizon, ACTION_DIM)
+    if not isinstance(action, torch.Tensor):
+        raise TypeError("Wall Euler action must be a torch.Tensor")
+    if action.device.type != "cpu" or tuple(action.shape) != expected_shape:
+        raise ValueError(f"Wall Euler action must be CPU with shape {expected_shape}")
+    action_f32 = (
+        action.detach()
+        if action.dtype is torch.float32
+        else action.detach().to(dtype=torch.float32).contiguous()
+    )
+    packed_np = np.zeros((1, horizon, _ACTION_PACKED_DIM), dtype=np.float16)
+    pa = packed_np[0, :, :ACTION_DIM]
+    with np.errstate(over="ignore", invalid="ignore"):
+        np.copyto(pa, action_f32.numpy()[0], casting="unsafe")
+    if not np.isfinite(pa).all():
+        if not bool(torch.isfinite(action_f32).all()):
+            raise ValueError("Wall Euler action must contain only finite values")
+        raise ValueError("Wall action is not finite after FP16 conversion")
+
+    mask_np, inv_mask_np, keep_h, _ = _pack_dof_mask_half(dof_mask)
+    packed_np[0, :, ACTION_DIM : 2 * ACTION_DIM] = mask_np
+
+    if not isinstance(padding_velocity, torch.Tensor):
+        raise TypeError("Wall padding_velocity must be a torch.Tensor")
+    if padding_velocity.device.type != "cpu" or tuple(padding_velocity.shape) != expected_shape:
+        raise ValueError(f"Wall padding_velocity must be CPU with shape {expected_shape}")
+    pv_f32 = (
+        padding_velocity.detach()
+        if padding_velocity.dtype is torch.float32
+        else padding_velocity.detach().to(dtype=torch.float32).contiguous()
+    )
+    padding_np = np.zeros((1, horizon, _ACTION_PACKED_DIM), dtype=np.float16)
+    pp = padding_np[0, :, :ACTION_DIM]
+    with np.errstate(over="ignore", invalid="ignore"):
+        np.copyto(pp, pv_f32.numpy()[0], casting="unsafe")
+    if not np.isfinite(pp).all():
+        if not bool(torch.isfinite(pv_f32).all()):
+            raise ValueError("Wall padding_velocity must contain only finite values")
+        raise ValueError("Wall padding velocity is not finite after FP16 conversion")
+    pp *= inv_mask_np
+    return torch.from_numpy(packed_np), keep_h.clone(), torch.from_numpy(padding_np)
 
 
 def _wall_fp16_times(num_steps: int = ACTION_NUM_STEPS) -> tuple[torch.Tensor, float]:
     num_steps = validate_wall_num_flow_steps(num_steps)
-    times = torch.linspace(0.0, 1.0, num_steps + 1, dtype=torch.float32) * 0.999
-    steps = (times[1:] - times[:-1]).half()
-    if not bool(steps.eq(steps[0]).all()) or float(steps[0]) <= 0:
-        raise RuntimeError("Wall FP16 Euler schedule is not a uniform positive dt")
-    return times, float(steps[0])
+    cached = _WALL_FP16_TIMES_CACHE.get(num_steps)
+    if cached is None:
+        times = torch.linspace(0.0, 1.0, num_steps + 1, dtype=torch.float32) * 0.999
+        steps = (times[1:] - times[:-1]).half()
+        if not bool(steps.eq(steps[0]).all()) or float(steps[0]) <= 0:
+            raise RuntimeError("Wall FP16 Euler schedule is not a uniform positive dt")
+        cached = (times, float(steps[0]))
+        _WALL_FP16_TIMES_CACHE[num_steps] = cached
+    return cached[0].clone(), cached[1]
+
+
+def _wall_fp16_dt(num_steps: int = ACTION_NUM_STEPS) -> float:
+    num_steps = validate_wall_num_flow_steps(num_steps)
+    cached = _WALL_FP16_TIMES_CACHE.get(num_steps)
+    if cached is None:
+        _, dt = _wall_fp16_times(num_steps)
+        return dt
+    return cached[1]
 
 
 def _wall_loop_modulation(expert):
@@ -1411,13 +1540,31 @@ def run_wall_qwen35_action_loop(
         rtc_packed[:, :delay, :26] = _finite_half(rtc_prefix, "RTC prefix")
     import rpu_backend
 
-    signature = rpu_backend.graph.GraphSignature(
-        op_id="rpu_wall_qwen35_action",
-        shapes=[1, expert.action_horizon, 64, bucket_len],
-        dyn_dims=[steps_per_graph, num_flow_steps, 24, *_FULL_LAYERS, *([delay] if delay else []),
-                  *([0x41444247] if torch.rpu.get_debug_export() else [])],
-        dtypes=[torch.float16],
+    debug_export = bool(torch.rpu.get_debug_export())
+    sig_cache = getattr(state, "action_sig_cache", None)
+    sig_ctor = rpu_backend.graph.GraphSignature
+    sig_key = (
+        id(sig_ctor),
+        int(expert.action_horizon),
+        int(bucket_len),
+        int(steps_per_graph),
+        int(num_flow_steps),
+        int(delay),
+        debug_export,
     )
+    signature = sig_cache.get(sig_key) if sig_cache is not None else None
+    if signature is None:
+        signature = sig_ctor(
+            op_id="rpu_wall_qwen35_action",
+            shapes=[1, expert.action_horizon, 64, bucket_len],
+            dyn_dims=[steps_per_graph, num_flow_steps, 24, *_FULL_LAYERS, *([delay] if delay else []),
+                      *([0x41444247] if debug_export else [])],
+            dtypes=[torch.float16],
+        )
+        if sig_cache is not None:
+            if len(sig_cache) >= 64:
+                sig_cache.pop(next(iter(sig_cache)))
+            sig_cache[sig_key] = signature
     cache = state.action_graph_cache
     cold = cache.lookup(signature) is None
     if cold:
@@ -1445,25 +1592,43 @@ def run_wall_qwen35_action_loop(
     if state.action_one_graph:
         # This setter uploads to a model-owned, per-bucket stable DDR slot.
         # It runs even on fast REPLAY (which skips the native layer builder).
-        if delay:
-            torch.ops.rpu.qwen3_5_set_wall_action_rtc_context(
-                state.handle, int(prefix_len), bucket_len, delay,
-            )
-        else:
-            torch.ops.rpu.qwen3_5_set_wall_action_prefix_bucket(
-                state.handle, int(prefix_len), bucket_len,
-            )
+        # Skip redundant CPU mask build + DDR upload/flush when the active
+        # (prefix_len, bucket_len, delay) matches the last uploaded slot; clear
+        # first so any native error remains fail-closed.
+        mask_key = (int(prefix_len), int(bucket_len), int(delay))
+        if getattr(state, "action_mask_key", None) != mask_key:
+            state.action_mask_key = None
+            if delay:
+                torch.ops.rpu.qwen3_5_set_wall_action_rtc_context(
+                    state.handle, int(prefix_len), bucket_len, delay,
+                )
+            else:
+                torch.ops.rpu.qwen3_5_set_wall_action_prefix_bucket(
+                    state.handle, int(prefix_len), bucket_len,
+                )
+            state.action_mask_key = mask_key
     _ensure_action_rope(state, positions)
     modulation = (_wall_rtc_loop_modulation(expert) if delay
                   else _wall_loop_modulation(expert))
-    packed, keep, padding = (t.to("rpu") for t in (packed, keep, padding))
+    packed = packed.to("rpu")
+    padding = padding.to("rpu")
+    keep_bytes = keep.numpy().tobytes()
+    cached_keep = getattr(state, "action_keep_rpu_cache", None)
+    if cached_keep is not None and cached_keep[0] == keep_bytes:
+        keep = cached_keep[1]
+    else:
+        keep = keep.to("rpu")
+        state.action_keep_rpu_cache = (keep_bytes, keep)
     if delay:
         rtc_packed = rtc_packed.to("rpu")
-    _, dt = _wall_fp16_times(num_flow_steps)
+    dt = _wall_fp16_dt(num_flow_steps)
     # A device task that the driver kills on timeout leaves its output
     # unwritten. The NaN sentinel turns that into a detectable failure instead
     # of returning whatever an earlier request left in the reused buffer.
-    sentinel = torch.full(tuple(packed.shape), float("nan"), dtype=torch.float16)
+    sentinel = getattr(state, "action_nan_sentinel", None)
+    if sentinel is None or tuple(sentinel.shape) != tuple(packed.shape):
+        sentinel = torch.full(tuple(packed.shape), float("nan"), dtype=torch.float16)
+        state.action_nan_sentinel = sentinel
     inputs = packed
     for attempt in range(2 if state.action_one_graph else 1):
         packed = inputs
@@ -1530,7 +1695,9 @@ def _canonical_action_positions(
         )
     if not isinstance(position_ids, torch.Tensor):
         raise TypeError("Wall action position_ids must be a tensor or None")
-    value = position_ids.detach().to(device="cpu")
+    value = position_ids.detach()
+    if value.device.type != "cpu":
+        value = value.to(device="cpu")
     if value.ndim == 3:
         if value.shape[1] != 1:
             raise ValueError("Wall action position_ids batch dimension must be one")
@@ -1550,18 +1717,23 @@ def _canonical_action_positions(
     }:
         raise ValueError("Wall action position_ids must use an integer dtype")
     lanes = value[1:] if value.shape[0] == 4 else value
-    if lanes.shape[0] == 1:
-        lanes = lanes.expand(3, -1)
-    if lanes.shape[0] > 1 and not bool(lanes.eq(lanes[0:1]).all()):
+    rows = lanes.tolist()
+    row0 = rows[0]
+    if len(rows) > 1 and any(row != row0 for row in rows[1:]):
         raise ValueError("Wall action M-RoPE lanes must coincide for text actions")
-    if not bool((lanes[:, 1:] - lanes[:, :-1]).eq(1).all()):
+    start = int(row0[0])
+    if row0 != list(range(start, start + action_horizon)):
         raise ValueError("Wall action position_ids must be contiguous")
     if not 1 <= prefix_len <= max_prefix_length:
         raise ValueError(f"Wall action prefix_len must be in [1,{max_prefix_length}]")
-    if int(lanes[0, 0]) < 0 or int(lanes[0, 0]) > prefix_len:
+    if start < 0 or start > prefix_len:
         raise ValueError(
             "Wall action position_ids must start within the physical prefix"
         )
+    if lanes.shape[0] == 1:
+        lanes = lanes.expand(3, -1)
+    if lanes.dtype is torch.int64 and lanes.is_contiguous():
+        return lanes
     return lanes.to(dtype=torch.int64).contiguous()
 
 
@@ -1585,16 +1757,26 @@ def _build_action_rope_tables(
 
 
 def _ensure_action_rope(state, position_ids: torch.Tensor) -> None:
-    key = tuple(int(value) for value in position_ids.reshape(-1).tolist())
-    cached = state.action_rope_cache
+    key = tuple(position_ids.reshape(-1).tolist())
+    cached = getattr(state, "action_rope_cache", None)
     if cached is not None and cached[0] == key:
         return
-    cos, sin = _build_action_rope_tables(position_ids)
-    if tuple(cos.shape) != (getattr(state, "action_horizon", ACTION_HORIZON), _ROTARY_DIM // 2):
-        raise RuntimeError("Wall compact action RoPE shape drift")
+    tables = getattr(state, "action_rope_tables", None)
+    entry = tables.get(key) if tables is not None else None
+    if entry is not None:
+        cos, sin = entry
+    else:
+        cos, sin = _build_action_rope_tables(position_ids)
+        if tuple(cos.shape) != (getattr(state, "action_horizon", ACTION_HORIZON), _ROTARY_DIM // 2):
+            raise RuntimeError("Wall compact action RoPE shape drift")
+        if tables is not None:
+            if len(tables) >= _ACTION_ROPE_CACHE_LIMIT:
+                tables.pop(next(iter(tables)))
+            tables[key] = (cos, sin)
     # The native setter copies into address-stable DDR when the shape is
     # unchanged.  That is the documented mutable input path for retained
     # action Graph replay; no position value is frozen in the signature.
+    state.action_rope_cache = None
     torch.ops.rpu.qwen3_5_set_prefill_rope(state.handle, cos, sin)
     state.action_rope_cache = (key, cos, sin)
 
@@ -1603,6 +1785,8 @@ def _action_prefix_bucket(prefix_len: int, *, max_prefix_length: int = ACTION_MA
     if (isinstance(prefix_len, bool) or not isinstance(prefix_len, Integral)
             or not 1 <= prefix_len <= max_prefix_length):
         raise ValueError(f"Wall action prefix_len must be an integer in [1,{max_prefix_length}]")
+    if max_prefix_length >= 512 and 448 < int(prefix_len) <= 464:
+        return 464
     return ((int(prefix_len) + 63) // 64) * 64
 
 
@@ -1629,6 +1813,61 @@ def _zero_action_prefix_padding(k, v, prefix_len: int, bucket_len: int) -> None:
     if block < bucket_len // 16:
         k[:, block:bucket_len // 16].zero_()
         v[:, block:bucket_len // 16].zero_()
+
+
+def bind_wall_qwen35_shared_prefix_kv(
+    expert: WallQwen35ActionModule,
+    prefix_cache: Any,
+) -> bool:
+    """Alias the 6 full-attention Action KV caches directly onto base_cache.
+
+    When enabled on the one-Graph source-prefix path, ``copy_physical_prefix_f16``
+    detects ``src == dst`` on device and performs in-place tail-zeroing of only
+    ``[prefix_len, bucket_len)``, preserving bit-exactness while cutting prefix
+    DDR traffic by ~46x and freeing duplicate Action KV DDR.
+    """
+    state = getattr(expert, "_rpu_qwen3_5", None)
+    if state is None:
+        return False
+    if not (
+        getattr(state, "action_one_graph", False)
+        and getattr(state, "action_prefix_source", False)
+    ):
+        return False
+    src_k = getattr(prefix_cache, "k_caches", None)
+    src_v = getattr(prefix_cache, "v_caches", None)
+    if src_k is None or src_v is None:
+        physical = getattr(prefix_cache, "_rpu_qwen3_5_cache", None)
+        src_k = getattr(physical, "k_caches", None)
+        src_v = getattr(physical, "v_caches", None)
+    if (
+        src_k is None
+        or src_v is None
+        or len(src_k) != ACTION_NUM_LAYERS
+        or len(src_v) != ACTION_NUM_LAYERS
+    ):
+        return False
+    horizon = int(getattr(state, "action_horizon", ACTION_HORIZON))
+    max_bucket = int(getattr(state, "action_max_prefix_len", ACTION_MAX_PREFIX_LEN))
+    expected_tail = (1, 16, 8, 16, 16)
+    for index in sorted(_FULL_LAYER_SET):
+        for tensor in (src_k[index], src_v[index]):
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tensor.device.type != "rpu"
+                or tensor.dtype is not torch.float16
+                or tensor.ndim != 7
+                or tensor.shape[0] != 1
+                or tuple(tensor.shape[2:]) != expected_tail
+                or tensor.shape[1] * 16 < max_bucket + horizon
+            ):
+                return False
+    for index in sorted(_FULL_LAYER_SET):
+        state.action_k_caches[index] = src_k[index]
+        state.action_v_caches[index] = src_v[index]
+    state.action_shared_prefix_kv = True
+    state.action_prefix_plan_cache = None
+    return True
 
 
 def _prepare_physical_prefix(
@@ -1660,21 +1899,65 @@ def _prepare_physical_prefix(
         raise ValueError("Wall base physical cache must contain 24 layers")
 
     blocks = (prefix_len + 15) // 16
+    horizon = getattr(state, "action_horizon", ACTION_HORIZON)
+    dst_k_all = state.action_k_caches
+    dst_v_all = state.action_v_caches
+    cached_topo = getattr(state, "action_prefix_plan_cache", None)
+    if cached_topo is not None:
+        c_sk, c_sv, c_dk, c_dv, min_src_blocks, min_dst_tokens, last_plan = cached_topo
+        if (
+            blocks <= min_src_blocks
+            and bucket_len + horizon <= min_dst_tokens
+            and all(
+                source_k[idx] is c_sk[i]
+                and source_v[idx] is c_sv[i]
+                and dst_k_all[idx] is c_dk[i]
+                and dst_v_all[idx] is c_dv[i]
+                for i, idx in enumerate(_FULL_LAYERS)
+            )
+        ):
+            if last_plan.prefix_len == int(prefix_len) and last_plan.bucket_len == int(bucket_len):
+                return last_plan
+            prefix_lens = [0] * ACTION_NUM_LAYERS
+            for idx in _FULL_LAYERS:
+                prefix_lens[idx] = int(bucket_len)
+            plan = _PhysicalPrefixPlan(
+                source_k=c_sk,
+                source_v=c_sv,
+                destination_k=c_dk,
+                destination_v=c_dv,
+                prefix_len=int(prefix_len),
+                bucket_len=int(bucket_len),
+                prefix_lens=tuple(prefix_lens),
+            )
+            state.action_prefix_plan_cache = (
+                c_sk, c_sv, c_dk, c_dv, min_src_blocks, min_dst_tokens, plan
+            )
+            return plan
+
     prefix_lens = [0] * ACTION_NUM_LAYERS
     selected_source_k = []
     selected_source_v = []
     selected_destination_k = []
     selected_destination_v = []
+    min_src_blocks = None
+    min_dst_tokens = None
+    expected_tail = (1, 16, 8, 16, 16)
     for index in _FULL_LAYERS:
         src_k = source_k[index]
         src_v = source_v[index]
-        dst_k = state.action_k_caches[index]
-        dst_v = state.action_v_caches[index]
-        expected_tail = (1, 16, 8, 16, 16)
+        dst_k = dst_k_all[index]
+        dst_v = dst_v_all[index]
         for name, source, destination in (
             ("K", src_k, dst_k),
             ("V", src_v, dst_v),
         ):
+            shared_kv = bool(getattr(state, "action_shared_prefix_kv", False))
+            alias_invalid = (
+                source.data_ptr() != destination.data_ptr()
+                if shared_kv
+                else source.data_ptr() == destination.data_ptr()
+            )
             if (
                 source.device.type != "rpu"
                 or destination.device.type != "rpu"
@@ -1687,27 +1970,39 @@ def _prepare_physical_prefix(
                 or source.shape[0] != 1
                 or destination.shape[0] != 1
                 or source.shape[1] < blocks
-                or destination.shape[1] * 16 < bucket_len + getattr(state, "action_horizon", ACTION_HORIZON)
-                or source.data_ptr() == destination.data_ptr()
+                or destination.shape[1] * 16 < bucket_len + horizon
+                or alias_invalid
             ):
                 raise ValueError(
                     f"Wall physical {name} cache layer {index} has invalid topology"
                 )
+            s_blocks = int(source.shape[1])
+            d_tokens = int(destination.shape[1]) * 16
+            min_src_blocks = s_blocks if min_src_blocks is None else min(min_src_blocks, s_blocks)
+            min_dst_tokens = d_tokens if min_dst_tokens is None else min(min_dst_tokens, d_tokens)
         selected_source_k.append(src_k)
         selected_source_v.append(src_v)
         selected_destination_k.append(dst_k)
         selected_destination_v.append(dst_v)
         prefix_lens[index] = bucket_len
 
-    return _PhysicalPrefixPlan(
-        source_k=tuple(selected_source_k),
-        source_v=tuple(selected_source_v),
-        destination_k=tuple(selected_destination_k),
-        destination_v=tuple(selected_destination_v),
+    c_sk = tuple(selected_source_k)
+    c_sv = tuple(selected_source_v)
+    c_dk = tuple(selected_destination_k)
+    c_dv = tuple(selected_destination_v)
+    plan = _PhysicalPrefixPlan(
+        source_k=c_sk,
+        source_v=c_sv,
+        destination_k=c_dk,
+        destination_v=c_dv,
         prefix_len=int(prefix_len),
         bucket_len=int(bucket_len),
         prefix_lens=tuple(prefix_lens),
     )
+    state.action_prefix_plan_cache = (
+        c_sk, c_sv, c_dk, c_dv, min_src_blocks, min_dst_tokens, plan
+    )
+    return plan
 
 
 def _execute_physical_prefix(state, plan: _PhysicalPrefixPlan) -> list[int]:
@@ -1856,7 +2151,11 @@ def run_wall_qwen35_action(
     _ensure_action_rope(state, action_position_ids)
     modulation = _adaptive_modulation(expert, time_cond)
     # Raw host W1 output enters the checkpoint's physical residual layout.
-    hidden_rpu = (hidden_cpu / expert.profile.fp16_residual_scale).to(
+    hidden_scaled = hidden_cpu / expert.profile.fp16_residual_scale
+    extra_scale = getattr(expert.profile, "fp16_residual_extra_scale", 1)
+    if extra_scale != 1:
+        hidden_scaled = hidden_scaled / extra_scale
+    hidden_rpu = hidden_scaled.to(
         device="rpu", dtype=torch.float16
     ).contiguous()
 

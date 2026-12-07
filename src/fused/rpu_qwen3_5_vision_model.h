@@ -374,6 +374,9 @@ private:
     // execution, i.e. after forward() has returned.
     at::Tensor pixel_src_ref_;
     at::Tensor step0_pos_ref_;
+    const void* last_flushed_pos_ptr_ = nullptr;
+    int64_t     last_flushed_pos_bytes_ = 0;
+    uint32_t    last_flushed_pos_ver_ = 0;
 
     // ── MERGER state (set_merger / emit_merger) ─────────────────────────────────
     // Patch merger run as a post_layers_fn. Weights stored SWIZZLED-AS-IS (Python

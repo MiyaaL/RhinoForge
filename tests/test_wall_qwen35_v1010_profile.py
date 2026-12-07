@@ -9,7 +9,7 @@ import torch
 
 from rpu_backend.adapters.wall_qwen35 import preprocessing
 from rpu_backend.adapters.wall_qwen35.profile import (
-    CES_V1010_PROFILE, LEGACY_PROFILE, MIDTRAIN_PROFILE,
+    CES_V1010_PROFILE, LEGACY_PROFILE, MIDTRAIN_PROFILE, YICHENG_V1116_PROFILE,
     require_ces_v1010_runtime,
 )
 
@@ -117,3 +117,73 @@ def test_ces_rejects_old_native_and_unset_fusion_before_weight_loading(monkeypat
     monkeypatch.delenv("RPU_QWEN35_VISION_FUSION")
     with pytest.raises(RuntimeError, match="VISION_FUSION"):
         require_ces_v1010_runtime()
+
+
+def test_yicheng_v1116_profile_contract_and_rtc_delay_six():
+    import sys
+    from pathlib import Path
+    examples = str(Path(__file__).resolve().parents[1] / 'examples')
+    if examples not in sys.path:
+        sys.path.insert(0, examples)
+    import wall_qwen35_protocol as protocol
+    from rpu_backend.adapters.wall_qwen35.rtc import validate_rtc_prefix
+
+    assert YICHENG_V1116_PROFILE.uses_v1010_envelope is True
+    assert YICHENG_V1116_PROFILE.image_processor_resize is True
+    assert YICHENG_V1116_PROFILE.max_prefix_length == 512
+    assert YICHENG_V1116_PROFILE.action_horizon == 16
+    assert YICHENG_V1116_PROFILE.rtc_max_delay == 6
+    assert YICHENG_V1116_PROFILE.fp16_action_down_scale == 4
+    prepared = preprocessing.prepare_wall_qwen35_input(
+        _processor(442), object(), images=_images(), instruction="show the barcode",
+        state=torch.zeros(26), state_min=torch.full((26,), -1.0),
+        state_delta=torch.full((26,), 2.0), dataset_key="x2_normal",
+        profile=YICHENG_V1116_PROFILE, pixel_dtype=torch.float16,
+    )
+    assert prepared.pixel_values.shape == (868, 1536)
+    assert prepared.image_grid_thw.tolist() == [[1, 14, 22], [1, 14, 20], [1, 14, 20]]
+
+    wire = protocol.WireProfile(action_horizon=16, num_flow_steps=4, max_inference_delay=6)
+    assert wire.max_inference_delay == 6
+    prefix = torch.zeros((1, 8, 26), dtype=torch.float32)
+    out, delay = validate_rtc_prefix(prefix, 6, enabled=True, action_horizon=16, max_delay=6)
+    assert delay == 6 and tuple(out.shape) == (1, 6, 26)
+    with pytest.raises(ValueError, match=r"\[0,6\]"):
+        validate_rtc_prefix(prefix, 7, enabled=True, action_horizon=16, max_delay=6)
+def test_yicheng_v1116_fp16_scales_preserve_historical_profiles_and_algebra(monkeypatch):
+    from rpu_backend.adapters.wall_qwen35 import action
+
+    for historical in (LEGACY_PROFILE, MIDTRAIN_PROFILE, CES_V1010_PROFILE):
+        assert historical.fp16_action_up_scale == 1
+        assert historical.fp16_residual_extra_scale == 1
+    assert YICHENG_V1116_PROFILE.fp16_residual_scale == 256
+    assert YICHENG_V1116_PROFILE.fp16_action_down_scale == 4
+    assert YICHENG_V1116_PROFILE.fp16_action_up_scale == 4
+    assert YICHENG_V1116_PROFILE.fp16_residual_extra_scale == 8
+
+    # Verify _adaptive_modulation_cpu gate scaling:
+    # even rows (attn): raw_gate / (256 * 8) = raw_gate / 2048
+    # odd rows (MLP):   raw_gate * (4 * 4) / (256 * 8) = raw_gate / 128
+    raw = torch.cat((
+        torch.full((1, 1024), 3.0),
+        torch.full((1, 1024), -2.0),
+        torch.full((1, 1024), 256.0),
+    ), dim=-1)
+    monkeypatch.setattr(action.F, "linear", lambda *args, **kwargs: raw.clone())
+    proj = SimpleNamespace(weight=None, bias=None)
+    expert = SimpleNamespace(profile=YICHENG_V1116_PROFILE, _wall_ada_rows=(proj,) * 49)
+    packed = action._adaptive_modulation_cpu(expert, torch.zeros(1, 1024))
+    assert packed[:, :1024].eq(4.0).all()
+    assert packed[:, 1024:2048].eq(-2.0).all()
+    assert packed[0::2, 2048:].eq(0.125).all()  # 256 / 2048
+    assert packed[1::2, 2048:].eq(2.0).all()    # 256 * 16 / 2048
+
+    # Verify _wall_fp16_io_weights folds extra_scale=8 into W1 without touching wo
+    wi = torch.full((1024, 52), 1.0)
+    wo = torch.full((26, 1024), 0.5)
+    proc = SimpleNamespace(w1=action.WallHostLinear(wi), action_proj_back=action.WallHostLinear(wo))
+    monkeypatch.setattr(action, "_processor", lambda _: proc)
+    yc_wi, yc_wo = action._wall_fp16_io_weights(SimpleNamespace(profile=YICHENG_V1116_PROFILE))
+    ces_wi, ces_wo = action._wall_fp16_io_weights(SimpleNamespace(profile=CES_V1010_PROFILE))
+    torch.testing.assert_close(yc_wi[:, :52].float() * 8.0, ces_wi[:, :52].float())
+    assert torch.equal(yc_wo, ces_wo)

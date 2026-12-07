@@ -53,7 +53,7 @@ class WireProfile:
     def __post_init__(self):
         for name, choices in (("action_horizon", (16, 32)),
                               ("num_flow_steps", tuple(range(1, 11))),
-                              ("max_inference_delay", (8,))):
+                              ("max_inference_delay", (6, 8))):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, Integral) or value not in choices:
                 raise ValueError(f"WRC {name} must be one of {choices}")
@@ -324,6 +324,32 @@ def decode_image(value: Any):
         return image.convert("RGB")
 
 
+def decode_image_lazy(value: Any):
+    """Validate image header without blocking on pixel decode for RGB JPEG/PNG."""
+    from PIL import Image
+
+    value = _single(value, "camera image")
+    if isinstance(value, np.ndarray):
+        return decode_image(value)
+    if isinstance(value, str):
+        value = value.encode("ascii")
+    if not isinstance(value, bytes):
+        raise ValueError("camera image must be a base64 JPEG, image bytes or RGB ndarray")
+    if not value.startswith((b"\xff\xd8", b"\x89PNG\r\n\x1a\n")):
+        value = base64.b64decode(value, validate=True)
+    image = Image.open(BytesIO(value))
+    if image.format not in ("JPEG", "PNG"):
+        image.close()
+        raise ValueError("camera image must be JPEG or PNG")
+    if not 0 < image.width * image.height <= MAX_IMAGE_PIXELS:
+        image.close()
+        raise ValueError("camera image exceeds pixel limit")
+    if image.mode == "RGB":
+        return image
+    with image:
+        return image.convert("RGB")
+
+
 _DECODE_POOL = None
 
 
@@ -412,7 +438,7 @@ class PreparedRequest:
 
 
 def prepare_request(request: Any, *, rtc_enabled: bool, default_instruction=DEFAULT_INSTRUCTION,
-                    profile: WireProfile = LEGACY_WIRE_PROFILE):
+                    profile: WireProfile = LEGACY_WIRE_PROFILE, defer_image_decode: bool = False):
     if not isinstance(request, Mapping):
         raise ValueError("request must be a mapping")
     sensor, state = sensor_state(request.get("state"))
@@ -428,7 +454,10 @@ def prepare_request(request: Any, *, rtc_enabled: bool, default_instruction=DEFA
         if name not in views:
             raise ValueError(f"missing camera {canonical} / {legacy}")
         encoded.append(views[name])
-    images = dict(zip(CAMERAS, _decode_pool().map(decode_image, encoded)))
+    if defer_image_decode:
+        images = dict(zip(CAMERAS, (decode_image_lazy(item) for item in encoded)))
+    else:
+        images = dict(zip(CAMERAS, _decode_pool().map(decode_image, encoded)))
     request_id = request.get("request_id", request.get("requestid"))
     if request_id is not None and (isinstance(request_id, bool) or not isinstance(request_id, (str, Integral))):
         raise ValueError("request_id must be a string or integer")

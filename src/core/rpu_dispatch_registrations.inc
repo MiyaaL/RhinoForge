@@ -598,6 +598,18 @@ TORCH_LIBRARY(rpu, m) {
   m.def("qwen3_5_vision_set_chunk_size_cap", TORCH_FN(rpu_qwen3_5_vision_set_chunk_size_cap));
   m.def("qwen3_5_vision_set_wall_v1010", TORCH_FN(rpu_qwen3_5_vision_set_wall_v1010));
   m.def("qwen3_5_set_wall_v1010", TORCH_FN(rpu_qwen3_5_set_wall_v1010));
+  m.def("qwen3_5_set_wall_cache_only(int handle, bool enabled) -> ()",
+        TORCH_FN(rpu_qwen3_5_set_wall_cache_only));
+  m.def("wall_qwen35_pack_chw_fp16(Tensor chw, Tensor out, int row_start, int row_end) -> ()",
+        TORCH_FN(rpu_wall_qwen35_pack_chw_fp16));
+  m.def("wall_qwen35_hwc_bands_to_chw(Tensor[] bands, Tensor out_chw) -> ()",
+        TORCH_FN(rpu_wall_qwen35_hwc_bands_to_chw));
+  m.def("wall_qwen35_resize_pack_fp16(Tensor[] src_hwc_list, int[] mid_hw, int[] dst_hw, Tensor out_packed, int num_threads=0, int stage2_mode=1) -> ()",
+        TORCH_FN(rpu_wall_qwen35_resize_pack_fp16));
+  m.def("wall_qwen35_resize_pack_rowptrs_fp16(int[] row_ptr_tables, int[] src_hw, int[] pixel_strides, int[] mid_hw, int[] dst_hw, Tensor out_packed, int num_threads=0, int stage2_mode=1) -> ()",
+        TORCH_FN(rpu_wall_qwen35_resize_pack_rowptrs_fp16));
+  m.def("wall_qwen35_neon_warmup(int num_threads=0) -> ()",
+        TORCH_FN(rpu_wall_qwen35_neon_warmup));
   // Debug snapshots (int -> Tensor, DEFAULT block). Read after a get_debug_export() forward.
   m.def("qwen3_5_vision_get_dbg_step0", TORCH_FN(rpu_qwen3_5_vision_get_dbg_step0));
   m.def("qwen3_5_vision_get_dbg_hidden", TORCH_FN(rpu_qwen3_5_vision_get_dbg_hidden));

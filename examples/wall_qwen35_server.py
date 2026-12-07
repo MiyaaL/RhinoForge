@@ -189,18 +189,19 @@ def select_warmup_buckets(requested, buckets, min_prefix):
     return tuple(requested)
 
 
-def warmup_instruction(prefix_length, bucket, *, max_words=256):
+def warmup_instruction(prefix_length, bucket, *, lower_exclusive=None, max_words=256):
     """Return the shortest ``x x ...`` instruction whose prompt lands in ``bucket``."""
+    floor = (bucket - 64) if lower_exclusive is None else int(lower_exclusive)
     low, high = 1, max_words
     while low < high:
         middle = (low + high) // 2
-        if prefix_length(" ".join(["x"] * middle)) > bucket - 64:
+        if prefix_length(" ".join(["x"] * middle)) > floor:
             high = middle
         else:
             low = middle + 1
     instruction = " ".join(["x"] * low)
     length = prefix_length(instruction)
-    if not bucket - 64 < length <= bucket:
+    if not floor < length <= bucket:
         raise RuntimeError(f"cannot size a warmup prompt for prefix bucket {bucket}; nearest is {length}")
     return instruction, length
 
@@ -247,7 +248,16 @@ def warm_policy(policy, *, requested, rtc_enabled, image_sizes):
                                     agent_pos_mask=None, dof_mask=None).prefix_length)
 
     buckets = select_warmup_buckets(requested, profile.prefix_buckets, prefix_length("x"))
-    prompts = [warmup_instruction(prefix_length, bucket) for bucket in buckets]
+    all_buckets = tuple(profile.prefix_buckets)
+    prompts = [
+        warmup_instruction(
+            prefix_length,
+            bucket,
+            lower_exclusive=(all_buckets[all_buckets.index(bucket) - 1]
+                             if all_buckets.index(bucket) > 0 else 0),
+        )
+        for bucket in buckets
+    ]
     delays = range(profile.rtc_max_delay + 1 if rtc_enabled else 1)
 
     def run_all():
@@ -288,7 +298,7 @@ def predict_response(policy, request, *, rtc_enabled, default_instruction, wire_
     if wire_profile is None:
         wire_profile = wire_profile_for_policy(policy)
     prepared = prepare_request(request, rtc_enabled=rtc_enabled, default_instruction=default_instruction,
-                               profile=wire_profile)
+                               profile=wire_profile, defer_image_decode=True)
     kwargs = dict(images=prepared.images, instruction=prepared.instruction,
                   proprioception=prepared.state26, agent_pos_mask=MASK26.copy(),
                   dof_mask=MASK26.copy(), noise_seed=prepared.noise_seed)

@@ -17,7 +17,7 @@ def validate_rtc_prefix(prefix, delay, *, enabled: bool, action_horizon: int = 3
         raise ValueError("inference_delay must be an integer in [0,8]")
     delay = int(delay)
     if not 0 <= delay <= max_delay:
-        raise ValueError("inference_delay must be in [0,8] for this checkpoint")
+        raise ValueError(f"inference_delay must be in [0,{max_delay}] for this checkpoint")
     if not enabled and (delay or prefix is not None):
         raise ValueError("RTC requires a policy created with rtc_enabled=True")
     if prefix is None:

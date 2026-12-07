@@ -13,6 +13,7 @@
 #ifdef RPU_HAS_SOURCE_LANG
 #include <rpu_ops/conv_abi.hpp>
 #include <rpu_ops/kernel_abi.hpp>
+#include <rpu_ops/library.hpp>
 #include <rpu_ops/vision_aux_abi.hpp>
 #endif
 #ifdef RPU_HAS_SOURCE_LANG_FUSION
@@ -50,7 +51,8 @@ public:
 };
 inline int64_t max_prefill_rows() { return v1010_prefill_scope ? 512 : 384; }
 inline bool prefill_rows(int64_t rows) {
-    return rows >= 64 && rows <= max_prefill_rows() && rows % 64 == 0;
+    return rows >= 64 && rows <= max_prefill_rows() &&
+           (rows % 64 == 0 || (v1010_prefill_scope && rows == 464));
 }
 
 inline bool fusion_enabled(bool action_mode) {
@@ -187,8 +189,7 @@ inline bool slice_last_gdn(std::uint32_t input, std::uint32_t output,
         input_shape.size() == 2 && output_shape.size() == 2 &&
         start.size() == 2 && start[0] == 0 && start[1] == 0 &&
         input_shape[0] == output_shape[0] &&
-        input_shape[0] >= 64 && input_shape[0] <= max_prefill_rows() &&
-        input_shape[0] % 64 == 0 && input_shape[1] == 16 &&
+        prefill_rows(input_shape[0]) && input_shape[1] == 16 &&
         output_shape[1] == 2;
     const bool chunk_last =
         input_shape.size() == 2 && output_shape.size() == 2 &&
@@ -336,6 +337,44 @@ inline void all_reduce(std::uint32_t input, std::uint32_t residual,
 #endif
     rpu_launch_all_reduce_sum_residual_kernel(
         input, residual, output, rows, cols, input_cores, output_cores);
+}
+
+inline bool all_reduce_rmsnorm_env_enabled() {
+    const char* env = std::getenv("RPU_QWEN35_LANG_AR_NORM");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline bool all_reduce_rmsnorm_selected(int64_t rows, int64_t cols,
+                                        double epsilon, bool action_mode) {
+#ifdef RPU_HAS_SOURCE_LANG
+    return all_reduce_rmsnorm_env_enabled() &&
+           !action_mode &&
+           selected(rpu_source_ops::LangOp::AllReduce, action_mode) &&
+           selected(rpu_source_ops::LangOp::RmsNorm, action_mode) &&
+           prefill_rows(rows) && cols == 2048 &&
+           epsilon == 1.0e-6 &&
+           rpu_ops::has_kernel("lang_all_reduce_rmsnorm");
+#else
+    (void)rows; (void)cols; (void)epsilon; (void)action_mode;
+    return false;
+#endif
+}
+
+inline void all_reduce_rmsnorm(std::uint32_t x, std::uint32_t partial,
+                               std::uint32_t residual, std::uint32_t norm,
+                               std::uint32_t gamma, int64_t rows,
+                               double epsilon, unsigned sync_epoch) {
+#ifdef RPU_HAS_SOURCE_LANG
+    launch(abi::lang_all_reduce_rmsnorm({
+               offset(x), offset(partial), offset(residual), offset(norm),
+               offset(gamma), static_cast<std::uint32_t>(rows),
+               static_cast<float>(epsilon), sync_epoch}),
+           "all-reduce RMSNorm");
+#else
+    (void)x; (void)partial; (void)residual; (void)norm; (void)gamma;
+    (void)rows; (void)epsilon; (void)sync_epoch;
+    TORCH_CHECK(false, "lang_all_reduce_rmsnorm requires RPU_HAS_SOURCE_LANG");
+#endif
 }
 
 inline void conv_prefill(std::uint32_t pad, std::uint32_t carry,

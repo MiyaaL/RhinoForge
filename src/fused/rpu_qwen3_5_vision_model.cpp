@@ -553,7 +553,15 @@ at::Tensor Qwen3_5VisionModel::forward(
         pixel_src_base_ = ::rhino_lkn::RpuGetDevAddr(input.data_ptr());
         step0_pos_src_base_ = ::rhino_lkn::RpuGetDevAddr(pos.data_ptr());
         rpu_ddr_flush_force_sized(input.data_ptr<c10::Half>(), input.nbytes());
-        rpu_ddr_flush_force_sized(pos.data_ptr<c10::Half>(), pos.nbytes());
+        const uint32_t pos_ver = pos.is_inference() ? 0 : pos._version();
+        if (pos.data_ptr() != last_flushed_pos_ptr_ ||
+            pos.nbytes() != last_flushed_pos_bytes_ ||
+            pos_ver != last_flushed_pos_ver_) {
+            rpu_ddr_flush_force_sized(pos.data_ptr<c10::Half>(), pos.nbytes());
+            last_flushed_pos_ptr_ = pos.data_ptr();
+            last_flushed_pos_bytes_ = pos.nbytes();
+            last_flushed_pos_ver_ = pos_ver;
+        }
         if (!hidden_buf_.defined()) {
             hidden_buf_ = at::empty(
                 {1, QWEN3_5_VISION_MAX_KEEPALIVE_SEQ, hidden_size()}, input.options());
@@ -601,8 +609,11 @@ at::Tensor Qwen3_5VisionModel::forward(
         }
         merger_wrote_fusion_target_ = true;
         // Embedding may be a host fallback, so flush the untouched text rows too before the
-        // decoder consumes this tensor directly from DDR.
-        rpu_ddr_flush_force_sized(target.data_ptr<c10::Half>(), target.nbytes());
+        // decoder consumes this tensor directly from DDR. When embedding_vocab is supplied,
+        // RPU writes every text/pad row in emit_step0 and every image row in emit_merger.
+        if (!embedding_vocab.has_value()) {
+            rpu_ddr_flush_force_sized(target.data_ptr<c10::Half>(), target.nbytes());
+        }
     } else if (has_merger_) {
         TORCH_CHECK(fusion_row_starts.empty(),
                     "Qwen3_5VisionModel::forward: fusion_row_starts require fusion_target");
@@ -708,7 +719,7 @@ void Qwen3_5VisionModel::emit_step0() {
         // or immediate DMA: these nodes belong to the same retained Graph.
         const uint32_t output = addr(0, "wall_embedding");
 #ifdef RPU_HAS_SOURCE_VISION_SMALL_ITEMS_FUSION
-        if (qwen35_vision_source::fusion() && embedding_output_rows_ % 64 == 0) {
+        if (qwen35_vision_source::fusion() && (embedding_output_rows_ % 64 == 0 || (wall_v1010_profile_ && embedding_output_rows_ == 464))) {
             // Eight cores gather contiguous row slices into their own SPM;
             // one eight-channel scatter writes the whole padded prefix.
             namespace source = qwen35_vision_source;

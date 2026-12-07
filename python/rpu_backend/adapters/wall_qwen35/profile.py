@@ -34,12 +34,20 @@ class WallQwen35Profile:
 
     @property
     def prefix_buckets(self) -> tuple[int, ...]:
-        return tuple(range(64, self.max_prefix_length + 1, 64))
+        buckets = list(range(64, self.max_prefix_length + 1, 64))
+        if self.max_prefix_length >= 512 and 464 not in buckets:
+            buckets.insert(buckets.index(512), 464)
+        return tuple(buckets)
+
+    @property
+    def uses_v1010_envelope(self) -> bool:
+        """True for H16 profiles sharing the 868-patch / 512-prefix v1010 runtime envelope."""
+        return self.name in ("ces-v1010-h16", "yicheng-v1116-h16")
 
     @property
     def default_num_flow_steps(self) -> int:
-        # CES's saved scheduler remains ten; serving overrides it to eight.
-        return 8 if self.name == "ces-v1010-h16" else self.inference_steps
+        # CES and Yicheng keep saved scheduler steps at ten; serving overrides it to eight.
+        return 8 if self.uses_v1010_envelope else self.inference_steps
 
     @property
     def fp16_residual_scale(self) -> int:
@@ -58,7 +66,30 @@ class WallQwen35Profile:
         gate. CES v1010 reaches about 96k there in FP32 (layer 23), above the
         FP16 maximum. Historical profiles keep their certified layout.
         """
-        return 4 if self.name == "ces-v1010-h16" else 1
+        return 4 if self.uses_v1010_envelope else 1
+
+    @property
+    def fp16_action_up_scale(self) -> int:
+        """Backend FP16 layout choice: Action up_proj stored /U, MLP gate *U.
+
+        Yicheng v1116 layer 23 silu(gate)*up reaches ~77k (> FP16 max 65504)
+        and down_proj reaches ~377k (> 4*65504). Scaling up_proj /4 alongside
+        down_proj /4 brings silu*up to ~19k and down_proj to ~24k via exact
+        power-of-two exponent shifts; historical profiles keep 1.
+        """
+        return 4 if self.name == "yicheng-v1116-h16" else 1
+
+    @property
+    def fp16_residual_extra_scale(self) -> int:
+        """Additional power-of-two residual stream divisor for wide-norm checkpoints.
+
+        Yicheng v1116 layer 23 residual reaches ~47M (~185k after S256 > FP16
+        max 65504). Dividing W1 and residual gates by an extra 8 (effective
+        S2048) keeps the native S256 kernel intact and brings layer 23 residual
+        to ~23k while mean(x^2) >> eps*64 across layers; historical profiles
+        keep 1.
+        """
+        return 8 if self.name == "yicheng-v1116-h16" else 1
 
 
 LEGACY_PROFILE = WallQwen35Profile()
@@ -72,6 +103,13 @@ CES_V1010_CONFIG_SHA256 = "e9afe295772145f0132caeee80a73b24c8fb6977cdcc56a3eb135
 CES_V1010_PROFILE = WallQwen35Profile(
     name="ces-v1010-h16", action_horizon=16, state_bins=512,
     rtc_rope_gap=10, action_normalizer_per_step=True,
+    has_propri_projection=False, embodiment_name="X2 EX001 Desktop",
+    image_processor_resize=True, max_prefix_length=512,
+)
+YICHENG_V1116_CONFIG_SHA256 = "de9bff1075940aa3d81567598e6fbfdac69e6dd7b0956f6a02e561a8a6a7dd72"
+YICHENG_V1116_PROFILE = WallQwen35Profile(
+    name="yicheng-v1116-h16", action_horizon=16, state_bins=512,
+    rtc_rope_gap=10, rtc_max_delay=6, action_normalizer_per_step=True,
     has_propri_projection=False, embodiment_name="X2 EX001 Desktop",
     image_processor_resize=True, max_prefix_length=512,
 )
@@ -128,8 +166,13 @@ The saved effective pipeline overrides the top-level training data resolution.
         )
         frequency_hz = (text.get("freq_mapping") or {}).get("x2_normal", 32)
         horizon = int(task["action_horizon_flow"])
-        is_ces = hashlib.sha256((root / "config.yml").read_bytes()).hexdigest() == CES_V1010_CONFIG_SHA256
-        expected = CES_V1010_PROFILE if is_ces else {16: MIDTRAIN_PROFILE, 32: LEGACY_PROFILE}.get(horizon)
+        config_sha256 = hashlib.sha256((root / "config.yml").read_bytes()).hexdigest()
+        if config_sha256 == CES_V1010_CONFIG_SHA256:
+            expected = CES_V1010_PROFILE
+        elif config_sha256 == YICHENG_V1116_CONFIG_SHA256:
+            expected = YICHENG_V1116_PROFILE
+        else:
+            expected = {16: MIDTRAIN_PROFILE, 32: LEGACY_PROFILE}.get(horizon)
         if expected is None:
             raise ValueError(f"unsupported Wall action horizon {horizon}; expected 16 or 32")
         profile = WallQwen35Profile(

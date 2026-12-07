@@ -507,6 +507,10 @@ struct ModelStaticConfig {
     // and executes every callback. Default false preserves existing models.
     bool clean_recording_skip_preload_callbacks = false;
 
+    // Opt-in boundary flush skips for RPU-produced input / unread cache-only output.
+    bool skip_hidden_in_flush = false;
+    bool skip_output_flush = false;
+
     // Bake the post_fn into the BUILT graph: skip its host re-emission on REPLAY
     // (RhinoVLA vision merger opt-in via RPU_RHINOVLA_VISION_BAKE_MERGER).
     // Requires fast_replay_skip_layer_loop. Default false.

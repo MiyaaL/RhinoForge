@@ -2550,6 +2550,28 @@ void rpu_qwen3_5_vision_set_chunk_size_cap(int64_t handle, int64_t cap);
 // Exact controlled CES envelope setters are cold, before any weight install.
 void rpu_qwen3_5_vision_set_wall_v1010(int64_t handle);
 void rpu_qwen3_5_set_wall_v1010(int64_t handle);
+void rpu_qwen3_5_set_wall_cache_only(int64_t handle, bool enabled);
+void rpu_wall_qwen35_pack_chw_fp16(
+    const at::Tensor& chw, const at::Tensor& out, int64_t row_start, int64_t row_end);
+void rpu_wall_qwen35_hwc_bands_to_chw(
+    at::TensorList bands, const at::Tensor& out_chw);
+void rpu_wall_qwen35_resize_pack_fp16(
+    at::TensorList src_hwc_list,
+    at::IntArrayRef mid_hw,
+    at::IntArrayRef dst_hw,
+    const at::Tensor& out_packed,
+    int64_t num_threads,
+    int64_t stage2_mode);
+void rpu_wall_qwen35_resize_pack_rowptrs_fp16(
+    at::IntArrayRef row_ptr_tables,
+    at::IntArrayRef src_hw,
+    at::IntArrayRef pixel_strides,
+    at::IntArrayRef mid_hw,
+    at::IntArrayRef dst_hw,
+    const at::Tensor& out_packed,
+    int64_t num_threads,
+    int64_t stage2_mode);
+void rpu_wall_qwen35_neon_warmup(int64_t num_threads);
 
 // Debug snapshots (empty until a get_debug_export() forward). dbg_step0 = [N, hidden];
 // dbg_hidden = [num_layers, N, hidden] Phase-2 output;
