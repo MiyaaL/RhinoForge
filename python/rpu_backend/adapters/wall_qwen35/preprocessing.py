@@ -203,6 +203,7 @@ def normalize_vector(
     delta: torch.Tensor,
     *,
     name: str,
+    clamp: bool = True,
 ) -> torch.Tensor:
     fast_value = None
     if isinstance(value, torch.Tensor):
@@ -239,7 +240,8 @@ def normalize_vector(
         normalized /= span
         normalized *= np.float32(2.0)
         normalized -= np.float32(1.0)
-        np.clip(normalized, -1.0, 1.0, out=normalized)
+        if clamp:
+            np.clip(normalized, -1.0, 1.0, out=normalized)
         return torch.from_numpy(normalized)
     tensor = torch.as_tensor(value, dtype=torch.float32, device="cpu")
     if tuple(tensor.shape) == (STATE_DIM,):
@@ -257,12 +259,14 @@ def normalize_vector(
     if bool((delta.resolve_neg().numpy() <= 0).any()):
         raise ValueError(f"{name} normalizer delta must be positive")
     if tensor.requires_grad:
-        return (((tensor - minimum) / delta) * 2.0 - 1.0).clamp(-1.0, 1.0)
+        normalized = ((tensor - minimum) / delta) * 2.0 - 1.0
+        return normalized.clamp(-1.0, 1.0) if clamp else normalized
     normalized = tensor.resolve_neg().numpy() - minimum.resolve_neg().numpy()
     normalized /= delta.resolve_neg().numpy()
     normalized *= np.float32(2.0)
     normalized -= np.float32(1.0)
-    np.clip(normalized, -1.0, 1.0, out=normalized)
+    if clamp:
+        np.clip(normalized, -1.0, 1.0, out=normalized)
     return torch.from_numpy(normalized)
 
 
@@ -1924,6 +1928,7 @@ def prepare_wall_qwen35_input(
     action_horizon: int = ACTION_HORIZON,
     state_bins: int = STATE_BINS,
     image_targets: tuple[int, int, int] = (224, 224, 224),
+    normalizer_clamp: bool | None = None,
     profile=None,
 ) -> WallQwen35PreparedInput:
     """Prepare one exact-profile request; policy image processing uses CPU.
@@ -1943,6 +1948,12 @@ def prepare_wall_qwen35_input(
         )
     embodiment_name = None if profile is None else profile.embodiment_name
     frequency_hz = 32 if profile is None else profile.frequency_hz
+    if normalizer_clamp is None:
+        resolved_clamp = (
+            True if profile is None else bool(getattr(profile, "normalizer_clamp", True))
+        )
+    else:
+        resolved_clamp = bool(normalizer_clamp)
     if tuple(image_targets) != (224, 224, 224):
         raise ValueError("Wall image execution admits three 224-long-edge targets")
 
@@ -2054,7 +2065,9 @@ def prepare_wall_qwen35_input(
     with _profile_scope("wall_qwen35_preprocess_state_preparation"):
         apos_mask = _mask26(agent_pos_mask, name="agent_pos_mask")
         action_mask = _mask26(dof_mask, name="dof_mask")
-        normalized = normalize_vector(state, state_min, state_delta, name="state")
+        normalized = normalize_vector(
+            state, state_min, state_delta, name="state", clamp=resolved_clamp
+        )
         state_bins_values = _digitize_state_bins(normalized, apos_mask, bins=state_bins)
         state_string = " ".join(map(str, state_bins_values))
         prefix, postfix = build_prompt(

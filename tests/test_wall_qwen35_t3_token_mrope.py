@@ -514,9 +514,14 @@ def test_real_yicheng_checkpoint_162_states_bit_exact():
     model_ref = _make_position_model()
     apos = prep._mask26(ol.MASK26, name="agent_pos_mask")
 
+    img_id = proc.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+    neg1_frames = 0
+    fast_frames = 0
     for start in starts:
         state = ol._make_state26(traj_data[start])
-        norm_s = prep.normalize_vector(state, state_min, state_delta, name="state")
+        norm_s = prep.normalize_vector(
+            state, state_min, state_delta, name="state", clamp=YICHENG_V1116_PROFILE.normalizer_clamp
+        )
         bins_vals = prep._digitize_state_bins(norm_s, apos, bins=512)
         s_str = " ".join(map(str, bins_vals))
         instruction = {
@@ -543,7 +548,13 @@ def test_real_yicheng_checkpoint_162_states_bit_exact():
             grids_tuple=grids_t,
             return_fast_meta=True,
         )
-        assert fast_meta is not None
+        has_neg1 = any(b < 0 for b in bins_vals)
+        if has_neg1:
+            neg1_frames += 1
+            assert fast_meta is None
+        else:
+            fast_frames += 1
+            assert fast_meta is not None
         exp_prefix = prep._expand_wall_prefix(prefix, grids_t, 4)
         ref_full = proc.tokenizer(
             [exp_prefix + postfix],
@@ -557,13 +568,19 @@ def test_real_yicheng_checkpoint_162_states_bit_exact():
         assert torch.equal(fast_full.attention_mask, ref_full.attention_mask)
         assert fast_plen == int(ref_pref.input_ids.shape[1])
 
-        image_spans, img_id = fast_meta
         total_len = int(fast_full.input_ids.shape[1])
-        mm_fast = torch.from_numpy(
-            prep._cached_wall_mm_base(image_spans, prep.MAX_SEQ_LENGTH)[:, :total_len].copy(order="C")
-        )
         mm_ref = torch.from_numpy((ref_full.input_ids.numpy() == img_id).astype(np.int32))
-        assert torch.equal(mm_fast, mm_ref)
+        if fast_meta is not None:
+            image_spans, meta_img_id = fast_meta
+            assert meta_img_id == img_id
+            mm_fast = torch.from_numpy(
+                prep._cached_wall_mm_base(image_spans, prep.MAX_SEQ_LENGTH)[:, :total_len].copy(order="C")
+            )
+            assert torch.equal(mm_fast, mm_ref)
+        else:
+            image_spans = None
+            mm_fast = torch.from_numpy((fast_full.input_ids.numpy() == img_id).astype(np.int32))
+            assert torch.equal(mm_fast, mm_ref)
 
         pos_fast = prep._compute_wall_positions(
             model_fast.model,
@@ -573,7 +590,7 @@ def test_real_yicheng_checkpoint_162_states_bit_exact():
             grids,
             image_spans=image_spans,
             grids_tuple=grids_t,
-            all_ones_mask=True,
+            all_ones_mask=(fast_meta is not None),
         )
         pos_ref = model_ref.model.compute_3d_position_ids(
             input_ids=ref_full.input_ids,
@@ -587,3 +604,95 @@ def test_real_yicheng_checkpoint_162_states_bit_exact():
         assert torch.equal(pos_fast, pos_ref)
         assert torch.equal(model_fast.model.rope_deltas, model_ref.model.rope_deltas)
 
+    assert neg1_frames == 43 and fast_frames == 119
+
+
+def test_prepare_wall_qwen35_input_normalizer_clamp_neg1_and_511_parity():
+    tokenizer = _make_qwen35_like_fast_tokenizer()
+    processor = SimpleNamespace(
+        image_processor=_make_image_processor(do_resize=True),
+        tokenizer=tokenizer,
+    )
+    prep._configure_atomic_action_suffix(processor)
+    state_min = torch.full((26,), -1.0, dtype=torch.float32)
+    state_delta = torch.full((26,), 2.0, dtype=torch.float32)
+    mask_np = np.asarray([1.0] * 20 + [0.0] * 6, dtype=np.float32)
+    images = _camera_images()
+    model_fast = _make_position_model()
+    model_ref = _make_position_model()
+
+    # Out-of-range < q001 on first, middle, and last active dims + > q999 on dim 5.
+    state_oob = np.zeros(26, dtype=np.float32)
+    state_oob[0] = -1.5   # normalized = -1.5 -> bin -1 when unclamped, 0 when clamped
+    state_oob[11] = -1.36
+    state_oob[19] = -1.1
+    state_oob[5] = 1.4    # normalized = +1.4 -> bin 511 either way
+
+    base_kwargs = dict(
+        images=images,
+        instruction="Sort the parcel into chute A",
+        state=state_oob,
+        state_min=state_min,
+        state_delta=state_delta,
+        dataset_key="x2_normal",
+        agent_pos_mask=mask_np,
+        dof_mask=mask_np,
+        pixel_dtype=torch.float16,
+    )
+
+    # Yicheng profile disables clamping -> "-1" enters prompt and matches HF tokenizer bit-for-bit.
+    yc_out = prep.prepare_wall_qwen35_input(
+        processor, model_fast, profile=YICHENG_V1116_PROFILE, **base_kwargs
+    )
+    yc_delta = model_fast.model.rope_deltas.clone()
+    yc_ref, yc_ref_delta = _reference_prepare(
+        processor, model_ref, profile=YICHENG_V1116_PROFILE, **base_kwargs
+    )
+    _assert_prepared_bit_exact(yc_out, yc_delta, yc_ref, yc_ref_delta)
+    assert float(yc_out.normalized_state[0, 0, 0]) == pytest.approx(-1.5)
+    assert float(yc_out.normalized_state[0, 0, 5]) == pytest.approx(1.4)
+    decoded_yc = tokenizer.decode(yc_out.input_ids[0].tolist(), skip_special_tokens=False)
+    assert "Proprioception: -1 " in decoded_yc
+    assert " 511 " in decoded_yc
+    assert " -1\n<|im_end|>" in decoded_yc
+
+    # CES v1010 profile keeps clamping -> "-1" becomes "0" and matches HF tokenizer bit-for-bit.
+    ces_out = prep.prepare_wall_qwen35_input(
+        processor, model_fast, profile=CES_V1010_PROFILE, **base_kwargs
+    )
+    ces_delta = model_fast.model.rope_deltas.clone()
+    ces_ref, ces_ref_delta = _reference_prepare(
+        processor, model_ref, profile=CES_V1010_PROFILE, **base_kwargs
+    )
+    _assert_prepared_bit_exact(ces_out, ces_delta, ces_ref, ces_ref_delta)
+    assert float(ces_out.normalized_state[0, 0, 0]) == pytest.approx(-1.0)
+    assert float(ces_out.normalized_state[0, 0, 5]) == pytest.approx(1.0)
+    decoded_ces = tokenizer.decode(ces_out.input_ids[0].tolist(), skip_special_tokens=False)
+    assert "Proprioception: 0 " in decoded_ces
+    assert "-1" not in decoded_ces.split("Proprioception:")[1]
+    assert not torch.equal(yc_out.input_ids, ces_out.input_ids)
+
+    # Explicit normalizer_clamp overrides profile default in both directions.
+    yc_forced_clamp = prep.prepare_wall_qwen35_input(
+        processor, model_fast, profile=YICHENG_V1116_PROFILE, normalizer_clamp=True, **base_kwargs
+    )
+    assert torch.equal(yc_forced_clamp.input_ids, ces_out.input_ids)
+    ces_forced_unclamp = prep.prepare_wall_qwen35_input(
+        processor, model_fast, profile=CES_V1010_PROFILE, normalizer_clamp=False, **base_kwargs
+    )
+    assert torch.equal(ces_forced_unclamp.input_ids, yc_out.input_ids)
+
+    # High-only out-of-range (> q999 -> bin 511, no -1) under Yicheng stays on Level-2 fast path.
+    state_high = np.zeros(26, dtype=np.float32)
+    state_high[5] = 1.8
+    high_kwargs = {**base_kwargs, "state": state_high}
+    high_out = prep.prepare_wall_qwen35_input(
+        processor, model_fast, profile=YICHENG_V1116_PROFILE, **high_kwargs
+    )
+    high_delta = model_fast.model.rope_deltas.clone()
+    high_ref, high_ref_delta = _reference_prepare(
+        processor, model_ref, profile=YICHENG_V1116_PROFILE, **high_kwargs
+    )
+    _assert_prepared_bit_exact(high_out, high_delta, high_ref, high_ref_delta)
+    assert float(high_out.normalized_state[0, 0, 5]) == pytest.approx(1.8)
+    assert " 511 " in tokenizer.decode(high_out.input_ids[0].tolist(), skip_special_tokens=False)

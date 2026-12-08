@@ -31,6 +31,7 @@ class WallQwen35Profile:
     # The two historical profiles retain their original single-resize contract.
     image_processor_resize: bool = False
     max_prefix_length: int = 384
+    normalizer_clamp: bool = True
 
     @property
     def prefix_buckets(self) -> tuple[int, ...]:
@@ -112,6 +113,7 @@ YICHENG_V1116_PROFILE = WallQwen35Profile(
     rtc_rope_gap=10, rtc_max_delay=6, action_normalizer_per_step=True,
     has_propri_projection=False, embodiment_name="X2 EX001 Desktop",
     image_processor_resize=True, max_prefix_length=512,
+    normalizer_clamp=False,
 )
 
 
@@ -137,6 +139,38 @@ def require_ces_v1010_runtime() -> None:
     ready = getattr(native, "_wall_v1010_ready", None)
     if not callable(ready) or not ready():
         raise RuntimeError("CES v1010 requires the matching ABI 11 SDK and source/fusion controls selected before native import")
+
+
+def _resolve_normalizer_clamp(config: dict) -> bool:
+    """Resolve whether normalized proprioception and padding actions clamp to [-1, 1].
+
+    Follows the saved effective Dataset-V2 snapshot first
+    (``data.dataset_config_effective.dataset.globals.normalizer_config.clip``),
+    then ``data.normalizer_config.clip``, then ``disable_normalizer_clamp``
+    (under effective globals, ``data.normalizer_config``, or top-level
+    ``config``), defaulting to ``True``.
+    """
+    data = config.get("data")
+    data = data if isinstance(data, dict) else {}
+    effective = data.get("dataset_config_effective")
+    effective = effective if isinstance(effective, dict) else {}
+    dataset = effective.get("dataset")
+    dataset = dataset if isinstance(dataset, dict) else {}
+    globals_cfg = dataset.get("globals")
+    globals_cfg = globals_cfg if isinstance(globals_cfg, dict) else {}
+    eff_norm = globals_cfg.get("normalizer_config")
+    eff_norm = eff_norm if isinstance(eff_norm, dict) else {}
+    data_norm = data.get("normalizer_config")
+    data_norm = data_norm if isinstance(data_norm, dict) else {}
+    for cfg in (eff_norm, data_norm):
+        clip = cfg.get("clip")
+        if clip is not None:
+            return bool(clip)
+    for cfg in (eff_norm, data_norm, config):
+        disable = cfg.get("disable_normalizer_clamp")
+        if disable is not None:
+            return not bool(disable)
+    return True
 
 
 def read_wall_qwen35_profile(checkpoint: str | Path) -> WallQwen35Profile:
@@ -192,6 +226,7 @@ The saved effective pipeline overrides the top-level training data resolution.
             frequency_hz=int(frequency_hz),
             image_processor_resize=expected.image_processor_resize,
             max_prefix_length=expected.max_prefix_length,
+            normalizer_clamp=_resolve_normalizer_clamp(config),
         )
         if (int(task["action_horizon"]) != horizon
                 or int(dataset["window"]["action_horizon"]) != horizon

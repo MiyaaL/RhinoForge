@@ -773,3 +773,55 @@ def test_digitize_state_matches_the_bucketize_reference_for_other_bin_counts():
             dtype=torch.float32).view(1, 1, 26)
         assert (wall_preprocessing.digitize_state(edges, torch.ones_like(edges), bins=bins)
                 == " ".join(map(str, (torch.bucketize(edges, boundaries, right=True) - 1)[0, 0].tolist())))
+
+
+def test_normalize_vector_clamp_true_and_false_across_all_three_branches():
+    import numpy as np
+
+    minimum = torch.full((26,), -1.0, dtype=torch.float32)
+    delta = torch.full((26,), 2.0, dtype=torch.float32)
+    # Include < q001 (normalized < -1.0), in-range, and > q999 (normalized > +1.0).
+    raw_vals = [-2.5, -1.001, -1.0, 0.0, 1.0, 1.001, 3.25] + [0.25] * 19
+    raw_f32 = torch.tensor(raw_vals, dtype=torch.float32)
+    expected_unclamped = (((raw_f32 - minimum) / delta) * 2.0 - 1.0).view(1, 1, 26)
+    expected_clamped = expected_unclamped.clamp(-1.0, 1.0)
+    assert float(expected_unclamped.min()) < -1.0
+    assert float(expected_unclamped.max()) > 1.0
+
+    # Branch 1: fast CPU float32 NumPy / Tensor path
+    for fast_input in (np.asarray(raw_vals, dtype=np.float32), raw_f32):
+        assert torch.equal(
+            wall_preprocessing.normalize_vector(fast_input, minimum, delta, name="state", clamp=True),
+            expected_clamped,
+        )
+        assert torch.equal(
+            wall_preprocessing.normalize_vector(fast_input, minimum, delta, name="state", clamp=False),
+            expected_unclamped,
+        )
+
+    # Branch 2: requires_grad=True Tensor path
+    grad_clamped_in = raw_f32.clone().requires_grad_(True)
+    out_clamped = wall_preprocessing.normalize_vector(grad_clamped_in, minimum, delta, name="state", clamp=True)
+    assert out_clamped.requires_grad and torch.equal(out_clamped.detach(), expected_clamped)
+    out_clamped.sum().backward()
+    assert grad_clamped_in.grad[0].item() == 0.0 and grad_clamped_in.grad[6].item() == 0.0
+
+    grad_unclamped_in = raw_f32.clone().requires_grad_(True)
+    out_unclamped = wall_preprocessing.normalize_vector(grad_unclamped_in, minimum, delta, name="state", clamp=False)
+    assert out_unclamped.requires_grad and torch.equal(out_unclamped.detach(), expected_unclamped)
+    out_unclamped.sum().backward()
+    assert grad_unclamped_in.grad[0].item() == pytest.approx(1.0)
+    assert grad_unclamped_in.grad[6].item() == pytest.approx(1.0)
+
+    # Branch 3: general non-grad fallback path (Python list, float64 tensor, negated view)
+    neg_input = torch._neg_view(torch.tensor([-v for v in raw_vals], dtype=torch.float32))
+    assert neg_input.is_neg()
+    for fallback_input in (raw_vals, raw_f32.double(), neg_input):
+        assert torch.equal(
+            wall_preprocessing.normalize_vector(fallback_input, minimum, delta, name="state", clamp=True),
+            expected_clamped,
+        )
+        assert torch.equal(
+            wall_preprocessing.normalize_vector(fallback_input, minimum, delta, name="state", clamp=False),
+            expected_unclamped,
+        )

@@ -10,7 +10,7 @@ import torch
 from rpu_backend.adapters.wall_qwen35 import preprocessing
 from rpu_backend.adapters.wall_qwen35.profile import (
     CES_V1010_PROFILE, LEGACY_PROFILE, MIDTRAIN_PROFILE, YICHENG_V1116_PROFILE,
-    require_ces_v1010_runtime,
+    _resolve_normalizer_clamp, read_wall_qwen35_profile, require_ces_v1010_runtime,
 )
 
 
@@ -187,3 +187,85 @@ def test_yicheng_v1116_fp16_scales_preserve_historical_profiles_and_algebra(monk
     ces_wi, ces_wo = action._wall_fp16_io_weights(SimpleNamespace(profile=CES_V1010_PROFILE))
     torch.testing.assert_close(yc_wi[:, :52].float() * 8.0, ces_wi[:, :52].float())
     assert torch.equal(yc_wo, ces_wo)
+
+
+def test_normalizer_clamp_profile_flags_and_config_resolution(tmp_path):
+    import json
+    from pathlib import Path
+    import yaml
+
+    for clamped in (LEGACY_PROFILE, MIDTRAIN_PROFILE, CES_V1010_PROFILE):
+        assert clamped.normalizer_clamp is True
+    assert YICHENG_V1116_PROFILE.normalizer_clamp is False
+
+    # Precedence: effective globals.normalizer_config.clip > data.normalizer_config.clip
+    # > disable_normalizer_clamp (effective globals / data.normalizer_config / top-level) > True.
+    assert _resolve_normalizer_clamp({}) is True
+    assert _resolve_normalizer_clamp({"disable_normalizer_clamp": True}) is False
+    assert _resolve_normalizer_clamp({"disable_normalizer_clamp": False}) is True
+    assert _resolve_normalizer_clamp(
+        {"data": {"normalizer_config": {"disable_normalizer_clamp": True}}}
+    ) is False
+    assert _resolve_normalizer_clamp(
+        {"data": {"normalizer_config": {"clip": True, "disable_normalizer_clamp": True}}}
+    ) is True
+    assert _resolve_normalizer_clamp(
+        {"data": {"normalizer_config": {"clip": False, "disable_normalizer_clamp": False}}}
+    ) is False
+    assert _resolve_normalizer_clamp({
+        "data": {
+            "normalizer_config": {"clip": True, "disable_normalizer_clamp": False},
+            "dataset_config_effective": {"dataset": {"globals": {"normalizer_config": {"clip": False}}}},
+        }
+    }) is False
+    assert _resolve_normalizer_clamp({
+        "data": {
+            "normalizer_config": {"disable_normalizer_clamp": True},
+            "dataset_config_effective": {"dataset": {"globals": {"normalizer_config": {"clip": True}}}},
+        }
+    }) is True
+    assert _resolve_normalizer_clamp({
+        "data": {
+            "normalizer_config": "normalizer_config",
+            "dataset_config_effective": {"dataset": {"globals": {"normalizer_config": "normalizer_config"}}},
+        }
+    }) is True
+
+    # Drift in clip / disable_normalizer_clamp must be rejected for clamped profiles.
+    cfg = {
+        "task": {"action_horizon": 16, "action_horizon_flow": 16,
+                 "dof_config": {"all": 26}, "use_state_string_representation": True},
+        "data": {
+            "normalizer_config": {"disable_normalizer_clamp": True},
+            "dataset_config_effective": {"dataset": {
+                "window": {"action_horizon": 16},
+                "processors": {
+                    "text": {"params": {"embodiment_type_to_name": {"EX001_DESKTOP": MIDTRAIN_PROFILE.embodiment_name}}},
+                    "vision": {"params": {"resolution": dict.fromkeys(preprocessing.DEFAULT_CAMERAS, 224)}},
+                    "epilogue": {"params": {
+                        "state_bins": 512, "max_seq_length": 780,
+                        "use_state_string_representation": True,
+                        "rtc_train": {"max_delay": 8, "rope_gap": 10},
+                    }},
+                },
+                "globals": {"embodiment_type": "EX001_DESKTOP", "normalizer_config": {"clip": False}},
+            }},
+        },
+    }
+    (tmp_path / "config.yml").write_text(yaml.safe_dump(cfg))
+    (tmp_path / "config.json").write_text(json.dumps({"vla_config": {
+        "noise_scheduler": {"num_inference_timesteps": 10}}}))
+    with pytest.raises(ValueError, match="unsupported Wall inference configuration"):
+        read_wall_qwen35_profile(tmp_path)
+
+    # Real checkpoints on host (when present) must resolve exact clamp flags.
+    real_checks = [
+        (Path("/mnt/nvme/miyaa/work/ckpt/qwen35_2B_v1010_midtrain_30k"), CES_V1010_PROFILE, True),
+        (Path("/mnt/nvme/miyaa/work/ckpt/gzw_yc_v1116_meta_v1_c_qspeed_resume10k20k_1203/10_20000"),
+         YICHENG_V1116_PROFILE, False),
+    ]
+    for ckpt_dir, expected_profile, expected_clamp in real_checks:
+        if ckpt_dir.is_dir():
+            loaded = read_wall_qwen35_profile(ckpt_dir)
+            assert loaded == expected_profile
+            assert loaded.normalizer_clamp is expected_clamp

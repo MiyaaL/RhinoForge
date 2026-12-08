@@ -623,6 +623,7 @@ class WallQwen35Runtime:
                 action_horizon=self.action_horizon,
                 state_bins=self.profile.state_bins,
                 image_targets=self.profile.image_targets,
+                normalizer_clamp=getattr(self.profile, "normalizer_clamp", True),
                 profile=self.profile,
             )
 
@@ -776,9 +777,10 @@ class WallQwen35Runtime:
             resolved_noise_seed = None
             noise_source = "explicit"
         noise_snapshot = action.clone()
-        padding_action = (
-            ((-self._action_min) / self._action_delta) * 2.0 - 1.0
-        ).clamp(-1.0, 1.0).view(1, -1, STATE_DIM)
+        padding_action = ((-self._action_min) / self._action_delta) * 2.0 - 1.0
+        if getattr(self.profile, "normalizer_clamp", True):
+            padding_action = padding_action.clamp(-1.0, 1.0)
+        padding_action = padding_action.view(1, -1, STATE_DIM)
         padding_velocity = padding_action - noise_snapshot
         with torch.inference_mode(), _profile_scope(
             "wall_qwen35_action_denoise_loop"

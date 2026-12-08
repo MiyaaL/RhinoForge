@@ -8,7 +8,9 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from rpu_backend.adapters.wall_qwen35.profile import LEGACY_PROFILE, MIDTRAIN_PROFILE, CES_V1010_PROFILE
+from rpu_backend.adapters.wall_qwen35.profile import (
+    LEGACY_PROFILE, MIDTRAIN_PROFILE, CES_V1010_PROFILE, YICHENG_V1116_PROFILE,
+)
 from rpu_backend.adapters.wall_qwen35 import checkpoint as wall_checkpoint
 from rpu_backend.api import WallQwen35ActionOutput, WallQwen35Policy
 
@@ -803,3 +805,96 @@ def test_predict_rejects_bad_request_and_runtime_output() -> None:
             instruction="task",
             proprioception=torch.zeros(26),
         )
+
+
+@pytest.mark.parametrize("profile", [CES_V1010_PROFILE, YICHENG_V1116_PROFILE])
+def test_runtime_prepare_and_padding_action_honor_profile_normalizer_clamp(
+    monkeypatch: pytest.MonkeyPatch,
+    profile,
+) -> None:
+    from rpu_backend.adapters.wall_qwen35 import action as wall_action
+    from rpu_backend.adapters.wall_qwen35 import preprocessing
+    from rpu_backend.adapters.wall_qwen35 import runtime as wall_runtime
+
+    # 1. _prepare forwards normalizer_clamp from profile.
+    prep_calls: list[dict] = []
+    stub_for_prep = SimpleNamespace(
+        _processor=object(), base_model=object(),
+        _state_min=torch.full((26,), -1.0), _state_delta=torch.full((26,), 2.0),
+        dataset_key="x2_normal", robot_id="10070",
+        camera_names=preprocessing.DEFAULT_CAMERAS, max_seq_len=780,
+        _image_executor=None, _image_preprocessor=None,
+        action_horizon=profile.action_horizon, profile=profile,
+    )
+    monkeypatch.setattr(
+        wall_runtime, "prepare_wall_qwen35_input",
+        lambda *_args, **kwargs: prep_calls.append(kwargs) or SimpleNamespace(),
+    )
+    wall_runtime.WallQwen35Runtime._prepare(
+        stub_for_prep, images={}, instruction="sort", state=torch.zeros(26),
+        agent_pos_mask=None, dof_mask=None,
+    )
+    assert len(prep_calls) == 1
+    assert prep_calls[0]["profile"] is profile
+    assert prep_calls[0]["normalizer_clamp"] is profile.normalizer_clamp
+
+    # 2. predict_action_chunk gates padding_action clamping on profile.normalizer_clamp.
+    h = profile.action_horizon
+    action_min = torch.full((h, 26), -1.0, dtype=torch.float32)
+    action_delta = torch.full((h, 26), 2.0, dtype=torch.float32)
+    # Emulate Yicheng active rotation dims where normalized(0.0) ~= -8.54.
+    action_min[:, 3] = 0.754
+    action_delta[:, 3] = 0.200
+    action_min[:, 20:] = 0.0
+    action_delta[:, 20:] = 1.0  # normalized(0.0) == -1.0 on inactive dims
+
+    noise = torch.full((1, h, 26), 0.25, dtype=torch.float32)
+    dof_mask = torch.tensor([1.0] * 20 + [0.0] * 6, dtype=torch.float32).view(1, 1, 26)
+    captured: dict = {}
+
+    def fake_action_loop(_expert, **kwargs):
+        captured.update(kwargs)
+        # Verify FP16 packing and host Euler step stay finite and well-behaved.
+        _, _, packed_pad = wall_action._pack_wall_fp16_loop_inputs(
+            kwargs["action"], kwargs["dof_mask"], kwargs["padding_velocity"]
+        )
+        assert torch.isfinite(packed_pad).all()
+        step_out = wall_action.wall_qwen35_host_euler_step(
+            kwargs["action"], torch.zeros_like(kwargs["action"]),
+            kwargs["dof_mask"], kwargs["padding_velocity"], delta_t=0.25,
+        )
+        assert torch.isfinite(step_out).all()
+        return kwargs["action"].clone()
+
+    monkeypatch.setattr(
+        wall_runtime, "_wall_modules",
+        lambda: (None, SimpleNamespace(run_wall_qwen35_action_loop=fake_action_loop)),
+    )
+    prepared = SimpleNamespace(
+        dof_mask=dof_mask,
+        action_position_ids=torch.zeros((3, 1, h), dtype=torch.int64),
+        prefix_length=442,
+    )
+    rt = SimpleNamespace(
+        _installed=True, _closed=False, rtc_enabled=False,
+        action_horizon=h, profile=profile,
+        _action_min=action_min, _action_delta=action_delta,
+        action_expert=SimpleNamespace(_rpu_qwen3_5=SimpleNamespace(action_prefix_bucket=448)), base_model=object(),
+        wall_qwen35_opt=True, action_precision="fp16",
+        num_flow_steps=profile.default_num_flow_steps,
+        _prepare=lambda **_kw: prepared,
+        _build_prefix=lambda _p: object(),
+    )
+    wall_runtime.WallQwen35Runtime.predict_action_chunk(
+        rt, images={}, instruction="sort", state=torch.zeros(26),
+        initial_noise=noise,
+    )
+    expected_pad = ((-action_min) / action_delta) * 2.0 - 1.0
+    if profile.normalizer_clamp:
+        expected_pad = expected_pad.clamp(-1.0, 1.0)
+    expected_pv = expected_pad.view(1, h, 26) - noise
+    torch.testing.assert_close(captured["padding_velocity"], expected_pv)
+    if profile.normalizer_clamp:
+        assert float(captured["padding_velocity"][0, 0, 3]) == pytest.approx(-1.25)
+    else:
+        assert float(captured["padding_velocity"][0, 0, 3]) == pytest.approx(-8.79)
