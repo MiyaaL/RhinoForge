@@ -171,20 +171,22 @@ def test_precision_resolution_and_fallback(monkeypatch):
         wall_mx.resolve_lang_precision("fp8_w8a8")
 
 
+@pytest.mark.parametrize("prec", ["w8", "rpu_c3"])
 @pytest.mark.parametrize("script,fn,prefix", [
     ("scripts/yicheng_profile.sh", "yicheng_precision", "YICHENG"),
     ("scripts/shunfeng_profile.sh", "shunfeng_precision", "SHUNFENG"),
 ])
-def test_profile_scripts_rpu_c3_contract(script, fn, prefix):
-    """--prec rpu_c3 maps to Action=mxint8, Vision=fp8_w8a8, Lang=fp8_w8a8."""
+def test_profile_scripts_w8_contract(script, fn, prefix, prec):
+    """--prec w8 (and compat alias rpu_c3) maps to Action=mxint8+SPM, Vision=fp8_w8a8, Lang=fp8_w8a8."""
     cmd = (
-        f'source "{ROOT / script}" && {fn} rpu_c3 && '
+        f'source "{ROOT / script}" && {fn} {prec} && '
         f'printf "%s\\n" "${{{prefix}_PRECISION_ENV[@]}}" -- "${{{prefix}_PRECISION_ARGS[@]}}"'
     )
     out = subprocess.run(["bash", "-c", cmd], check=True, capture_output=True, text=True).stdout.splitlines()
     assert "RPU_WALL_QWEN35_ACTION_PRECISION=mxint8" in out
     assert "RPU_WALL_QWEN35_VISION_PRECISION=fp8_w8a8" in out
     assert "RPU_WALL_QWEN35_LANG_PRECISION=fp8_w8a8" in out
+    assert "RPU_WALL_QWEN35_ACTION_SPM_W=1" in out
     assert "--action-precision" in out and "mxint8" in out
 
 

@@ -34,7 +34,7 @@ FORWARD=()
 while (($#)); do
     case "$1" in
         --prec)
-            [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16, action_mxint8, mxint8 or rpu_c3' >&2; exit 2; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16, action_mxint8, mxint8 or w8' >&2; exit 2; }
             PRECISION="$2"; shift 2 ;;
         --prec=*) PRECISION="${1#--prec=}"; shift ;;
         --nfe)
@@ -63,7 +63,7 @@ for argument in "$@"; do
             printf '%s\n' '冻结 metadata 来自 openloop_meta.json；输出 run.log、report.json、meta.json 和预测/GT。'
             printf '%s\n' '运行配置与 start_server_yicheng.sh 共用 scripts/yicheng_profile.sh（checkpoint、步数、RPU 开关、rpu_ops 库），'
             printf '%s\n' '但 open-loop 不含 RTC、使用 episode 自带任务文本。沿用下列基础选项；--check/--dry-run 仅做板外输入检查。'
-            printf '%s\n' '  --prec fp16|action_mxint8|mxint8|rpu_c3  精度（默认 fp16；rpu_c3 = Vision+Lang FP8 W8A8 + Action MXINT8）'
+            printf '%s\n' '  --prec fp16|action_mxint8|mxint8|w8  精度（默认 fp16；w8 = Vision+Lang FP8 W8A8 + Action MXINT8 + SPM）'
             printf '%s\n' "  --nfe N                  冷启动 Euler 步数 1..10（默认 ${YICHENG_FLOW_STEPS}，即 profile 的 YICHENG_FLOW_STEPS）"
             printf '%s\n' 'Profiling 默认关闭，指定目录才开启对应的 profile（会拉长时延，最终时延请不带 profiling 重跑）：'
             printf '%s\n' '  --torch-profile-dir DIR  每个请求一个 Torch trace'

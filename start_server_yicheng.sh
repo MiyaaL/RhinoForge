@@ -33,7 +33,7 @@ ACTION=start
 
 usage() {
     cat <<EOF
-Usage: start_server_yicheng.sh [--prec fp16|action_mxint8|mxint8|rpu_c3] [--nfe N] [--dump] [--dump-dir DIRECTORY] [--stop] [--check]
+Usage: start_server_yicheng.sh [--prec fp16|action_mxint8|mxint8|w8] [--nfe N] [--dump] [--dump-dir DIRECTORY] [--stop] [--check]
 
 Start the RPU Yicheng (16685) package-sorting service
 (ws://0.0.0.0:43001, health http://127.0.0.1:43001/healthz).
@@ -42,7 +42,7 @@ Default: dump disabled; --dump-dir also enables dump.
 Dump directory must be under /mnt/nvme/miyaa/work/openloop.
 An already-running server must be stopped before changing dump, precision or NFE.
 
---prec fp16 (default), action_mxint8 (Action-only MXINT8 W8A16), mxint8 (Action+Vision MXINT8), or rpu_c3 (Vision+Lang FP8 W8A8 + Action MXINT8).
+--prec fp16 (default), action_mxint8 (Action-only MXINT8 W8A16), mxint8 (Action+Vision MXINT8), or w8 (Vision+Lang FP8 W8A8 + Action MXINT8 + SPM).
 --nfe N: cold Euler step count 1..10 (default: the profile's ${YICHENG_FLOW_STEPS}). The frozen
 checkpoint serves any count; client async_params.num_flow_steps must match --nfe.
 
@@ -62,7 +62,7 @@ while (( $# )); do
             [[ $# -ge 2 && -n "$2" ]] || { echo '--dump-dir requires a directory' >&2; exit 2; }
             SERVER_DUMP_ENABLED=1; SERVER_DUMP_DIR="$2"; shift 2 ;;
         --prec)
-            [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16, action_mxint8, mxint8 or rpu_c3' >&2; exit 2; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16, action_mxint8, mxint8 or w8' >&2; exit 2; }
             PRECISION="$2"; shift 2 ;;
         --prec=*) PRECISION="${1#--prec=}"; shift ;;
         --nfe)
@@ -195,10 +195,11 @@ elif act_running == "mxint8" and vis_running == "fp16" and lang_running == "fp16
 elif act_running == "mxint8" and vis_running == "mxint8" and lang_running == "fp16":
     running = "mxint8"
 elif act_running == "mxint8" and vis_running == "fp8_w8a8" and lang_running == "fp8_w8a8":
-    running = "rpu_c3"
+    running = "w8"
 else:
     running = f"act={act_running},vis={vis_running},lang={lang_running}"
-if running != sys.argv[5]:
+want_prec = "w8" if sys.argv[5] == "rpu_c3" else sys.argv[5]
+if running != want_prec:
     print(f"Server already running with --prec {running}; stop it after the current test, then restart with --prec {sys.argv[5]}.")
     raise SystemExit(3)
 steps = argv[argv.index("--num-flow-steps") + 1] if "--num-flow-steps" in argv else "8"

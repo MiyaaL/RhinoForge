@@ -56,14 +56,15 @@ shunfeng_precision() {
                 "RPU_WALL_QWEN35_LANG_PRECISION=fp16"
             )
             SHUNFENG_PRECISION_ARGS=(--action-precision mxint8) ;;
-        rpu_c3)
+        w8|rpu_c3)
             SHUNFENG_PRECISION_ENV=(
                 "RPU_WALL_QWEN35_ACTION_PRECISION=mxint8"
                 "RPU_WALL_QWEN35_VISION_PRECISION=fp8_w8a8"
                 "RPU_WALL_QWEN35_LANG_PRECISION=fp8_w8a8"
+                "RPU_WALL_QWEN35_ACTION_SPM_W=${RPU_WALL_QWEN35_ACTION_SPM_W:-1}"
             )
             SHUNFENG_PRECISION_ARGS=(--action-precision mxint8) ;;
-        *) echo "--prec must be fp16, action_mxint8, mxint8 or rpu_c3, got: ${1:-<empty>}" >&2; return 2 ;;
+        *) echo "--prec must be fp16, action_mxint8, mxint8 or w8, got: ${1:-<empty>}" >&2; return 2 ;;
     esac
 }
 
