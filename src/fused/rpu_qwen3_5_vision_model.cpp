@@ -2052,6 +2052,38 @@ std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(const LayoutContext&
             {"oproj",     spatial_res, 7, 9, StorageClass::Temp, 0, nullptr, KVIN},
             {"fc1",       spatial_fc1, 8, 9, StorageClass::Temp, 0, nullptr, KVIN},
         };
+    } else if (wall_vision_fp8_w8a8_ && source && fused) {
+        // Single-chunk fused Vision FP8 W8A8 (dynamic_config enforces num_chunks==1):
+        //   - Phase 1..2a: LN1 writes input_norm -> fp8_quant_rows writes fp8_act_q/sa (input_norm dead after 2a)
+        //   - Phase 2b..3: qkv_rope_fp8 writes q/k/v (reuses oproj, dead until 4) -> flash_attn writes sdpa_out (reuses input_norm, dead 3..4)
+        //   - Phase 4:     vision_o_fp8 reads sdpa_out -> fp8_act_q/sa -> writes oproj (q/k/v dead)
+        //   - Phase 5:     AR+LN2 reads oproj + residual1 -> writes input_norm + fp8_act_q/sa (residual1 dead 6..7)
+        //   - Phase 6..7:  up_gelu_fp8 writes fc1 (aliases dead residual1 when Temp) -> down_fp8 writes oproj
+        //   - Phase 8:     AR+LN1 / reduce reads oproj + input_norm -> overwrites residual1 + fp8_act_q/sa
+        // Exact temp peak = residual1 + fp8_act_q/sa + oproj + input_norm = 6,336,000 B (6.04 MiB),
+        // leaving >193 KiB headroom even when Action MXINT8 SPM weights (811 KiB) are co-resident.
+        const bool res_persist = source_persistent_scratch();
+        // Zero-fragmentation placement (plan_temporary_aliased sorts by first_step):
+        //   [0, 1.80M)    residual1 (1..9)  aliased by fc1 (6..7, when Temp)
+        //   [1.80M,2.73M) fp8_act_q/sa (1..9)
+        //   [2.73M,4.53M) input_norm (1..9) aliased by sdpa_out (3..4)
+        //   [4.53M,6.34M) oproj (4..9)      reuses q/k/v/sdpa_tmp (2..3)
+        // Exact temp peak = 6,336,000 B (6.04 MiB <= 6,529,792 B with Action SPM).
+        decls = {
+            {"residual1", res_persist ? A(3 * WALL_SPATIAL_MAX_IMAGE_PATCHES * h * DWIDTH) : res,
+                1, 9, res_persist ? StorageClass::Persistent : StorageClass::Temp, 0, nullptr, ALL},
+            {"fc1",        res_persist ? fc1 : 0, 6, 7, StorageClass::Temp, 0, res_persist ? nullptr : "residual1", ALL},
+            {"fp8_act_q",  A(cs * h),   1, 9, StorageClass::Temp, 0, nullptr, ALL},
+            {"fp8_act_sa", A(cs * 32),  1, 9, StorageClass::Temp, 0, nullptr, ALL},
+            {"input_norm", res,         1, 9, StorageClass::Temp, 0, nullptr, ALL},
+            {"sdpa_out",   0,           3, 4, StorageClass::Temp, 0, "input_norm", ALL},
+            {"q",          qkv,         2, 3, StorageClass::Temp, 0, nullptr, ALL},
+            {"k",          qkv,         2, 3, StorageClass::Temp, 0, nullptr, ALL},
+            {"v",          qkv,         2, 3, StorageClass::Temp, 0, nullptr, ALL},
+            {"q_comp",     0,           3, 3, StorageClass::Temp, 0, "q",     ALL},
+            {"sdpa_tmp",   sdpa_tmp,    3, 3, StorageClass::Temp, 0, nullptr, ALL},
+            {"oproj",      res,         4, 9, StorageClass::Temp, 0, nullptr, ALL},
+        };
     } else {
         decls = {
             // ALL：Phase1 LN 读 residual1/写 input_norm；Phase2 残差读写两者。

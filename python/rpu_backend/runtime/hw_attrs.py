@@ -214,6 +214,8 @@ INTERNAL_HW_ATTRS_TRANSITIONAL: frozenset[str] = frozenset({
     "_rpu_vision_mxint8_snapshot",
     "_rpu_vision_merger_mxint8_raw",
     "_rpu_vision_mxint8_weights",
+    "_rpu_lang_fp8_weights",
+    "_rpu_vision_fp8_weights",
     "_rpu_vision_kv_cache",
     "_rpu_vision_packed_spatial",
     "_rpu_vision_source",

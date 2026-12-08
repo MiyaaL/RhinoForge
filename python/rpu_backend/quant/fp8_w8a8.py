@@ -150,6 +150,8 @@ def _quantize_rows_impl(x: torch.Tensor):
     y = (y.to(torch.float32) * p1_h[:, None].to(torch.float32)).to(torch.float16)
     y = (y.to(torch.float32) * inv_m_h[:, None].to(torch.float32)).to(torch.float16)
     y = y.clamp(-CLAMP_MAX, CLAMP_MAX)
+    # RPU VALU add(..., +0.0) canonicalizes -0.0 -> +0.0 (IEEE 754).
+    y = torch.where(y == 0, torch.zeros_like(y), y)
     q = rpu_hw_half_to_fp8_e4m3fn(y)
 
     act_factor_h = torch.tensor(ACT_SCALE_FACTOR, dtype=torch.float16).to(torch.float32)
@@ -169,17 +171,17 @@ def quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 def quantize_col_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize logical col-parallel [N, K] FP16 -> (q_ddr uint8, ws_ddr uint8).
 
-    DDR layouts:
-      - q_ddr:  [N/128, K/16, 8, 16, 16] uint8 -> flat N*K bytes
+    DDR layouts (32B-paired K tiles for full DDR VLD bandwidth):
+      - q_ddr:  [N/128, K/32, 8, 16, 32] uint8 -> flat N*K bytes
       - ws_ddr: [N/128, 8, 16, 16] float16 -> flat N*32 bytes
     """
     n, k = weight.shape
-    if n % 128 != 0 or k % 16 != 0:
-        raise ValueError(f"col weight must have N%128==0 and K%16==0, got {(n, k)}")
+    if n % 128 != 0 or k % 32 != 0:
+        raise ValueError(f"col weight must have N%128==0 and K%32==0, got {(n, k)}")
     q, _, sw = _quantize_rows_impl(weight)  # q: [N, K], sw: [N]
-    nj, kc = n // 128, k // 16
+    nj, kc = n // 128, k // 32
     q_ddr = (
-        q.view(8, nj, 16, kc, 16)
+        q.view(8, nj, 16, kc, 32)
         .permute(1, 3, 0, 2, 4)
         .contiguous()
         .reshape(-1)
@@ -198,21 +200,21 @@ def quantize_col_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
 def quantize_row_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize logical row-parallel [N, K] FP16 with per-(core, ch) scaling.
 
-    DDR layouts:
-      - q_ddr:  [N/16, K_core/16, 8, 16, 16] uint8 -> flat N*K bytes
+    DDR layouts (32B-paired K tiles for full DDR VLD bandwidth):
+      - q_ddr:  [N/16, K_core/32, 8, 16, 32] uint8 -> flat N*K bytes
       - ws_ddr: [N/16, 8, 16, 16] float16 -> flat N*256 bytes
     """
     n, k = weight.shape
-    if n % 16 != 0 or k % 128 != 0:
-        raise ValueError(f"row weight must have N%16==0 and K%128==0, got {(n, k)}")
+    if n % 16 != 0 or k % 256 != 0:
+        raise ValueError(f"row weight must have N%16==0 and K%256==0, got {(n, k)}")
     nblocks = n // 16
     k_core = k // 8
-    kc = k_core // 16
+    kc = k_core // 32
     # Quantize each (row, core) K/8 slice independently: [N * 8, K_core]
     w_slices = weight.to(device="cpu", dtype=torch.float16).view(n, 8, k_core).reshape(n * 8, k_core)
     q_slices, _, sw_slices = _quantize_rows_impl(w_slices)
     q_ddr = (
-        q_slices.view(nblocks, 16, 8, kc, 16)
+        q_slices.view(nblocks, 16, 8, kc, 32)
         .permute(0, 3, 2, 1, 4)
         .contiguous()
         .reshape(-1)
@@ -241,9 +243,9 @@ def gemm_core_ref(
     """Per-core FP8 W8A8 GEMM reference matching hardware FP32 VMAT + FP16 epilogue."""
     m, k_local = qa.shape
     nt = n_local // 16
-    kc = k_local // 16
+    kc = k_local // 32
     af = fp8_e4m3fn_to_float(qa)  # [M, K_local]
-    w_tiles = qw_ddr.view(nt, kc, 8, 16, 16)[:, :, core, :, :]  # [nt, kc, 16, 16]
+    w_tiles = qw_ddr.view(nt, kc, 8, 16, 32)[:, :, core, :, :]  # [nt, kc, 16, 32]
     wf = fp8_e4m3fn_to_float(w_tiles.permute(0, 2, 1, 3).reshape(n_local, k_local))
     acc = af @ wf.t()  # [M, N_local] in FP32
     r_h = (acc * VMAT_SCALE_ALLCH).to(torch.float16)

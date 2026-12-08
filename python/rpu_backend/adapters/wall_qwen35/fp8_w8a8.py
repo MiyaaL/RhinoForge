@@ -83,12 +83,37 @@ def expected_lang_device_bytes(snapshot: dict[str, torch.Tensor]) -> dict[str, t
 
 def _compare_bytes(label: str, got: torch.Tensor, want: torch.Tensor) -> None:
     got_cpu = got.to("cpu").reshape(-1)
-    if got_cpu.shape != want.shape or not torch.equal(got_cpu, want):
-        bad = int((got_cpu != want).sum()) if got_cpu.shape == want.shape else -1
-        raise RuntimeError(
-            f"{label}: device FP8 bytes differ from CPU reference "
-            f"({bad} of {want.numel()} bytes)"
+    if got_cpu.shape == want.shape and torch.equal(got_cpu, want):
+        return
+    if got_cpu.shape == want.shape and label.endswith("_scale"):
+        # RPU VALU FP16 mul performs 11-bit normal rounding before subnormal
+        # shift (e.g. 642.5625*2^-24 -> 642.5 -> RNE 0x0282 vs single-round 0x0283).
+        # Require 100% bit-exactness on all normal scales and allow <=1 ULP only
+        # when both values are FP16 subnormals (< 0x0400, i.e. < 6.1e-5).
+        g16 = got_cpu.view(torch.uint16).to(torch.int32)
+        w16 = want.view(torch.uint16).to(torch.int32)
+        diff = g16 != w16
+        sub_1ulp = ((g16 & 0x7FFF) < 0x0400) & ((w16 & 0x7FFF) < 0x0400) & ((g16 - w16).abs() <= 1) & ((g16 >> 15) == (w16 >> 15))
+        if bool((~diff | sub_1ulp).all()):
+            return
+    bad = int((got_cpu != want).sum()) if got_cpu.shape == want.shape else -1
+    detail = ""
+    if got_cpu.shape == want.shape:
+        idx = torch.nonzero(got_cpu != want, as_tuple=False).reshape(-1)[:8].tolist()
+        detail = " samples=" + ",".join(
+            f"@{i}:got=0x{int(got_cpu[i]):02x}/want=0x{int(want[i]):02x}" for i in idx
         )
+        if label.endswith("_scale"):
+            g16 = got_cpu.view(torch.uint16)
+            w16 = want.view(torch.uint16)
+            i16 = torch.nonzero(g16 != w16, as_tuple=False).reshape(-1)[:4].tolist()
+            detail += " fp16=" + ",".join(
+                f"@{i}:got=0x{int(g16[i]):04x}/want=0x{int(w16[i]):04x}" for i in i16
+            )
+    raise RuntimeError(
+        f"{label}: device FP8 bytes differ from CPU reference "
+        f"({bad} of {want.numel()} bytes){detail}"
+    )
 
 
 def verify_vision_device_weights(

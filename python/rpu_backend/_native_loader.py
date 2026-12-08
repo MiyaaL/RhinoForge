@@ -415,6 +415,7 @@ def load_cpp_extension(
                 "_source_action_fusion_enabled",
                 "_source_action_fusion_rtc_available",
                 "_source_action_mxint8_available",
+                "_source_action_mxint8_spm_available",
                 "_source_action_rows_available",
                 "_source_action_normalization_scale_available",
                 "_source_action_prefix_enabled",
@@ -427,6 +428,8 @@ def load_cpp_extension(
                 "_source_lang_planar_available",
                 "_source_lang_compact_qkv_available",
                 "_source_vision_mxint8_available",
+                "_source_vision_fp8_w8a8_available",
+                "_source_lang_fp8_w8a8_available",
                 "_wall_v1010_ready",
             }:
                 setattr(cpp_ext, name, getattr(extension, name))
