@@ -203,3 +203,98 @@ def test_native_mxint8_contract_is_wired():
                  "action_gate_up_silu_mxint8_m16n256k1024", "action_qkv_rope_mxint8_m16k1024",
                  "action_down_allreduce_rmsnorm_mxint8_m16n1024k256"):
         assert f'"{name}"' in cache
+
+
+def test_action_spm_w_env_resolution_and_budget(monkeypatch):
+    from rpu_backend.adapters.wall_qwen35 import mxint8 as wall_mx
+    monkeypatch.delenv(wall_mx.ACTION_SPM_W_ENV, raising=False)
+    assert wall_mx.resolve_action_w_spm_layers() == ()
+    monkeypatch.setenv(wall_mx.ACTION_SPM_W_ENV, "0")
+    assert wall_mx.resolve_action_w_spm_layers() == ()
+    monkeypatch.setenv(wall_mx.ACTION_SPM_W_ENV, "1")
+    assert wall_mx.resolve_action_w_spm_layers() == (0,)
+    assert wall_mx.action_w_spm_bytes((0,)) == 811_008
+    monkeypatch.setenv(wall_mx.ACTION_SPM_W_ENV, "4,0,2,1,3")
+    assert wall_mx.resolve_action_w_spm_layers() == (0, 1, 2, 3, 4)
+    assert wall_mx.action_w_spm_bytes((0, 1, 2, 3, 4)) == 4 * 811_008 + 2_162_688
+    assert wall_mx.action_w_spm_bytes((0, 1, 2, 3, 4)) <= wall_mx.ACTION_SPM_W_CEILING_BYTES
+    monkeypatch.setenv(wall_mx.ACTION_SPM_W_ENV, "3,7,11")  # 3 full layers = 6,488,064 > 6 MiB
+    with pytest.raises(ValueError, match="staging ceiling"):
+        wall_mx.resolve_action_w_spm_layers()
+    monkeypatch.setenv(wall_mx.ACTION_SPM_W_ENV, "24")
+    with pytest.raises(ValueError, match="out of range"):
+        wall_mx.resolve_action_w_spm_layers()
+
+
+def test_w_spm_layers_opt_in_is_gated_and_validated(monkeypatch):
+    expert = action.WallQwen35ActionModule()
+    monkeypatch.setattr(action, "require_wall_fp16_loop_runtime", lambda *_a, **_kw: None)
+    with pytest.raises(ValueError, match="w_spm_layers requires action_precision"):
+        action.patch_wall_qwen35_action_for_rpu(expert, w_spm_layers=[3])
+    monkeypatch.setattr(action, "_require_wall_mxint8_runtime", lambda *_a: None)
+    with pytest.raises(ValueError, match="one-graph"):
+        action.patch_wall_qwen35_action_for_rpu(
+            expert, action_precision="mxint8", one_graph=False, w_spm_layers=[3]
+        )
+    with pytest.raises(ValueError, match="integers"):
+        action.patch_wall_qwen35_action_for_rpu(
+            expert, action_precision="mxint8", w_spm_layers=[3, "7"]
+        )
+    with pytest.raises(ValueError, match="must index the 24 Action layers"):
+        action.patch_wall_qwen35_action_for_rpu(
+            expert, action_precision="mxint8", w_spm_layers=[3, 24]
+        )
+    with pytest.raises(ValueError, match="at least one layer"):
+        action.patch_wall_qwen35_action_for_rpu(
+            expert, action_precision="mxint8", w_spm_layers=[]
+        )
+    assert not getattr(expert, "_wall_qwen35_install_started", False)
+
+
+def test_installed_w_spm_selection_is_cold(monkeypatch):
+    from types import SimpleNamespace
+    expert = action.WallQwen35ActionModule()
+    expert._wall_qwen35_action_ready = True
+    expert._rpu_qwen3_5 = SimpleNamespace(
+        action_graph_cache=object(), action_one_graph=True, action_rtc_enabled=False,
+        action_num_flow_steps=10, action_precision="mxint8", action_w_spm_layers=(0,),
+    )
+    monkeypatch.setattr(action, "require_wall_fp16_loop_runtime", lambda *_a, **_kw: None)
+    monkeypatch.setattr(action, "_source_action_prefix_selected", lambda: False)
+    monkeypatch.setattr(action, "_require_wall_mxint8_runtime", lambda *_a: None)
+    assert (
+        action.patch_wall_qwen35_action_for_rpu(expert, action_precision="mxint8", w_spm_layers=[0])
+        is expert
+    )
+    with pytest.raises(RuntimeError, match="SPM weight residency cannot change"):
+        action.patch_wall_qwen35_action_for_rpu(
+            expert, action_precision="mxint8", w_spm_layers=[0, 1]
+        )
+
+
+def test_native_w_spm_contract_is_wired():
+    model = (ROOT / "src/fused/rpu_qwen3_5_model.cpp").read_text()
+    header = (ROOT / "src/fused/rpu_qwen3_5_model.h").read_text()
+    source = (ROOT / "src/fused/rpu_qwen3_5_action_source.h").read_text()
+    assert "void enable_wall_action_w_spm(at::IntArrayRef staged_layers);" in header
+    assert "void stage_action_w_spm();" in header
+    for guard in (
+        "wall_action_mxint8_",
+        "mxint8_spm_available()",
+        "get_last_resolved_chunk_size() == 0",
+        "staging ceiling of the 7.9 MiB per-core SPM budget",
+        "SPM_ALLOC.persistent_generation()",
+        "StorageClass::Persistent",
+    ):
+        assert guard in model
+    assert model.count('addr(0, "action_mx_w")') >= 4
+    for call in ("gate_up_silu_mxint8_spm(", "qkv_rope_mxint8_spm(", "down_allreduce_rmsnorm_mxint8_spm("):
+        assert f"qwen35_action_source::{call}" in model and f"inline void {call}" in source
+    cache = (ROOT / "src/core/rpu_kernel_cache.inc").read_text()
+    for name in ("action_gate_up_silu_mxint8_m16n256k1024_spm",
+                 "action_qkv_rope_mxint8_m16k1024_spm",
+                 "action_down_allreduce_rmsnorm_mxint8_m16n1024k256_spm"):
+        assert f'"{name}"' in cache
+    cmake = (ROOT / "src/CMakeLists.txt").read_text()
+    assert "RPU_OPS_HAS_ACTION_MXINT8_SPM" in cmake
+    assert "RPU_HAS_SOURCE_ACTION_MXINT8_SPM" in cmake

@@ -99,7 +99,8 @@ public:
  SdpaConfig make_sdpa_config(int mask=1) const {
    return {SdpaKernelType::FLASH_ATTN_SPM,256,8,8,8,mask};
  }
- bool action_mode_=false, wall_action_mode_=false, wall_action_fusion_=false, wall_action_mxint8_=false, wall_lang_fp8_w8a8_=false;
+ bool action_mode_=false, wall_action_mode_=false, wall_action_fusion_=false, wall_action_mxint8_=false, wall_lang_fp8_w8a8_=false, wall_action_w_spm_=false;
+ int64_t action_w_stage_bytes_=0;
  bool wall_v1010_profile_=false;
  int64_t wall_max_prefix_rows() const { return wall_v1010_profile_ ? 512 : 384; }
  bool wall_action_rtc_enabled_=false, has_mrope_=true, has_qk_norm_=true, has_gdn_=true;
@@ -146,9 +147,10 @@ int main(int argc,char** argv) {
  if(mode=="ces_fp8" || mode=="fused_fp8") m.wall_lang_fp8_w8a8_=true;
  if(mode=="unfused") fusion_enabled=false;
  if(mode=="reference") { fusion_enabled=false; source_enabled=false; }
- if(mode=="action" || mode=="action_mxint8") {
+ if(mode=="action" || mode=="action_mxint8" || mode=="action_w_spm_1") {
    m.action_mode_=m.wall_action_mode_=m.wall_action_fusion_=true;
-   m.wall_action_mxint8_=mode=="action_mxint8";
+   m.wall_action_mxint8_=mode!="action";
+   if(mode=="action_w_spm_1") { m.wall_action_w_spm_=true; m.action_w_stage_bytes_=811008; }
    m.has_gdn_=false; m.h_=1024; m.intermediate_=2048; m.action_len_=rows;
    m.action_prefix_mask_.present=m.action_input_w_.present=true;
  }
@@ -272,3 +274,15 @@ def test_ces_fp8_w8a8_fits_within_zero_peak_budget(planner_probe, rows, fp16_pea
     available = 8_387_584 - (501_760 + 290_816 + 188_672) - 65_536
     assert available - peak >= 65_536, f"rows={rows}: peak={peak}, available={available}"
     assert peak <= fp16_peak + 131_072, f"rows={rows}: peak={peak} vs fp16={fp16_peak}"
+
+
+def test_action_w_spm_co_residency_with_m464_and_m448(planner_probe):
+    """Verify 1 staged identity layer (811,008 B) co-resides cleanly with Yicheng M464 & M448."""
+    assert planner_probe(16, "action_w_spm_1") == (289_280,)
+    # Co-resident persistent = Vision (501,760) + Lang (290,816) + Action base (188,672) + 1 identity layer (811,008)
+    persistent_total = 501_760 + 290_816 + 188_672 + 811_008
+    available = 8_387_584 - persistent_total - 65_536
+    # Verify M464 (Yicheng production bucket) and M448 both fit comfortably with >112 KiB headroom
+    for rows in (448, 464):
+        peak, _ = planner_probe(rows, "ces_fp8")
+        assert available - peak >= 100_000, f"rows={rows}: peak={peak}, avail={available}"

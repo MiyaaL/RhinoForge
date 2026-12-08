@@ -1390,6 +1390,8 @@ void Qwen3_5VisionModel::emit_kv_first_body(int layer_idx, const ChunkInfo& chun
         // their only SPM store (bit-identical to vision_qkv + 2 x rope_f16).
         namespace source = qwen35_vision_source;
         TORCH_CHECK(cur_pos == 0, "fused Vision Q/K/V+RoPE requires one chunk at position 0");
+        const bool fp8_ln1_prequant =
+            layer_idx > 0 && source::fused_reduce_norm(seq_len) && source::fp8_ar_ln_available();
         if (!(wall_vision_fp8_w8a8_ && source::qkv_rope_fp8(
                   vision_fp8_[layer_idx].qkv, vision_fp8_[layer_idx].qkv_scale,
                   addr_offset("q").value, addr_offset("input_norm").value,
@@ -1397,7 +1399,8 @@ void Qwen3_5VisionModel::emit_kv_first_body(int layer_idx, const ChunkInfo& chun
                   source::offset(layer_addr(layer_idx, 0, "qkv_bias")),
                   static_cast<unsigned>(seq_len),
                   addr_offset("k").value, addr_offset("v").value,
-                  addr_offset("freq_cos_spm").value, addr_offset("freq_sin_spm").value)) &&
+                  addr_offset("freq_cos_spm").value, addr_offset("freq_sin_spm").value,
+                  fp8_ln1_prequant)) &&
             !(wall_vision_mxint8_ && source::qkv_rope_mxint8(
                   vision_mx_[layer_idx].qkv, vision_mx_[layer_idx].qkv_scale,
                   addr_offset("q").value, addr_offset("input_norm").value,
@@ -1688,7 +1691,21 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
                      addr(0, "oproj"), chunk, h, NUM_CORES);
     // Phase 5: LayerNorm2 + fc1+bias + GELU (gelu_pytorch_tanh per Q3.5 config).
 #ifdef RPU_HAS_SOURCE_VISION_FUSION
-    if (qwen35_vision_source::fused_reduce_norm(seq_len)) {
+    const bool fp8_ln2_fused =
+        wall_vision_fp8_w8a8_ && qwen35_vision_source::fused_reduce_norm(seq_len) &&
+        qwen35_vision_source::fp8_ar_ln_available();
+    if (fp8_ln2_fused) {
+        // Fused P2: reduce + residual + LN2 + in-VLM FP8 quant + half-BW all-gather
+        // directly into fp8_act_q/fp8_act_sa (skips fp8_quant_rows_f16 before up_gelu).
+        namespace source = qwen35_vision_source;
+        source::all_reduce_layernorm_fp8(
+            source::offset(addr(0, "input_norm")), source::offset(addr(0, "oproj")),
+            source::offset(addr(0, "residual1")),
+            source::offset(addr(0, "fp8_act_q")), source::offset(addr(0, "fp8_act_sa")),
+            source::offset(layer_addr(layer_idx, 0, "ln2_gamma")),
+            source::offset(layer_addr(layer_idx, 0, "ln2_beta")),
+            static_cast<unsigned>(seq_len), static_cast<float>(eps_));
+    } else if (qwen35_vision_source::fused_reduce_norm(seq_len)) {
         // Reduce + residual into this core's input_norm shard and LN2 of the
         // whole stream in place over the consumed oproj partials. Only the
         // shard of input_norm is valid, so PostAttentionReduce is not probed.
@@ -1724,7 +1741,7 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
                   source::offset(addr(0, "fc1")), source::offset(addr(0, "oproj")),
                   source::offset(addr(0, "fp8_act_q")), source::offset(addr(0, "fp8_act_sa")),
                   source::offset(layer_addr(layer_idx, 0, "fc1_bias")),
-                  static_cast<unsigned>(seq_len))) &&
+                  static_cast<unsigned>(seq_len), fp8_ln2_fused)) &&
             !(wall_vision_mxint8_ && source::up_gelu_mxint8(
                   vision_mx_[layer_idx].up, vision_mx_[layer_idx].up_scale,
                   source::offset(addr(0, "fc1")), source::offset(addr(0, "oproj")),
@@ -1772,17 +1789,25 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
                      addr(0, "oproj"), chunk, h, NUM_CORES);
 #ifdef RPU_HAS_SOURCE_VISION_FUSION
     if (layer_idx + 1 < num_layers() && qwen35_vision_source::fused_reduce_norm(seq_len)) {
-        // Reduce + residual into this core's residual1 shard and the next
-        // layer's LN1 in place over the consumed input_norm residual. Only
-        // the shard of residual1 is valid, so BlockOutput is not probed. The
-        // last layer keeps the replicated reduction for the merger/output.
         namespace source = qwen35_vision_source;
-        source::launch(source::abi::vision_all_reduce_layernorm({
-            source::offset(addr(0, "residual1")), source::offset(addr(0, "oproj")),
-            source::offset(addr(0, "input_norm")), source::offset(addr(0, "input_norm")),
-            source::offset(layer_addr(layer_idx + 1, 0, "ln1_gamma")),
-            source::offset(layer_addr(layer_idx + 1, 0, "ln1_beta")),
-            static_cast<unsigned>(seq_len), static_cast<float>(eps_)}));
+        if (wall_vision_fp8_w8a8_ && source::fp8_ar_ln_available()) {
+            // Fused P2: reduce + residual + next LN1 + in-VLM FP8 quant + half-BW all-gather
+            // directly into fp8_act_q/fp8_act_sa for next layer's vision_qkv_rope_fp8_w8a8.
+            source::all_reduce_layernorm_fp8(
+                source::offset(addr(0, "residual1")), source::offset(addr(0, "oproj")),
+                source::offset(addr(0, "input_norm")),
+                source::offset(addr(0, "fp8_act_q")), source::offset(addr(0, "fp8_act_sa")),
+                source::offset(layer_addr(layer_idx + 1, 0, "ln1_gamma")),
+                source::offset(layer_addr(layer_idx + 1, 0, "ln1_beta")),
+                static_cast<unsigned>(seq_len), static_cast<float>(eps_));
+        } else {
+            source::launch(source::abi::vision_all_reduce_layernorm({
+                source::offset(addr(0, "residual1")), source::offset(addr(0, "oproj")),
+                source::offset(addr(0, "input_norm")), source::offset(addr(0, "input_norm")),
+                source::offset(layer_addr(layer_idx + 1, 0, "ln1_gamma")),
+                source::offset(layer_addr(layer_idx + 1, 0, "ln1_beta")),
+                static_cast<unsigned>(seq_len), static_cast<float>(eps_)}));
+        }
     } else
 #endif
     {

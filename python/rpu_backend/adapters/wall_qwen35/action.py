@@ -758,6 +758,7 @@ def patch_wall_qwen35_action_for_rpu(
     rtc_enabled: bool = False,
     num_flow_steps: int | None = None,
     action_precision: str = "fp16",
+    w_spm_layers: tuple[int, ...] | list[int] | None = None,
 ) -> WallQwen35ActionModule:
     """Install the exact decoder shell and select native Wall action mode.
 
@@ -789,6 +790,24 @@ def patch_wall_qwen35_action_for_rpu(
         raise ValueError("action_precision must be 'fp16' or 'mxint8'")
     if action_precision == "mxint8":
         _require_wall_mxint8_runtime(expert, one_graph)
+    if w_spm_layers is None:
+        staged_layers: tuple[int, ...] = ()
+    else:
+        if action_precision != "mxint8":
+            raise ValueError("w_spm_layers requires action_precision='mxint8'")
+        if not one_graph:
+            raise ValueError("w_spm_layers requires the one-graph Action profile")
+        if isinstance(w_spm_layers, bool) or not isinstance(w_spm_layers, (list, tuple)):
+            raise ValueError("w_spm_layers must be a list or tuple of layer indices")
+        if not w_spm_layers:
+            raise ValueError("w_spm_layers must name at least one layer")
+        if any(isinstance(layer, bool) or not isinstance(layer, Integral) for layer in w_spm_layers):
+            raise ValueError("w_spm_layers entries must be integers")
+        staged_layers = tuple(sorted({int(layer) for layer in w_spm_layers}))
+        if staged_layers[0] < 0 or staged_layers[-1] >= ACTION_NUM_LAYERS:
+            raise ValueError(
+                f"w_spm_layers entries must index the {ACTION_NUM_LAYERS} Action layers"
+            )
     source_action_prefix = _source_action_prefix_selected()
     if getattr(expert, "_wall_qwen35_action_ready", False):
         state = getattr(expert, "_rpu_qwen3_5", None)
@@ -801,6 +820,8 @@ def patch_wall_qwen35_action_for_rpu(
                 raise RuntimeError("Action flow step count cannot change after installation")
             if getattr(state, "action_precision", "fp16") != action_precision:
                 raise RuntimeError("Action precision cannot change after installation")
+            if tuple(getattr(state, "action_w_spm_layers", ())) != staged_layers:
+                raise RuntimeError("Action SPM weight residency cannot change after installation")
             return expert
         raise RuntimeError("Wall action ready marker has incomplete runtime state")
     if getattr(expert, "_wall_qwen35_install_started", False):
@@ -871,6 +892,10 @@ def patch_wall_qwen35_action_for_rpu(
         state.action_precision = action_precision
         state.action_mxint8_weights = mxint8_weights
         state.action_mxint8_quantize_ms = mxint8_quantize_ms
+        state.action_w_spm_layers = staged_layers
+        state.action_w_spm_layer_count = 0
+        state.action_w_spm_bytes = 0
+        state.action_w_spm_stage_us = 0.0
         state.action_prefix_source = source_action_prefix
         from rpu_backend.runtime.weights import tp_col_swizzle_mc_weight
 
@@ -885,6 +910,14 @@ def patch_wall_qwen35_action_for_rpu(
             handle, *state.action_io_keepalive,
             ACTION_DIM, _ACTION_PACKED_DIM, expert.action_horizon,
         )
+        if staged_layers:
+            torch.ops.rpu.qwen3_5_enable_wall_action_w_spm(handle, list(staged_layers))
+            state.action_w_spm_layer_count = int(
+                torch.ops.rpu.qwen3_5_wall_action_w_spm_layer_count(handle)
+            )
+            state.action_w_spm_bytes = int(
+                torch.ops.rpu.qwen3_5_wall_action_w_spm_bytes(handle)
+            )
         if expert.profile.fp16_residual_scale != 4:
             torch.ops.rpu.qwen3_5_set_wall_action_residual_scale(
                 handle, expert.profile.fp16_residual_scale,
@@ -2177,6 +2210,10 @@ def run_wall_qwen35_action(
         forward()
     with state.action_graph_cache.capture(signature):
         hidden = forward()
+    if cold and getattr(state, "action_w_spm_layers", ()):
+        state.action_w_spm_stage_us = float(
+            torch.ops.rpu.qwen3_5_wall_action_w_spm_stage_us(state.handle)
+        )
     if prefix_plan is not None:
         _commit_physical_prefix(state, prefix_plan)
     state.action_graph_signature = signature

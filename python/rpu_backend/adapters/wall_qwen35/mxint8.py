@@ -48,6 +48,10 @@ PRECISION_ENV = "RPU_WALL_QWEN35_ACTION_PRECISION"
 LANG_PRECISION_ENV = "RPU_WALL_QWEN35_LANG_PRECISION"
 VERIFY_ENV = "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY"
 STRICT_ENV = "RPU_WALL_QWEN35_MXINT8_STRICT"
+ACTION_SPM_W_ENV = "RPU_WALL_QWEN35_ACTION_SPM_W"
+ACTION_SPM_W_IDENTITY_BYTES = 3 * (256 + 8) * 1024   # 811,008 B (gate+up+down)
+ACTION_SPM_W_FULL_BYTES = 8 * (256 + 8) * 1024       # 2,162,688 B (+qkvg+o)
+ACTION_SPM_W_CEILING_BYTES = 6 * 1024 * 1024         # 6 MiB native staging ceiling
 SUPPORTED_PROFILES = ("ces-v1010-h16", "yicheng-v1116-h16")
 
 _LAYERS = 24
@@ -119,6 +123,49 @@ def verify_requested() -> bool:
     if value not in ("0", "1"):
         raise ValueError(f"{VERIFY_ENV} accepts only 0 or 1")
     return value == "1"
+
+
+def action_w_spm_bytes(layers) -> int:
+    """Per-core SPM bytes needed to stage the given MXINT8 Action layers."""
+    total = 0
+    for idx in layers:
+        total += ACTION_SPM_W_FULL_BYTES if idx in _FULL_LAYERS else ACTION_SPM_W_IDENTITY_BYTES
+    return total
+
+
+def resolve_action_w_spm_layers(value: str | None = None) -> tuple[int, ...]:
+    """Parse ``RPU_WALL_QWEN35_ACTION_SPM_W`` into sorted unique layer indices.
+
+    - Unset / ``""`` / ``"0"``: disabled (``()``), deny-by-default.
+    - ``"1"``: safe co-resident default ``(0,)`` (1 identity layer = 811,008 B,
+      fits alongside Vision + Language Prefill M464/M448 with >112 KiB headroom).
+    - Comma-separated layer indices (e.g. ``"0,1,2,4,5"`` or ``"0,1,2,3,4"``):
+      validated in ``0..23`` and capped by the 6 MiB native staging ceiling.
+    """
+    raw = os.environ.get(ACTION_SPM_W_ENV, "0") if value is None else value
+    raw = raw.strip()
+    if raw in ("", "0"):
+        return ()
+    if raw == "1":
+        return (0,)
+    parts = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not parts:
+        raise ValueError(f"{ACTION_SPM_W_ENV} must be 0, 1, or comma-separated layer indices")
+    layers: list[int] = []
+    for tok in parts:
+        if not tok.isdigit():
+            raise ValueError(f"{ACTION_SPM_W_ENV} invalid layer index: {tok!r}")
+        idx = int(tok)
+        if idx < 0 or idx >= _LAYERS:
+            raise ValueError(f"{ACTION_SPM_W_ENV} layer index out of range 0..{_LAYERS - 1}: {idx}")
+        layers.append(idx)
+    out = tuple(sorted(set(layers)))
+    if action_w_spm_bytes(out) > ACTION_SPM_W_CEILING_BYTES:
+        raise ValueError(
+            f"{ACTION_SPM_W_ENV}={raw!r} requires {action_w_spm_bytes(out)} B/core, "
+            f"exceeding the {ACTION_SPM_W_CEILING_BYTES} B staging ceiling"
+        )
+    return out
 
 
 def sources_from_expert(expert) -> list[dict[str, torch.Tensor]]:

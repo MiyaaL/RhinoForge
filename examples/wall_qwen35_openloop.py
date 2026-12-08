@@ -2406,13 +2406,24 @@ def main() -> int:
             "RPU_QWEN35_ACTION_FUSION": os.environ.get(
                 "RPU_QWEN35_ACTION_FUSION"
             ),
-            # MXINT8 W8A16 arms (vision unset follows the Action precision;
-            # language prefill has no MXINT8 arm).
+            # Per-module precision & Action SPM weight residency arms.
             "RPU_WALL_QWEN35_ACTION_PRECISION": os.environ.get(
                 "RPU_WALL_QWEN35_ACTION_PRECISION"
             ),
+            "RPU_WALL_QWEN35_ACTION_SPM_W": os.environ.get(
+                "RPU_WALL_QWEN35_ACTION_SPM_W"
+            ),
             "RPU_WALL_QWEN35_VISION_PRECISION": os.environ.get(
                 "RPU_WALL_QWEN35_VISION_PRECISION"
+            ),
+            "RPU_WALL_QWEN35_LANG_PRECISION": os.environ.get(
+                "RPU_WALL_QWEN35_LANG_PRECISION"
+            ),
+            "RPU_WALL_QWEN35_VISION_FP8_VERIFY": os.environ.get(
+                "RPU_WALL_QWEN35_VISION_FP8_VERIFY"
+            ),
+            "RPU_WALL_QWEN35_LANG_FP8_VERIFY": os.environ.get(
+                "RPU_WALL_QWEN35_LANG_FP8_VERIFY"
             ),
         },
         "torch_profile": torch_profile_meta,

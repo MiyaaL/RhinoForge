@@ -47,6 +47,7 @@ def test_action_helper_signatures_are_exact_and_have_no_kwargs_escape_hatch() ->
         ("rtc_enabled", keyword),
         ("num_flow_steps", keyword),
         ("action_precision", keyword),
+        ("w_spm_layers", keyword),
     ]
     assert _parameter_contract(wall_action.run_wall_qwen35_action) == [
         ("expert", positional),

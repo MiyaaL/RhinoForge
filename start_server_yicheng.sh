@@ -136,6 +136,10 @@ ENV_ARGS=(
     "RHINO_LAUNCH_LIB_DIR=$RPU_OPS_PREFIX/lib"
     "${YICHENG_RPU_ENV[@]}" "${YICHENG_PRECISION_ENV[@]}"
     "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY=${RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY:-0}"
+    "RPU_WALL_QWEN35_ACTION_SPM_W=${RPU_WALL_QWEN35_ACTION_SPM_W:-0}"
+    "RPU_WALL_QWEN35_VISION_FP8_VERIFY=${RPU_WALL_QWEN35_VISION_FP8_VERIFY:-0}"
+    "RPU_WALL_QWEN35_LANG_FP8_VERIFY=${RPU_WALL_QWEN35_LANG_FP8_VERIFY:-0}"
+    "RPU_WALL_QWEN35_MXINT8_STRICT=${RPU_WALL_QWEN35_MXINT8_STRICT:-0}"
     "RPU_GRAPH_MAX_SEGMENT_ENTRIES=32768" "RPU_GRAPH_MAX_SEGMENT_COMMAND_MB=8"
     "RPU_GRAPH_MAX_SEGMENT_INSTRUCTION_MB=64"
     # Launch 1.2.0 reserves one arena per live Graph up front. The auto warmup
@@ -190,6 +194,8 @@ elif act_running == "mxint8" and vis_running == "fp16" and lang_running == "fp16
     running = "action_mxint8"
 elif act_running == "mxint8" and vis_running == "mxint8" and lang_running == "fp16":
     running = "mxint8"
+elif act_running == "mxint8" and vis_running == "fp8_w8a8" and lang_running == "fp8_w8a8":
+    running = "rpu_c3"
 else:
     running = f"act={act_running},vis={vis_running},lang={lang_running}"
 if running != sys.argv[5]:

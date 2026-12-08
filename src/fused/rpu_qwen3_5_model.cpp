@@ -34,6 +34,7 @@
 #include <c10/util/Half.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>     // std::sqrt (GDN qk_scale)
 #include <cstdio>    // std::sscanf (diagnostic tile-search spec)
 #include <cstdlib>   // std::getenv (diagnostic Wall decode fusion toggle)
@@ -998,6 +999,7 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
     const rpu_source_ops::ScopedLanguageGraphBuild language_scope(!action_mode_);
     const int64_t h = hidden_size();
     const uint32_t input_residual = addr(0, "residual1");
+    stage_action_w_spm();
 
     // A layer = input DMA → input_layernorm → token mixer → post_norm + MLP + output.
     // The Wall residual bridge is Persistent so every layer can read the same
@@ -1350,6 +1352,25 @@ void Qwen3_5Model::emit_wall_mxint8_down(
     const auto& mx = action_mx_[layer_idx];
     const bool o = kind == 0;
     const bool rtc = wall_action_rtc_delay_ > 0;
+    const bool staged =
+        wall_action_w_spm_ &&
+        static_cast<int64_t>(action_w_stage_.size()) == num_layers() &&
+        action_w_stage_[layer_idx].staged;
+    if (staged) {
+        const auto& w = action_w_stage_[layer_idx];
+        const uint32_t region = addr(0, "action_mx_w");
+        qwen35_action_source::down_allreduce_rmsnorm_mxint8_spm(
+            input, region + (o ? w.o : w.down),
+            region + (o ? w.o_scale : w.down_scale),
+            partial, residual, stream, norm_out,
+            action_mod_row_ddr(gate_row, rtc), action_mod_row_ddr(next_row, rtc),
+            static_cast<float>(action_residual_eps_),
+            action_fusion_counter(layer_idx, kind),
+            next2_row >= 0 ? action_mod_row_ddr(next2_row, rtc) : 0, w_out,
+            static_cast<float>(action_residual_scale_ / 4.0),
+            rtc ? static_cast<std::uint32_t>(wall_action_rtc_delay_) : 0);
+        return;
+    }
     qwen35_action_source::down_allreduce_rmsnorm_mxint8(
         input, o ? mx.o : mx.down, o ? mx.o_scale : mx.down_scale,
         partial, residual, stream, norm_out,
@@ -1367,9 +1388,17 @@ void Qwen3_5Model::emit_wall_fused_mlp(int layer_idx) {
     const auto& lw = layer_weights_[layer_idx];
     if (wall_action_mxint8_) {
         const auto& mx = action_mx_[layer_idx];
-        qwen35_action_source::gate_up_silu_mxint8(
-            addr(0, "residual1"), mx.gate, mx.gate_scale, mx.up, mx.up_scale,
-            addr(0, "gate"));
+        if (wall_action_w_spm_ && action_w_stage_[layer_idx].staged) {
+            const auto& w = action_w_stage_[layer_idx];
+            const uint32_t region = addr(0, "action_mx_w");
+            qwen35_action_source::gate_up_silu_mxint8_spm(
+                addr(0, "residual1"), region + w.gate, region + w.gate_scale,
+                region + w.up, region + w.up_scale, addr(0, "gate"));
+        } else {
+            qwen35_action_source::gate_up_silu_mxint8(
+                addr(0, "residual1"), mx.gate, mx.gate_scale, mx.up, mx.up_scale,
+                addr(0, "gate"));
+        }
     } else {
         qwen35_action_source::gate_up_silu(
             addr(0, "residual1"), lw.gate_w, lw.up_w, addr(0, "gate"), static_cast<std::uint32_t>(action_len_));
@@ -1729,12 +1758,22 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
                     "Wall Action fusion requires the complete action chunk, QK norm "
                     "and prefill M-RoPE tables");
         if (wall_action_mxint8_) {
-            // The FP16 program's input_norm operand with MXINT8 weights.
             const auto& mx = action_mx_[layer_idx];
-            qwen35_action_source::qkv_rope_mxint8(
-                addr(0, "input_norm"), mx.qkvg, mx.qkvg_scale, addr(0, "qkvg"),
-                layer_addr(layer_idx, 0, "qk_norm_w"), rope_cos, rope_sin,
-                static_cast<std::uint32_t>(cos_sin_start), static_cast<float>(eps_));
+            if (wall_action_w_spm_ && action_w_stage_[layer_idx].staged) {
+                const auto& w = action_w_stage_[layer_idx];
+                const uint32_t region = addr(0, "action_mx_w");
+                qwen35_action_source::qkv_rope_mxint8_spm(
+                    addr(0, "input_norm"), region + w.qkv,
+                    region + w.qkv_scale, addr(0, "qkvg"),
+                    layer_addr(layer_idx, 0, "qk_norm_w"), rope_cos, rope_sin,
+                    static_cast<std::uint32_t>(cos_sin_start),
+                    static_cast<float>(eps_));
+            } else {
+                qwen35_action_source::qkv_rope_mxint8(
+                    addr(0, "input_norm"), mx.qkvg, mx.qkvg_scale, addr(0, "qkvg"),
+                    layer_addr(layer_idx, 0, "qk_norm_w"), rope_cos, rope_sin,
+                    static_cast<std::uint32_t>(cos_sin_start), static_cast<float>(eps_));
+            }
         } else {
             qwen35_action_source::qkv_rope(
                 addr(0, "input_norm"), action_qkvg_w_[layer_idx], addr(0, "qkvg"),
@@ -3081,6 +3120,13 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
             };
             decls.push_back(d);
         }
+        if (wall_action_w_spm_) {
+            BufferDecl d;
+            d.name = "action_mx_w";
+            d.size = A(action_w_stage_bytes_);
+            d.storage = StorageClass::Persistent;
+            decls.push_back(d);
+        }
     }
 
     // Per-layer input_layernorm weight, preloaded for ALL layers (full + GDN now share
@@ -3340,6 +3386,12 @@ int64_t Qwen3_5Model::subclass_layout_hash() const {
     // MXINT8 swaps the GEMM weights for INT8 tiles plus E8M0 scale bytes
     // (the activations stay FP16 in W8A16).
     if (wall_action_mxint8_) hash = detail::layout_mix(hash, 0x4d584638);
+    if (wall_action_w_spm_) {
+        hash = detail::layout_mix(hash, 0x5753504d);
+        for (int64_t i = 0; i < num_layers(); ++i)
+            if (action_w_stage_[i].staged)
+                hash = detail::layout_mix(hash, i + 1);
+    }
     if (wall_lang_fp8_w8a8_) hash = detail::layout_mix(hash, 0x4c465038);
     if (wall_action_mode_ && action_residual_scale_ != 4.0)
         hash = detail::layout_mix(hash, static_cast<int64_t>(action_residual_scale_));
@@ -3818,6 +3870,152 @@ std::vector<at::Tensor> Qwen3_5Model::quantize_action_mxint8_weights() {
     return out;
 }
 
+void Qwen3_5Model::enable_wall_action_w_spm(at::IntArrayRef staged_layers) {
+    TORCH_CHECK(wall_action_mxint8_,
+                "Qwen3.5 Action W staging requires quantized MXINT8 Action "
+                "weights (qwen3_5_quantize_action_mxint8_weights) and "
+                "enable_wall_action_mode first");
+    TORCH_CHECK(qwen35_action_source::mxint8_spm_available(),
+                "Wall Action W staging requires an rpu_ops SDK with the _spm "
+                "MXINT8 plans and a rebuilt RhinoForge");
+    TORCH_CHECK(get_last_resolved_chunk_size() == 0,
+                "Qwen3.5 Action W staging must be selected before the first "
+                "forward");
+    TORCH_CHECK(action_len_ == 16,
+                "Wall Action W staging requires horizon 16 (the M16 _spm "
+                "programs)");
+    TORCH_CHECK(action_w_stage_.empty(),
+                "Qwen3.5 Action W staging is selected once, deny by default");
+    constexpr int64_t kColTiles = 256 * 1024;
+    constexpr int64_t kColScales = 8 * 1024;
+    constexpr int64_t kRowTiles = 256 * 1024;
+    constexpr int64_t kRowScales = 8 * 1024;
+    constexpr int64_t kQkvPack = 4 * (kColTiles + kColScales);
+    constexpr int64_t kGuPack = 2 * (kColTiles + kColScales);
+    constexpr int64_t kDownPack = kRowTiles + kRowScales;
+    constexpr int64_t kOPack = kRowTiles + kRowScales;
+    std::vector<ActionWStage> stage(num_layers());
+    int64_t bytes = 0;
+    for (const int64_t raw : staged_layers) {
+        TORCH_CHECK(raw >= 0 && raw < num_layers(),
+                    "Wall Action staged layer ", raw, " is out of range");
+        TORCH_CHECK(!stage[raw].staged,
+                    "Wall Action staged layer ", raw, " is selected twice");
+        auto& w = stage[raw];
+        w.staged = true;
+        if (wall_action_full_mask_[raw]) {
+            TORCH_CHECK(action_mx_[raw].qkvg.defined(),
+                        "Wall Action full-attention layer ", raw,
+                        " has no q/k/v/gate weights to stage");
+            w.qkv = uint32_t(bytes);
+            w.qkv_scale = w.qkv + 4 * kColTiles;
+            bytes += kQkvPack;
+        }
+        w.gate = uint32_t(bytes);
+        w.up = w.gate + kColTiles;
+        w.gate_scale = w.up + kColTiles;
+        w.up_scale = w.gate_scale + kColScales;
+        bytes += kGuPack;
+        w.down = uint32_t(bytes);
+        w.down_scale = w.down + kRowTiles;
+        bytes += kDownPack;
+        if (wall_action_full_mask_[raw]) {
+            w.o = uint32_t(bytes);
+            w.o_scale = w.o + kRowTiles;
+            bytes += kOPack;
+        }
+    }
+    TORCH_CHECK(bytes <= 6 * 1024 * 1024,
+                "Wall Action W staging of ", staged_layers.size(),
+                " layers needs ", bytes, " bytes per core, over the 6 MiB "
+                "staging ceiling of the 7.9 MiB per-core SPM budget");
+    action_w_stage_ = std::move(stage);
+    action_w_stage_bytes_ = bytes;
+    action_w_stage_gen_ = 0;
+    action_w_stage_base_ = 0;
+    wall_action_w_spm_ = true;
+    invalidate_model_state();
+}
+
+int64_t Qwen3_5Model::wall_action_w_spm_layer_count() const {
+    int64_t n = 0;
+    for (const auto& w : action_w_stage_) n += w.staged;
+    return n;
+}
+
+void Qwen3_5Model::stage_action_w_spm() {
+    if (action_w_stage_.empty()) return;
+    const uint32_t base = addr(0, "action_mx_w");
+    if (action_w_stage_gen_ == SPM_ALLOC.persistent_generation() &&
+        action_w_stage_base_ == base)
+        return;
+    const uint32_t local_base = base - SPM_ALLOC.addr(0, 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int core = 0; core < NUM_CORES; ++core) {
+        uint8_t* spm = static_cast<uint8_t*>(
+            SPM_ALLOC.cpu_ptr(core, local_base));
+        auto tiles = [&](const at::Tensor& t, int64_t tiles_, uint32_t rel,
+                         const char* role) {
+            TORCH_CHECK(t.defined() &&
+                            static_cast<int64_t>(t.nbytes()) ==
+                                8 * tiles_ * 512,
+                        "Wall Action staged ", role, " tensor size mismatch");
+            const uint8_t* src = t.data_ptr<uint8_t>();
+            for (int64_t i = 0; i < tiles_; ++i)
+                std::memcpy(spm + rel + i * 512, src + (i * 8 + core) * 512,
+                            512);
+        };
+        auto col_scales = [&](const at::Tensor& s, int64_t nblocks,
+                              uint32_t rel, const char* role) {
+            TORCH_CHECK(s.defined() &&
+                            static_cast<int64_t>(s.nbytes()) ==
+                                8 * nblocks * 512,
+                        "Wall Action staged ", role, " size mismatch");
+            const uint8_t* src = s.data_ptr<uint8_t>();
+            for (int64_t j = 0; j < nblocks; ++j)
+                std::memcpy(spm + rel + j * 512, src + (j * 8 + core) * 512,
+                            512);
+        };
+        auto row_scales = [&](const at::Tensor& s, int64_t pairs,
+                              uint32_t rel, const char* role) {
+            TORCH_CHECK(s.defined() &&
+                            static_cast<int64_t>(s.nbytes()) ==
+                                8 * pairs * 256,
+                        "Wall Action staged ", role, " size mismatch");
+            const uint8_t* src = s.data_ptr<uint8_t>();
+            for (int64_t p = 0; p < pairs; ++p)
+                std::memcpy(spm + rel + p * 256, src + (p * 8 + core) * 256,
+                            256);
+        };
+        for (int64_t L = 0; L < num_layers(); ++L) {
+            const auto& w = action_w_stage_[L];
+            if (!w.staged) continue;
+            const auto& mx = action_mx_[L];
+            if (wall_action_full_mask_[L]) {
+                tiles(mx.qkvg, 4 * 16 * 32, w.qkv, "q/k/v/gate tiles");
+                col_scales(mx.qkvg_scale, 64, w.qkv_scale,
+                           "q/k/v/gate scales");
+            }
+            tiles(mx.gate, 16 * 32, w.gate, "gate tiles");
+            tiles(mx.up, 16 * 32, w.up, "up tiles");
+            col_scales(mx.gate_scale, 16, w.gate_scale, "gate scales");
+            col_scales(mx.up_scale, 16, w.up_scale, "up scales");
+            tiles(mx.down, 64 * 8, w.down, "down tiles");
+            row_scales(mx.down_scale, 32, w.down_scale, "down scales");
+            if (wall_action_full_mask_[L]) {
+                tiles(mx.o, 64 * 8, w.o, "o tiles");
+                row_scales(mx.o_scale, 32, w.o_scale, "o scales");
+            }
+        }
+    }
+    __sync_synchronize();
+    action_w_stage_us_ = std::chrono::duration<double, std::micro>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+    action_w_stage_gen_ = SPM_ALLOC.persistent_generation();
+    action_w_stage_base_ = base;
+}
+
 std::vector<at::Tensor> Qwen3_5Model::quantize_lang_fp8_weights() {
     TORCH_CHECK(num_layers() > 0 && !layer_weights_.empty(),
                 "Qwen3.5 Language FP8 W8A8 quantization requires set_weights first");
@@ -4202,6 +4400,12 @@ void Qwen3_5Model::set_weights(
     action_qkvg_w_.clear();
     wall_action_mxint8_ = false;
     action_mx_.clear();
+    action_w_stage_.clear();
+    wall_action_w_spm_ = false;
+    action_w_stage_bytes_ = 0;
+    action_w_stage_gen_ = 0;
+    action_w_stage_base_ = 0;
+    action_w_stage_us_ = 0.0;
     wall_lang_fp8_w8a8_ = false;
     lang_fp8_.clear();
     action_mod_fixed_ = {};
@@ -4449,6 +4653,27 @@ void rpu_qwen3_5_set_action_fusion_weights(
 std::vector<at::Tensor> rpu_qwen3_5_quantize_action_mxint8_weights(int64_t handle) {
     return Qwen3_5Registry::get(handle, "rpu_qwen3_5_quantize_action_mxint8_weights")
         ->quantize_action_mxint8_weights();
+}
+
+void rpu_qwen3_5_enable_wall_action_w_spm(
+    int64_t handle, at::IntArrayRef staged_layers) {
+    Qwen3_5Registry::get(handle, "rpu_qwen3_5_enable_wall_action_w_spm")
+        ->enable_wall_action_w_spm(staged_layers);
+}
+
+int64_t rpu_qwen3_5_wall_action_w_spm_layer_count(int64_t handle) {
+    return Qwen3_5Registry::get(handle, "rpu_qwen3_5_wall_action_w_spm_layer_count")
+        ->wall_action_w_spm_layer_count();
+}
+
+int64_t rpu_qwen3_5_wall_action_w_spm_bytes(int64_t handle) {
+    return Qwen3_5Registry::get(handle, "rpu_qwen3_5_wall_action_w_spm_bytes")
+        ->wall_action_w_spm_bytes();
+}
+
+double rpu_qwen3_5_wall_action_w_spm_stage_us(int64_t handle) {
+    return Qwen3_5Registry::get(handle, "rpu_qwen3_5_wall_action_w_spm_stage_us")
+        ->wall_action_w_spm_stage_us();
 }
 
 std::vector<at::Tensor> rpu_qwen3_5_quantize_lang_fp8_weights(int64_t handle) {

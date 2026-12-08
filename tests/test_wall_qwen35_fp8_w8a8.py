@@ -200,6 +200,7 @@ def test_native_cpp_fp8_w8a8_wiring_contract():
         "lang_o_fp8_w8a8", "lang_down_fp8_w8a8",
         "vision_qkv_rope_fp8_w8a8", "vision_up_gelu_fp8_w8a8", "vision_o_fp8_w8a8",
         "vision_down_fp8_w8a8", "merger_fc1_gelu_fp8_w8a8", "merger_fc2_fp8_w8a8",
+        "vision_all_reduce_layernorm_fp8",
     ):
         assert f'"{name}"' in cache_inc, f"missing preload entry {name}"
 
@@ -215,3 +216,12 @@ def test_native_cpp_fp8_w8a8_wiring_contract():
     assert "0x56465038" in vis_cpp
     lang_cpp = (ROOT / "src/fused/rpu_qwen3_5_model.cpp").read_text()
     assert "0x4c465038" in lang_cpp
+
+
+def test_vision_fp8_ar_ln_fused_wiring_contract():
+    vis_src = (ROOT / "src/fused/rpu_qwen3_5_vision_source.h").read_text()
+    vis_cpp = (ROOT / "src/fused/rpu_qwen3_5_vision_model.cpp").read_text()
+    assert "fp8_ar_ln_available()" in vis_src
+    assert "all_reduce_layernorm_fp8(" in vis_src
+    assert vis_cpp.count("source::all_reduce_layernorm_fp8(") == 2
+    assert "fp8_ln1_prequant" in vis_cpp and "fp8_ln2_fused" in vis_cpp

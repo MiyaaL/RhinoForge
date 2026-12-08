@@ -370,6 +370,11 @@ class WallQwen35Runtime:
                 and self.profile.name not in action_mxint8.SUPPORTED_PROFILES):
             raise ValueError(
                 f"MXINT8 Action supports only {action_mxint8.SUPPORTED_PROFILES}")
+        self.action_w_spm_layers = action_mxint8.resolve_action_w_spm_layers()
+        if self.action_w_spm_layers and self.action_precision != "mxint8":
+            raise ValueError(
+                f"{action_mxint8.ACTION_SPM_W_ENV} requires action_precision='mxint8'"
+            )
         # Each module precision is configured independently via its own
         # argument / environment variable (ACTION / VISION / LANG).
         self.lang_precision = action_mxint8.resolve_lang_precision(lang_precision)
@@ -580,6 +585,8 @@ class WallQwen35Runtime:
                 **({"rtc_enabled": True} if self.rtc_enabled else {}),
                 **({"action_precision": "mxint8"}
                    if getattr(self, "action_precision", "fp16") == "mxint8" else {}),
+                **({"w_spm_layers": self.action_w_spm_layers}
+                   if getattr(self, "action_w_spm_layers", ()) else {}),
             )
             if patched is not None:
                 self.action_expert = patched
@@ -869,6 +876,7 @@ class WallQwen35Runtime:
                 "wall_qwen35_opt": self.wall_qwen35_opt,
                 "action_execution": "fp16_one_graph" if self.wall_qwen35_opt else "fp16_steps",
                 "action_precision": getattr(self, "action_precision", "fp16"),
+                "action_w_spm_layers": list(getattr(self, "action_w_spm_layers", ())),
                 "vision_precision": getattr(self, "vision_precision", "fp16"),
                 "lang_precision": getattr(self, "lang_precision", "fp16"),
                 "num_flow_steps": getattr(self, "num_flow_steps", self.profile.inference_steps),

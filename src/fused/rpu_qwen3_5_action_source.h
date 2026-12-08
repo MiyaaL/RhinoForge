@@ -387,11 +387,90 @@ inline void down_allreduce_rmsnorm_mxint8(
     args.rtc_rows = rtc_rows;
     launch_fusion(mx::down_allreduce_rmsnorm(args));
 }
+#ifdef RPU_HAS_SOURCE_ACTION_MXINT8_SPM
+inline bool mxint8_spm_available() { return true; }
+
+inline void gate_up_silu_mxint8_spm(
+    std::uint32_t a, std::uint32_t gate_w, std::uint32_t gate_scale,
+    std::uint32_t up_w, std::uint32_t up_scale, std::uint32_t out) {
+    launch_fusion(mx::gate_up_silu_spm({offset(a),
+        offset(gate_w), offset(up_w), offset(gate_scale), offset(up_scale),
+        offset(out)}));
+}
+
+inline void qkv_rope_mxint8_spm(
+    std::uint32_t a, std::uint32_t qkvg, std::uint32_t qkvg_scale,
+    std::uint32_t planes, std::uint32_t qk_norm_w, const at::Tensor& cosine,
+    const at::Tensor& sine, std::uint32_t position, float epsilon) {
+    TORCH_CHECK(cosine.dim() == 2 && cosine.size(1) == 32 &&
+                    cosine.sizes() == sine.sizes(),
+                "Wall Action fused M-RoPE tables must match [rows,32]");
+    launch_fusion(mx::qkv_rope_spm({offset(a), offset(planes),
+        offset(qk_norm_w), offset(qkvg), offset(qkvg_scale),
+        ddr(cosine, "Wall Action M-RoPE cosine"),
+        ddr(sine, "Wall Action M-RoPE sine"),
+        static_cast<std::uint32_t>(cosine.size(0)), position, epsilon}));
+}
+
+inline void down_allreduce_rmsnorm_mxint8_spm(
+    std::uint32_t a, std::uint32_t weight, std::uint32_t weight_scale,
+    std::uint32_t partial, std::uint32_t residual, std::uint32_t stream,
+    std::uint32_t norm_out, std::uint64_t gate_row, std::uint64_t next_row,
+    float epsilon, unsigned global_counter, std::uint64_t next2_row,
+    std::uint32_t w_out, float normalization_scale, std::uint32_t rtc_rows) {
+    mx::DownAllReduceNormSpmArgs args{};
+    args.a = offset(a);
+    args.partial = offset(partial); args.residual = offset(residual);
+    args.stream = offset(stream); args.norm_out = offset(norm_out);
+    args.weight = offset(weight);
+    args.weight_scale = offset(weight_scale);
+    args.gate_row = gate_row; args.next_row = next_row;
+    args.epsilon = epsilon; args.global_counter = global_counter;
+    if (next2_row != 0) {
+        args.next2_row = next2_row;
+        args.w_out = offset(w_out);
+    }
+    args.normalization_scale = normalization_scale;
+    args.rtc_rows = rtc_rows;
+    launch_fusion(mx::down_allreduce_rmsnorm_spm(args));
+}
+#else
+inline bool mxint8_spm_available() { return false; }
+[[noreturn]] inline void mxint8_spm_unavailable() {
+    TORCH_CHECK(false, "Wall Action MXINT8 SPM staging requires an rpu_ops "
+                       "SDK with the _spm MXINT8 plans and a rebuilt RhinoForge");
+}
+inline void gate_up_silu_mxint8_spm(
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+    std::uint32_t, std::uint32_t) { mxint8_spm_unavailable(); }
+inline void qkv_rope_mxint8_spm(
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+    std::uint32_t, const at::Tensor&, const at::Tensor&, std::uint32_t,
+    float) { mxint8_spm_unavailable(); }
+inline void down_allreduce_rmsnorm_mxint8_spm(
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint64_t,
+    std::uint64_t, float, unsigned, std::uint64_t, std::uint32_t, float,
+    std::uint32_t) { mxint8_spm_unavailable(); }
+#endif
 #else
 [[noreturn]] inline void mxint8_unavailable() {
     TORCH_CHECK(false, "Wall Action MXINT8 requires an rpu_ops SDK with "
                        "rpu_ops/mxint8_abi.hpp and a rebuilt RhinoForge");
 }
+inline bool mxint8_spm_available() { return false; }
+inline void gate_up_silu_mxint8_spm(
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+    std::uint32_t, std::uint32_t) { mxint8_unavailable(); }
+inline void qkv_rope_mxint8_spm(
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+    std::uint32_t, const at::Tensor&, const at::Tensor&, std::uint32_t,
+    float) { mxint8_unavailable(); }
+inline void down_allreduce_rmsnorm_mxint8_spm(
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint64_t,
+    std::uint64_t, float, unsigned, std::uint64_t, std::uint32_t, float,
+    std::uint32_t) { mxint8_unavailable(); }
 inline void quant_weight(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                          std::uint32_t, bool) { mxint8_unavailable(); }
 inline void quant_rows(std::uint32_t, std::uint32_t, std::uint32_t,

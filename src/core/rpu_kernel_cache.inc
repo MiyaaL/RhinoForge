@@ -744,6 +744,14 @@ void KernelCache::initialize() {
                              std::make_pair("action_down_allreduce_rmsnorm_mxint8_m16n1024k256",
                                             rpu_source_ops::action_fusion_enabled()),
 #endif
+#ifdef RPU_HAS_SOURCE_ACTION_MXINT8_SPM
+                             std::make_pair("action_gate_up_silu_mxint8_m16n256k1024_spm",
+                                            rpu_source_ops::action_fusion_enabled()),
+                             std::make_pair("action_qkv_rope_mxint8_m16k1024_spm",
+                                            rpu_source_ops::action_fusion_enabled()),
+                             std::make_pair("action_down_allreduce_rmsnorm_mxint8_m16n1024k256_spm",
+                                            rpu_source_ops::action_fusion_enabled()),
+#endif
 #ifdef RPU_HAS_SOURCE_VISION_MXINT8
                              // MXINT8 W8A16 vision tower + merger (selected
                              // per handle at install).
@@ -790,6 +798,9 @@ void KernelCache::initialize() {
                              std::make_pair("merger_fc1_gelu_fp8_w8a8",
                                             rpu_source_ops::vision_small_items_fusion_enabled()),
                              std::make_pair("merger_fc2_fp8_w8a8", source.vision),
+                             std::make_pair("vision_all_reduce_layernorm_fp8",
+                                            rpu_source_ops::vision_fusion_enabled() &&
+                                            rpu_ops::has_kernel("vision_all_reduce_layernorm_fp8")),
 #endif
                              std::make_pair("gather_embedding_f16",
                                             source.embedding || source.vision)}) {

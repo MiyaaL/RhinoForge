@@ -57,6 +57,15 @@ PYBIND11_MODULE(rpu_backend, m) {
     return false;
 #endif
   });
+  m.def("_source_action_mxint8_spm_available", []() {
+#if defined(RPU_HAS_SOURCE_ACTION_MXINT8_SPM)
+    return rpu_ops::has_kernel("action_gate_up_silu_mxint8_m16n256k1024_spm") &&
+        rpu_ops::has_kernel("action_down_allreduce_rmsnorm_mxint8_m16n1024k256_spm") &&
+        rpu_ops::has_kernel("action_qkv_rope_mxint8_m16k1024_spm");
+#else
+    return false;
+#endif
+  });
   // MXINT8 W8A16 Vision tower + merger GEMMs (rpu_ops vision_fusion_abi /
   // vision_projection scales plus the fixed-K weight quantizers).
   m.def("_source_vision_mxint8_available", []() {

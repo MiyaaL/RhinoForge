@@ -88,6 +88,10 @@ public:
     // gate, gate scale, up, up scale, down, down scale, o, o scale, q|k|v|gate
     // and its scale (o/qkvg empty on identity layers) for verification.
     std::vector<at::Tensor> quantize_action_mxint8_weights();
+    void enable_wall_action_w_spm(at::IntArrayRef staged_layers);
+    int64_t wall_action_w_spm_layer_count() const;
+    int64_t wall_action_w_spm_bytes() const { return action_w_stage_bytes_; }
+    double wall_action_w_spm_stage_us() const { return action_w_stage_us_; }
     std::vector<at::Tensor> quantize_lang_fp8_weights();
 
     // Per-forward entry. gdn_states / conv_states are parallel-indexed (full
@@ -341,6 +345,20 @@ private:
     };
     std::vector<ActionMxint8Weights> action_mx_;
     bool                       wall_action_mxint8_ = false;
+    struct ActionWStage {
+        uint32_t qkv = 0, qkv_scale = 0;             // full layers only
+        uint32_t gate = 0, up = 0, gate_scale = 0, up_scale = 0;
+        uint32_t down = 0, down_scale = 0;
+        uint32_t o = 0, o_scale = 0;                 // full layers only
+        bool staged = false;
+    };
+    std::vector<ActionWStage>   action_w_stage_;
+    bool                       wall_action_w_spm_ = false;
+    int64_t                    action_w_stage_bytes_ = 0;
+    uint64_t                   action_w_stage_gen_ = 0;
+    uint32_t                   action_w_stage_base_ = 0;
+    double                     action_w_stage_us_ = 0.0;
+    void stage_action_w_spm();
     // Per-Token x Per-Channel FP8 E4M3FN W8A8 Language Prefill (RPU_C3 route).
     struct LangFp8Weights {
         at::Tensor qkv_or_zba, qkv_or_zba_scale;

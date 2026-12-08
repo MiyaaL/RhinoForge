@@ -1258,6 +1258,10 @@ void rpu_qwen3_5_set_source_lang_weights(
 void rpu_qwen3_5_set_action_fusion_weights(
     int64_t handle, at::TensorList qkvg_list);
 std::vector<at::Tensor> rpu_qwen3_5_quantize_action_mxint8_weights(int64_t handle);
+void rpu_qwen3_5_enable_wall_action_w_spm(int64_t handle, at::IntArrayRef staged_layers);
+int64_t rpu_qwen3_5_wall_action_w_spm_layer_count(int64_t handle);
+int64_t rpu_qwen3_5_wall_action_w_spm_bytes(int64_t handle);
+double rpu_qwen3_5_wall_action_w_spm_stage_us(int64_t handle);
 std::vector<at::Tensor> rpu_qwen3_5_quantize_vision_mxint8_weights(int64_t handle);
 std::vector<at::Tensor> rpu_qwen3_5_quantize_vision_fp8_weights(int64_t handle);
 std::vector<at::Tensor> rpu_qwen3_5_quantize_lang_fp8_weights(int64_t handle);

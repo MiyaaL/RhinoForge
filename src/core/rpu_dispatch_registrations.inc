@@ -92,6 +92,14 @@ TORCH_LIBRARY(rpu, m) {
   // No tensor arguments: a catch-all kernel, like qwen3_5_set_linear_acc32.
   m.def("qwen3_5_quantize_action_mxint8_weights(int handle) -> Tensor[]",
         TORCH_FN(rpu_qwen3_5_quantize_action_mxint8_weights));
+  m.def("qwen3_5_enable_wall_action_w_spm(int handle, int[] staged_layers) -> ()",
+        TORCH_FN(rpu_qwen3_5_enable_wall_action_w_spm));
+  m.def("qwen3_5_wall_action_w_spm_layer_count",
+        TORCH_FN(rpu_qwen3_5_wall_action_w_spm_layer_count));
+  m.def("qwen3_5_wall_action_w_spm_bytes",
+        TORCH_FN(rpu_qwen3_5_wall_action_w_spm_bytes));
+  m.def("qwen3_5_wall_action_w_spm_stage_us",
+        TORCH_FN(rpu_qwen3_5_wall_action_w_spm_stage_us));
   m.def("qwen3_5_quantize_vision_mxint8_weights(int handle) -> Tensor[]",
         TORCH_FN(rpu_qwen3_5_quantize_vision_mxint8_weights));
   m.def("qwen3_5_quantize_vision_fp8_weights(int handle) -> Tensor[]",

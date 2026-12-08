@@ -174,6 +174,7 @@ if(TARGET rpu_ops::rpu_ops)
     unset(RPU_OPS_HAS_LANG_DYNAMIC_SCRATCH CACHE)
     unset(RPU_OPS_HAS_ACTION_FUSION CACHE)
     unset(RPU_OPS_HAS_ACTION_MXINT8 CACHE)
+    unset(RPU_OPS_HAS_ACTION_MXINT8_SPM CACHE)
     unset(RPU_OPS_HAS_VISION_MXINT8 CACHE)
     unset(RPU_OPS_HAS_FP8_W8A8 CACHE)
     unset(RPU_OPS_HAS_VISION_FUSION CACHE)
@@ -295,6 +296,13 @@ int main() {
   auto weights = &rpu_ops::mxint8::quant_col_weight;
   return quant && gate_up && qkv && weights ? 0 : 1;
 }" RPU_OPS_HAS_ACTION_MXINT8)
+    check_cxx_source_compiles("#include <rpu_ops/mxint8_abi.hpp>
+int main() {
+  auto gate_up = &rpu_ops::mxint8::gate_up_silu_spm;
+  auto qkv = &rpu_ops::mxint8::qkv_rope_spm;
+  auto down = &rpu_ops::mxint8::down_allreduce_rmsnorm_spm;
+  return gate_up && qkv && down ? 0 : 1;
+}" RPU_OPS_HAS_ACTION_MXINT8_SPM)
     check_cxx_source_compiles("#include <rpu_ops/kernel_abi.hpp>
 #include <rpu_ops/vision_fusion_abi.hpp>
 #include <rpu_ops/vision_projection.hpp>
@@ -393,6 +401,10 @@ int main() {
         if(RPU_OPS_HAS_ACTION_MXINT8)
             target_compile_definitions(rpu_backend PRIVATE
                 RPU_HAS_SOURCE_ACTION_MXINT8=1)
+            if(RPU_OPS_HAS_ACTION_MXINT8_SPM)
+                target_compile_definitions(rpu_backend PRIVATE
+                    RPU_HAS_SOURCE_ACTION_MXINT8_SPM=1)
+            endif()
         endif()
     endif()
 endif()

@@ -411,13 +411,28 @@ inline void fp8_quant_row_weight_k4096(const at::Tensor& src, const at::Tensor& 
         fp8_ddr(ws, fp8::row_weight_scale_bytes(blocks * 16u), "vision fp8 Ws"), blocks}));
 }
 
+inline bool fp8_ar_ln_available() {
+    return rpu_ops::has_kernel("vision_all_reduce_layernorm_fp8");
+}
+
+inline void all_reduce_layernorm_fp8(
+    std::uint32_t x, std::uint32_t partial, std::uint32_t residual,
+    std::uint32_t q, std::uint32_t sa, std::uint32_t gamma, std::uint32_t beta,
+    std::uint32_t rows, float eps, unsigned sync_epoch = 0) {
+    launch_fp8(fp8::vision_all_reduce_layernorm_fp8(
+        {x, partial, residual, q, sa, gamma, beta, rows, eps, sync_epoch}));
+}
+
 inline bool qkv_rope_fp8(const at::Tensor& weight, const at::Tensor& scales,
                          std::uint32_t q_out, std::uint32_t src_f16,
                          std::uint32_t act_q, std::uint32_t act_sa,
                          std::uint32_t bias, std::uint32_t rows,
                          std::uint32_t k_out, std::uint32_t v_out,
-                         std::uint32_t cos_t, std::uint32_t sin_t) {
-    launch_fp8(fp8::quant_rows({src_f16, act_q, act_sa, rows, 1024}));
+                         std::uint32_t cos_t, std::uint32_t sin_t,
+                         bool prequantized = false) {
+    if (!prequantized) {
+        launch_fp8(fp8::quant_rows({src_f16, act_q, act_sa, rows, 1024}));
+    }
     launch_fp8(fp8::vision_qkv_rope({
         act_q, act_sa,
         fp8_ddr(weight, 3072ULL * 1024ULL, "vision qkv fp8 W"),
@@ -429,8 +444,11 @@ inline bool qkv_rope_fp8(const at::Tensor& weight, const at::Tensor& scales,
 inline bool up_gelu_fp8(const at::Tensor& weight, const at::Tensor& scales,
                         std::uint32_t out, std::uint32_t src_f16,
                         std::uint32_t act_q, std::uint32_t act_sa,
-                        std::uint32_t bias, std::uint32_t rows) {
-    launch_fp8(fp8::quant_rows({src_f16, act_q, act_sa, rows, 1024}));
+                        std::uint32_t bias, std::uint32_t rows,
+                        bool prequantized = false) {
+    if (!prequantized) {
+        launch_fp8(fp8::quant_rows({src_f16, act_q, act_sa, rows, 1024}));
+    }
     launch_fp8(fp8::vision_up_gelu({
         act_q, act_sa,
         fp8_ddr(weight, 4096ULL * 1024ULL, "vision up fp8 W"),
@@ -495,11 +513,19 @@ inline void fp8_quant_row_weight_k1024(const at::Tensor&, const at::Tensor&, con
 inline void fp8_quant_row_weight_k4096(const at::Tensor&, const at::Tensor&, const at::Tensor&, std::uint32_t) {
     TORCH_CHECK(false, "Vision FP8 W8A8 requires rpu_ops/fp8_w8a8_abi.hpp");
 }
+inline bool fp8_ar_ln_available() { return false; }
+inline void all_reduce_layernorm_fp8(std::uint32_t, std::uint32_t, std::uint32_t,
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+    float, unsigned = 0) {
+    TORCH_CHECK(false, "Vision FP8 AR+LN requires rpu_ops/fp8_w8a8_abi.hpp");
+}
 inline bool qkv_rope_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
                          std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
-                         std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { return false; }
+                         std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                         bool = false) { return false; }
 inline bool up_gelu_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
-                        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { return false; }
+                        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                        bool = false) { return false; }
 inline bool merger_fc1_gelu_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
                                 std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { return false; }
 inline bool linear_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
