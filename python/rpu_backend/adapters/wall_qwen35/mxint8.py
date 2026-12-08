@@ -42,8 +42,8 @@ from rpu_backend.quant import mxint8 as mx
 
 PRECISIONS = ("fp16", "mxint8")
 ACTION_PRECISIONS = PRECISIONS
-VISION_PRECISIONS = ("fp16", "mxint8")
-LANG_PRECISIONS = ("fp16",)
+VISION_PRECISIONS = ("fp16", "mxint8", "fp8_w8a8")
+LANG_PRECISIONS = ("fp16", "fp8_w8a8")
 PRECISION_ENV = "RPU_WALL_QWEN35_ACTION_PRECISION"
 LANG_PRECISION_ENV = "RPU_WALL_QWEN35_LANG_PRECISION"
 VERIFY_ENV = "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY"
@@ -68,6 +68,27 @@ def _mxint8_programs_available(kind: str) -> bool:
     probe = getattr(getattr(rpu_backend, "_cpp_ext", None),
                     f"_source_{kind}_mxint8_available", None)
     return callable(probe) and bool(probe())
+
+
+def _fp8_w8a8_programs_available(kind: str) -> bool:
+    """Whether the loaded extension and rpu_ops expose the FP8 W8A8 programs."""
+    import rpu_backend
+
+    probe = getattr(getattr(rpu_backend, "_cpp_ext", None),
+                    f"_source_{kind}_fp8_w8a8_available", None)
+    return callable(probe) and bool(probe())
+
+
+def _fall_back_fp8_to_fp16(kind: str) -> str:
+    """fp16 fallback when FP8 W8A8 kernels are missing; strict mode raises."""
+    message = (
+        f"Wall {kind} FP8 W8A8 was requested but rpu_ops carries no FP8 W8A8 "
+        "programs. Falling back to fp16; "
+        f"set {STRICT_ENV}=1 to fail instead.")
+    if os.environ.get(STRICT_ENV, "0") == "1":
+        raise RuntimeError(message)
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
+    return "fp16"
 
 
 def _fall_back_to_fp16(kind: str) -> str:
@@ -197,6 +218,8 @@ def resolve_vision_precision(value: str | None = None) -> str:
             f"Wall vision precision must be one of {VISION_PRECISIONS}, got {value!r}")
     if value == "mxint8" and not _mxint8_programs_available("vision"):
         return _fall_back_to_fp16("vision tower")
+    if value == "fp8_w8a8" and not _fp8_w8a8_programs_available("vision"):
+        return _fall_back_fp8_to_fp16("vision tower")
     return value
 
 
@@ -207,6 +230,8 @@ def resolve_lang_precision(value: str | None = None) -> str:
     if value not in LANG_PRECISIONS:
         raise ValueError(
             f"Wall language precision must be one of {LANG_PRECISIONS}, got {value!r}")
+    if value == "fp8_w8a8" and not _fp8_w8a8_programs_available("lang"):
+        return _fall_back_fp8_to_fp16("language prefill")
     return value
 
 

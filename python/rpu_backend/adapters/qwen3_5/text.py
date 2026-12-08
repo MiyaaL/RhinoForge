@@ -913,6 +913,30 @@ def _install_qwen3_5_text_for_rpu_impl(
     else:
         source_qkv = source_qkv_zba = source_gateup = []
 
+    from rpu_backend.adapters.wall_qwen35 import fp8_w8a8 as wall_fp8
+    from rpu_backend.adapters.wall_qwen35 import mxint8 as wall_mxint8
+
+    lang_precision = "fp16" if is_adaptive else wall_mxint8.resolve_lang_precision()
+    lang_fp8_snapshots = None
+    if lang_precision == "fp8_w8a8" and wall_fp8.lang_verify_requested():
+        lang_fp8_snapshots = []
+        for idx, layer in enumerate(inner.layers):
+            def _snap(t):
+                return t.detach().to("cpu", torch.float16).contiguous().clone()
+
+            if is_full[idx]:
+                qkv_raw = _assemble_wall_full_qkv_weight(layer)
+                o_raw = layer.self_attn.o_proj.weight.data
+            else:
+                qkv_raw = _assemble_wall_gdn_qkv_zba_weight(layer)
+                o_raw = layer.linear_attn.out_proj.weight.data
+            lang_fp8_snapshots.append({
+                "qkv_or_zba": _snap(qkv_raw),
+                "o": _snap(o_raw),
+                "gateup": _snap(_assemble_wall_gateup_weight(layer)),
+                "down": _snap(layer.mlp.down_proj.weight.data),
+            })
+
     # Swizzle every Linear except q/k/v_proj (split / replicated manually below) and
     # lm_head. lm_head is tied to embed_tokens.weight (tie_word_embeddings=True);
     # swizzling it would corrupt the shared embedding matrix. GDN linear_attn projections
@@ -1159,6 +1183,26 @@ def _install_qwen3_5_text_for_rpu_impl(
         if selected_planar_source:
             torch.ops.rpu.qwen3_5_set_source_lang_weights(
                 handle, source_qkv, source_qkv_zba, source_gateup)
+        lang_fp8_weights = None
+        if lang_precision == "fp8_w8a8":
+            required_planar = frozenset({"qkv", "qkv_zba", "gateup"})
+            if not required_planar.issubset(selected_planar_source) or (
+                "compact_qkv" in selected_planar_source
+            ):
+                raise RuntimeError(
+                    "Language FP8 W8A8 requires planar source ops "
+                    "{qkv, qkv_zba, gateup} (without compact_qkv)"
+                )
+            if not hasattr(torch.ops.rpu, "qwen3_5_quantize_lang_fp8_weights"):
+                raise RuntimeError(
+                    "The loaded RhinoForge extension lacks "
+                    "qwen3_5_quantize_lang_fp8_weights; rebuild it first"
+                )
+            lang_fp8_weights = torch.ops.rpu.qwen3_5_quantize_lang_fp8_weights(handle)
+            if lang_fp8_snapshots is not None:
+                wall_fp8.verify_lang_device_weights(lang_fp8_snapshots, lang_fp8_weights)
+                lang_fp8_snapshots = None
+        inner._rpu_lang_fp8_weights = lang_fp8_weights
         torch.ops.rpu.qwen3_5_set_chunk_size_cap(handle, chunk_size_cap)
         torch.ops.rpu.qwen3_5_set_prefill_chunk_size(
             handle, exact_chunk_size

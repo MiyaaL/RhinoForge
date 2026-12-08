@@ -252,6 +252,38 @@ def _require_wall_vision_mxint8_runtime():
             "the loaded extension lacks qwen3_5_quantize_vision_mxint8_weights")
 
 
+def _require_wall_vision_fp8_runtime():
+    """Fail before weight loading on a stale extension or missing FP8 programs."""
+    import torch
+    import rpu_backend
+
+    native = getattr(rpu_backend, "_cpp_ext", None)
+    available = getattr(native, "_source_vision_fp8_w8a8_available", None)
+    if not callable(available) or not available():
+        raise RuntimeError(
+            "FP8 W8A8 vision tower requires rpu_ops with the FP8 W8A8 "
+            "programs and a RhinoForge extension rebuilt against it")
+    if not hasattr(torch.ops.rpu, "qwen3_5_quantize_vision_fp8_weights"):
+        raise RuntimeError(
+            "the loaded extension lacks qwen3_5_quantize_vision_fp8_weights")
+
+
+def _require_wall_lang_fp8_runtime():
+    """Fail before weight loading on a stale extension or missing FP8 programs."""
+    import torch
+    import rpu_backend
+
+    native = getattr(rpu_backend, "_cpp_ext", None)
+    available = getattr(native, "_source_lang_fp8_w8a8_available", None)
+    if not callable(available) or not available():
+        raise RuntimeError(
+            "FP8 W8A8 language prefill requires rpu_ops with the FP8 W8A8 "
+            "programs and a RhinoForge extension rebuilt against it")
+    if not hasattr(torch.ops.rpu, "qwen3_5_quantize_lang_fp8_weights"):
+        raise RuntimeError(
+            "the loaded extension lacks qwen3_5_quantize_lang_fp8_weights")
+
+
 class WallQwen35Runtime:
     """One-process owner of the base and action Qwen3.5 RPU handles."""
 
@@ -341,11 +373,16 @@ class WallQwen35Runtime:
         # Each module precision is configured independently via its own
         # argument / environment variable (ACTION / VISION / LANG).
         self.lang_precision = action_mxint8.resolve_lang_precision(lang_precision)
+        if (self.lang_precision == "fp8_w8a8"
+                and self.profile.name not in action_mxint8.SUPPORTED_PROFILES):
+            raise ValueError(
+                "FP8 W8A8 language prefill supports only "
+                f"{action_mxint8.SUPPORTED_PROFILES}")
         self.vision_precision = action_mxint8.resolve_vision_precision(vision_precision)
-        if (self.vision_precision == "mxint8"
+        if (self.vision_precision in ("mxint8", "fp8_w8a8")
                 and self.profile.name not in action_mxint8.VISION_SUPPORTED_PROFILES):
             raise ValueError(
-                "MXINT8 vision tower supports only "
+                f"{self.vision_precision} vision tower supports only "
                 f"{action_mxint8.VISION_SUPPORTED_PROFILES}")
         self.action_horizon = self.profile.action_horizon
         if self.action_horizon == 16 and not self.wall_qwen35_opt:
@@ -468,11 +505,15 @@ class WallQwen35Runtime:
             # The vision install is lazy (first forward after this point);
             # publish its precision before that install can run.
             vision_precision = getattr(self, "vision_precision", "fp16")
+            lang_precision = getattr(self, "lang_precision", "fp16")
             if vision_precision == "mxint8":
                 _require_wall_vision_mxint8_runtime()
+            elif vision_precision == "fp8_w8a8":
+                _require_wall_vision_fp8_runtime()
+            if lang_precision == "fp8_w8a8":
+                _require_wall_lang_fp8_runtime()
             os.environ["RPU_WALL_QWEN35_VISION_PRECISION"] = vision_precision
-            os.environ["RPU_WALL_QWEN35_LANG_PRECISION"] = getattr(
-                self, "lang_precision", "fp16")
+            os.environ["RPU_WALL_QWEN35_LANG_PRECISION"] = lang_precision
             self._base_adapter = Qwen3_5Adapter(self.base_model)
             self._base_adapter.to_rpu(max_seq_len=self.max_seq_len)
             # The generic adapter deliberately keeps variable-length prefill as

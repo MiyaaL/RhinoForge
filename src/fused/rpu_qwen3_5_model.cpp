@@ -1635,12 +1635,20 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         // slower at every bucket the serving profile reaches (qkv +24%,
         // qkv_zba +26% at 448 rows, K128 FP16) and is not wired. The rpu_ops
         // programs remain in the library for a future shape.
-        qwen35_lang_packed_source::gemm(
-            qwen35_lang_packed_source::abi::Entry::LangQkv,
-            addr(0, "input_norm"),
-            {addr(0, "q"), addr(0, "attn_gate"), addr(0, "k"),
-             addr(0, "v"), 0, 0},
-            static_cast<std::uint32_t>(seq_len), lw.source_qkv_w);
+        if (wall_lang_fp8_w8a8_ && seq_len >= 64 && seq_len <= 512) {
+            qwen35_lang_packed_source::lang_qkv_fp8(
+                lang_fp8_[layer_idx].qkv_or_zba, lang_fp8_[layer_idx].qkv_or_zba_scale,
+                addr(0, "input_norm"), addr(0, "fp8_qkv_q"), addr(0, "fp8_qkv_sa"),
+                addr(0, "q"), addr(0, "attn_gate"), addr(0, "k"), addr(0, "v"),
+                static_cast<std::uint32_t>(seq_len));
+        } else {
+            qwen35_lang_packed_source::gemm(
+                qwen35_lang_packed_source::abi::Entry::LangQkv,
+                addr(0, "input_norm"),
+                {addr(0, "q"), addr(0, "attn_gate"), addr(0, "k"),
+                 addr(0, "v"), 0, 0},
+                static_cast<std::uint32_t>(seq_len), lw.source_qkv_w);
+        }
 #else
         TORCH_CHECK(false,
                     "lang_qkv requires an ABI-7 planar language GEMM build");
@@ -1910,8 +1918,22 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     // FP16 only: the full-K row MXINT8 entry is slower at every language
     // prefill bucket (+2..7% at 448/512 rows); the rpu_ops program stays in
     // the library for a future shape.
-    launch_linear(
-        addr(0, "output"), lw.o_w, addr(0, "oproj"), seq_len, h, nq * hd, 0, tp);
+    if (wall_lang_fp8_w8a8_ && !action_mode_ && seq_len >= 64 && seq_len <= 512 &&
+        tp == NUM_CORES) {
+        // input_norm (seq_len * 4096 B) is dead after QKV until all_reduce overwrites
+        // residual2==input_norm; output occupies at most the first seq_len*512 B when aliased.
+        const uint32_t fp8_o_q =
+            addr(0, "input_norm") + static_cast<uint32_t>(Align(seq_len * (nq * hd / tp) * DWIDTH, 256));
+        const uint32_t fp8_o_sa =
+            fp8_o_q + static_cast<uint32_t>(Align(seq_len * (nq * hd / tp), 256));
+        qwen35_lang_packed_source::lang_o_fp8(
+            lang_fp8_[layer_idx].o, lang_fp8_[layer_idx].o_scale,
+            addr(0, "output"), fp8_o_q, fp8_o_sa,
+            addr(0, "oproj"), static_cast<std::uint32_t>(seq_len));
+    } else {
+        launch_linear(
+            addr(0, "output"), lw.o_w, addr(0, "oproj"), seq_len, h, nq * hd, 0, tp);
+    }
 
     // Phase 5: attention reduce + residual (tp inputs → NUM_CORES out).
     // In the diagnostic Wall arm, gate each row-partitioned partial before the
@@ -2036,11 +2058,19 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
                     "lang_qkv_zba selected but source weights were not installed");
 #ifdef RPU_HAS_SOURCE_LANG_PLANAR
         // FP16 only; see the qkv site for the measured MXINT8 loss.
-        qwen35_lang_packed_source::gemm(
-            qwen35_lang_packed_source::abi::Entry::LangQkvZba,
-            D("input_norm"),
-            {q_out, k_out, v_out, z_out, b_out, a_out},
-            static_cast<std::uint32_t>(L), lw.source_qkv_zba_w);
+        if (wall_lang_fp8_w8a8_ && L >= 64 && L <= 512) {
+            qwen35_lang_packed_source::lang_qkv_zba_fp8(
+                lang_fp8_[layer_idx].qkv_or_zba, lang_fp8_[layer_idx].qkv_or_zba_scale,
+                D("input_norm"), D("fp8_zba_q"), D("fp8_zba_sa"),
+                q_out, k_out, v_out, z_out, b_out, a_out,
+                static_cast<std::uint32_t>(L));
+        } else {
+            qwen35_lang_packed_source::gemm(
+                qwen35_lang_packed_source::abi::Entry::LangQkvZba,
+                D("input_norm"),
+                {q_out, k_out, v_out, z_out, b_out, a_out},
+                static_cast<std::uint32_t>(L), lw.source_qkv_zba_w);
+        }
 #else
         TORCH_CHECK(false,
                     "lang_qkv_zba requires an ABI-7 planar language GEMM build");
@@ -2516,7 +2546,19 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
     }
     // out_proj (row-parallel): gated [L,value_dim] @ gdn_out_w → per-core partial m [L,hidden].
     // FULL K = value_dim (launcher splits local_k = value_dim/tp). See [[emitter-local-vs-graphop-full-dims]].
-    launch_linear(gated_buf, lw.gdn_out_w, m_buf, L, hidden, value_dim, 0, nc);
+    if (wall_lang_fp8_w8a8_ && !action_mode_ && !decode && L >= 64 && L <= 512 &&
+        nc == NUM_CORES) {
+        // input_norm is dead from qkv_zba through GDN O until all_reduce overwrites residual2.
+        const uint32_t fp8_gdn_o_q = D("input_norm");
+        const uint32_t fp8_gdn_o_sa =
+            fp8_gdn_o_q + static_cast<uint32_t>(Align(L * lval, 256));
+        qwen35_lang_packed_source::lang_o_fp8(
+            lang_fp8_[layer_idx].o, lang_fp8_[layer_idx].o_scale,
+            gated_buf, fp8_gdn_o_q, fp8_gdn_o_sa,
+            m_buf, static_cast<std::uint32_t>(L));
+    } else {
+        launch_linear(gated_buf, lw.gdn_out_w, m_buf, L, hidden, value_dim, 0, nc);
+    }
     // state + conv-window writeback (SHARED decode + prefill): both leave the updated recurrent
     // state in gdn_state and the new conv carry in gdn_cs (prefill's cso is written into gdn_cs at
     // the path offsets), so one pair of scatters carries BOTH states across chunks and into decode.
@@ -2673,11 +2715,18 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
                 "lang_gateup selected but source weights were not installed");
 #ifdef RPU_HAS_SOURCE_LANG_PLANAR
             // FP16 only; see the qkv site for the measured MXINT8 loss.
-            qwen35_lang_packed_source::gemm(
-                qwen35_lang_packed_source::abi::Entry::LangGateUp,
-                addr(0, "residual1"),
-                {addr(0, "gate"), addr(0, "up"), 0, 0, 0, 0},
-                static_cast<std::uint32_t>(seq_len), lw.source_gateup_w);
+            if (wall_lang_fp8_w8a8_ && seq_len >= 64 && seq_len <= 512) {
+                qwen35_lang_packed_source::lang_gateup_fp8(
+                    lang_fp8_[layer_idx].gateup, lang_fp8_[layer_idx].gateup_scale,
+                    addr(0, "residual1"), addr(0, "fp8_gateup_q"), addr(0, "fp8_gateup_sa"),
+                    addr(0, "gate"), addr(0, "up"), static_cast<std::uint32_t>(seq_len));
+            } else {
+                qwen35_lang_packed_source::gemm(
+                    qwen35_lang_packed_source::abi::Entry::LangGateUp,
+                    addr(0, "residual1"),
+                    {addr(0, "gate"), addr(0, "up"), 0, 0, 0, 0},
+                    static_cast<std::uint32_t>(seq_len), lw.source_gateup_w);
+            }
 #else
             TORCH_CHECK(
                 false,
@@ -2704,10 +2753,23 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
                     local_elements, ValuOpType::MUL, c10::Half(1.0),
                     NUM_CORES);
             }
-            launch_linear(
-                addr(0, "gate"), lw.down_w, addr(0, "down"),
-                seq_len, h, intermediate_size(),
-                /*partition=*/0, NUM_CORES);
+            if (wall_lang_fp8_w8a8_ && seq_len >= 64 && seq_len <= 512) {
+                // residual1 is dead after lang_gateup until all_reduce(_rmsnorm) overwrites it.
+                // Aliasing fp8_down_q (cs*768 B) + fp8_down_sa (cs*32 B) inside residual1 (cs*4096 B)
+                // adds zero SPM bytes to the phase-22 peak at M=512.
+                const uint32_t fp8_down_q = addr(0, "residual1");
+                const uint32_t fp8_down_sa =
+                    fp8_down_q + static_cast<uint32_t>(Align(seq_len * (intermediate_size() / NUM_CORES), 256));
+                qwen35_lang_packed_source::lang_down_fp8(
+                    lang_fp8_[layer_idx].down, lang_fp8_[layer_idx].down_scale,
+                    addr(0, "gate"), fp8_down_q, fp8_down_sa,
+                    addr(0, "down"), static_cast<std::uint32_t>(seq_len));
+            } else {
+                launch_linear(
+                    addr(0, "gate"), lw.down_w, addr(0, "down"),
+                    seq_len, h, intermediate_size(),
+                    /*partition=*/0, NUM_CORES);
+            }
             if (can_fuse_lang_ar_norm(seq_len) &&
                 !is_last_layer && ctx().output_to_spm) {
                 qwen35_lang_source::all_reduce_rmsnorm(
@@ -2962,8 +3024,10 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
     decls.push_back({"gate",       mlp,  mlp_begin, layer_end, StorageClass::Temp, 0, nullptr});
     decls.push_back({"up",         mlp,  mlp_begin, mlp_begin, StorageClass::Temp, 0, nullptr});
     // L2: the down partial is produced after gate/up/silu consume up.
-    decls.push_back({"down", res, ces_wide_prefill ? layer_end : mlp_begin,
+    const bool late_down = ces_wide_prefill || (wall_lang_fp8_w8a8_ && wide_prefill);
+    decls.push_back({"down", res, late_down ? layer_end : mlp_begin,
                      layer_end, StorageClass::Temp, 0, nullptr});
+
     if (wall_action_fusion_) {
         // X of a fused MLP down whose Y/Z/W leave the stream buffers: live
         // alongside the MLP buffers so it never aliases them.
@@ -3235,6 +3299,20 @@ std::vector<BufferDecl> Qwen3_5Model::declare_buffers(const LayoutContext& ctx) 
             BP("gdn_c_m",       CS * hidden,  6, 6),
         });
     }
+    if (wall_lang_fp8_w8a8_ && !action_mode_ && cs >= 64) {
+        // Declared after all existing buffers so first-fit preserves every FP16
+        // offset without fragmentation; row-parallel sites (O, GDN O, Down)
+        // alias dead input_norm / residual1 regions for zero peak increase.
+        const int64_t fp8_sa = A(cs * 16 * DWIDTH);
+        decls.push_back({"fp8_qkv_q",     A(cs * h), 2, 2, StorageClass::Temp, 0, nullptr});
+        decls.push_back({"fp8_qkv_sa",    fp8_sa,    2, 2, StorageClass::Temp, 0, nullptr});
+        decls.push_back({"fp8_gateup_q",  A(cs * h), mlp_begin, mlp_begin, StorageClass::Temp, 0, nullptr});
+        decls.push_back({"fp8_gateup_sa", fp8_sa,    mlp_begin, mlp_begin, StorageClass::Temp, 0, nullptr});
+        if (has_gdn_) {
+            decls.push_back({"fp8_zba_q",  A(cs * h), 1 + mixer_shift, 1 + mixer_shift, StorageClass::Temp, 0, nullptr});
+            decls.push_back({"fp8_zba_sa", fp8_sa,    1 + mixer_shift, 1 + mixer_shift, StorageClass::Temp, 0, nullptr});
+        }
+    }
     return decls;
 }
 
@@ -3262,6 +3340,7 @@ int64_t Qwen3_5Model::subclass_layout_hash() const {
     // MXINT8 swaps the GEMM weights for INT8 tiles plus E8M0 scale bytes
     // (the activations stay FP16 in W8A16).
     if (wall_action_mxint8_) hash = detail::layout_mix(hash, 0x4d584638);
+    if (wall_lang_fp8_w8a8_) hash = detail::layout_mix(hash, 0x4c465038);
     if (wall_action_mode_ && action_residual_scale_ != 4.0)
         hash = detail::layout_mix(hash, static_cast<int64_t>(action_residual_scale_));
     // Diagnostics add fixed-target DMAs to the Graph. Toggling the global
@@ -3739,6 +3818,78 @@ std::vector<at::Tensor> Qwen3_5Model::quantize_action_mxint8_weights() {
     return out;
 }
 
+std::vector<at::Tensor> Qwen3_5Model::quantize_lang_fp8_weights() {
+    TORCH_CHECK(num_layers() > 0 && !layer_weights_.empty(),
+                "Qwen3.5 Language FP8 W8A8 quantization requires set_weights first");
+    TORCH_CHECK(!action_mode_ && lang_fp8_.empty(),
+                "Qwen3.5 Language FP8 W8A8 quantization must run once on the base language handle");
+    TORCH_CHECK(qwen35_lang_packed_source::fp8_w8a8_available(),
+                "Language FP8 W8A8 requires an rpu_ops SDK with rpu_ops/fp8_w8a8_abi.hpp");
+    TORCH_CHECK(hidden_size() == 2048 && intermediate_size() == 6144 &&
+                    num_q_heads() == 8 && num_kv_heads() == 8 && head_dim() == 256,
+                "Qwen3.5 Language FP8 W8A8 requires hidden=2048, intermediate=6144, 8x256 attn");
+    TORCH_CHECK(source_lang_weights_set_,
+                "Qwen3.5 Language FP8 W8A8 requires qwen3_5_set_source_lang_weights first");
+    auto bytes = [](const at::Tensor& like, int64_t count) {
+        auto storage = at::empty({count + 256}, like.options().dtype(at::kByte));
+        const uint64_t address = RpuGetDevAddr(storage.data_ptr());
+        return storage.narrow(0, static_cast<int64_t>((256 - (address & 255)) & 255), count);
+    };
+    std::vector<LangFp8Weights> weights(num_layers());
+    std::vector<at::Tensor> out;
+    out.reserve(static_cast<size_t>(num_layers()) * 8);
+    for (int64_t i = 0; i < num_layers(); ++i) {
+        const auto& lw = layer_weights_[i];
+        auto& w = weights[i];
+        if (layer_is_full_[i]) {
+            TORCH_CHECK(lw.source_qkv_w.defined() && lw.source_qkv_w.numel() == 8192LL * 2048,
+                        "Language FP8 layer ", i, " requires planar source_qkv [8192,2048]");
+            TORCH_CHECK(lw.o_w.defined() && lw.o_w.numel() == 2048LL * 2048,
+                        "Language FP8 layer ", i, " requires o_w [2048,2048]");
+            w.qkv_or_zba = bytes(lw.source_qkv_w, 8192LL * 2048);
+            w.qkv_or_zba_scale = bytes(lw.source_qkv_w, 8192LL * 32);
+            qwen35_lang_packed_source::fp8_quant_col_weight_k2048(
+                lw.source_qkv_w, w.qkv_or_zba, w.qkv_or_zba_scale, 64);
+            w.o = bytes(lw.o_w, 2048LL * 2048);
+            w.o_scale = bytes(lw.o_w, 2048LL * 256);
+            qwen35_lang_packed_source::fp8_quant_row_weight_k2048(
+                lw.o_w, w.o, w.o_scale, 128);
+        } else {
+            TORCH_CHECK(lw.source_qkv_zba_w.defined() && lw.source_qkv_zba_w.numel() == 8448LL * 2048,
+                        "Language FP8 GDN layer ", i, " requires source_qkv_zba [8448,2048]");
+            TORCH_CHECK(lw.gdn_out_w.defined() && lw.gdn_out_w.numel() == 2048LL * 2048,
+                        "Language FP8 GDN layer ", i, " requires gdn_out_w [2048,2048]");
+            w.qkv_or_zba = bytes(lw.source_qkv_zba_w, 8448LL * 2048);
+            w.qkv_or_zba_scale = bytes(lw.source_qkv_zba_w, 8448LL * 32);
+            qwen35_lang_packed_source::fp8_quant_col_weight_k2048(
+                lw.source_qkv_zba_w, w.qkv_or_zba, w.qkv_or_zba_scale, 66);
+            w.o = bytes(lw.gdn_out_w, 2048LL * 2048);
+            w.o_scale = bytes(lw.gdn_out_w, 2048LL * 256);
+            qwen35_lang_packed_source::fp8_quant_row_weight_k2048(
+                lw.gdn_out_w, w.o, w.o_scale, 128);
+        }
+        TORCH_CHECK(lw.source_gateup_w.defined() && lw.source_gateup_w.numel() == 12288LL * 2048,
+                    "Language FP8 layer ", i, " requires source_gateup [12288,2048]");
+        TORCH_CHECK(lw.down_w.defined() && lw.down_w.numel() == 2048LL * 6144,
+                    "Language FP8 layer ", i, " requires down_w [2048,6144]");
+        w.gateup = bytes(lw.source_gateup_w, 12288LL * 2048);
+        w.gateup_scale = bytes(lw.source_gateup_w, 12288LL * 32);
+        qwen35_lang_packed_source::fp8_quant_col_weight_k2048(
+            lw.source_gateup_w, w.gateup, w.gateup_scale, 96);
+        w.down = bytes(lw.down_w, 2048LL * 6144);
+        w.down_scale = bytes(lw.down_w, 2048LL * 256);
+        qwen35_lang_packed_source::fp8_quant_row_weight_k6144(
+            lw.down_w, w.down, w.down_scale, 128);
+        for (const auto* t : {&w.qkv_or_zba, &w.qkv_or_zba_scale, &w.o, &w.o_scale,
+                              &w.gateup, &w.gateup_scale, &w.down, &w.down_scale})
+            out.push_back(*t);
+    }
+    lang_fp8_ = std::move(weights);
+    wall_lang_fp8_w8a8_ = true;
+    invalidate_model_state();
+    return out;
+}
+
 uint32_t Qwen3_5Model::action_plane_addr(const char* name) {
     if (!wall_action_fusion_) return addr(0, name);
     // [q|k|v|gate] planes of [action_len, 256] FP16 in one block.
@@ -4051,6 +4202,8 @@ void Qwen3_5Model::set_weights(
     action_qkvg_w_.clear();
     wall_action_mxint8_ = false;
     action_mx_.clear();
+    wall_lang_fp8_w8a8_ = false;
+    lang_fp8_.clear();
     action_mod_fixed_ = {};
     action_mod_source_ = {};
     action_mod_copied_version_ = {};
@@ -4296,6 +4449,11 @@ void rpu_qwen3_5_set_action_fusion_weights(
 std::vector<at::Tensor> rpu_qwen3_5_quantize_action_mxint8_weights(int64_t handle) {
     return Qwen3_5Registry::get(handle, "rpu_qwen3_5_quantize_action_mxint8_weights")
         ->quantize_action_mxint8_weights();
+}
+
+std::vector<at::Tensor> rpu_qwen3_5_quantize_lang_fp8_weights(int64_t handle) {
+    return Qwen3_5Registry::get(handle, "rpu_qwen3_5_quantize_lang_fp8_weights")
+        ->quantize_lang_fp8_weights();
 }
 
 void rpu_qwen3_5_set_prefill_rope(int64_t handle, const at::Tensor& cos, const at::Tensor& sin) {

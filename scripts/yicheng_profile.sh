@@ -29,7 +29,7 @@ YICHENG_RPU_ENV=(
     "QWEN3_5_VISION_GRAPH_MAX_ENTRIES=8"
 )
 
-# --prec fp16|action_mxint8|mxint8.
+# --prec fp16|action_mxint8|mxint8|rpu_c3.
 #   fp16          : Action=fp16, Vision=fp16, Lang=fp16 (default)
 #   action_mxint8 : Action=mxint8 (W8A16), Vision=fp16, Lang=fp16 (recommended P0)
 #   mxint8        : Action=mxint8 (W8A16), Vision=mxint8 (W8A16), Lang=fp16 (compat)
@@ -58,7 +58,14 @@ yicheng_precision() {
                 "RPU_WALL_QWEN35_LANG_PRECISION=fp16"
             )
             YICHENG_PRECISION_ARGS=(--action-precision mxint8) ;;
-        *) echo "--prec must be fp16, action_mxint8 or mxint8, got: ${1:-<empty>}" >&2; return 2 ;;
+        rpu_c3)
+            YICHENG_PRECISION_ENV=(
+                "RPU_WALL_QWEN35_ACTION_PRECISION=mxint8"
+                "RPU_WALL_QWEN35_VISION_PRECISION=fp8_w8a8"
+                "RPU_WALL_QWEN35_LANG_PRECISION=fp8_w8a8"
+            )
+            YICHENG_PRECISION_ARGS=(--action-precision mxint8) ;;
+        *) echo "--prec must be fp16, action_mxint8, mxint8 or rpu_c3, got: ${1:-<empty>}" >&2; return 2 ;;
     esac
 }
 

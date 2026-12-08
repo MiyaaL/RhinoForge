@@ -75,6 +75,38 @@ PYBIND11_MODULE(rpu_backend, m) {
     return false;
 #endif
   });
+  m.def("_source_vision_fp8_w8a8_available", []() {
+#if defined(RPU_HAS_SOURCE_FP8_W8A8)
+    return rpu_ops::has_kernel("fp8_quant_rows_f16") &&
+        rpu_ops::has_kernel("fp8_quant_col_weight_k1024_f16") &&
+        rpu_ops::has_kernel("fp8_quant_col_weight_k4096_f16") &&
+        rpu_ops::has_kernel("fp8_quant_row_weight_k1024_f16") &&
+        rpu_ops::has_kernel("fp8_quant_row_weight_k4096_f16") &&
+        rpu_ops::has_kernel("vision_qkv_rope_fp8_w8a8") &&
+        rpu_ops::has_kernel("vision_up_gelu_fp8_w8a8") &&
+        rpu_ops::has_kernel("vision_o_fp8_w8a8") &&
+        rpu_ops::has_kernel("vision_down_fp8_w8a8") &&
+        rpu_ops::has_kernel("merger_fc1_gelu_fp8_w8a8") &&
+        rpu_ops::has_kernel("merger_fc2_fp8_w8a8");
+#else
+    return false;
+#endif
+  });
+  m.def("_source_lang_fp8_w8a8_available", []() {
+#if defined(RPU_HAS_SOURCE_FP8_W8A8)
+    return rpu_ops::has_kernel("fp8_quant_rows_f16") &&
+        rpu_ops::has_kernel("fp8_quant_col_weight_k2048_f16") &&
+        rpu_ops::has_kernel("fp8_quant_row_weight_k2048_f16") &&
+        rpu_ops::has_kernel("fp8_quant_row_weight_k6144_f16") &&
+        rpu_ops::has_kernel("lang_qkv_fp8_w8a8") &&
+        rpu_ops::has_kernel("lang_qkv_zba_fp8_w8a8") &&
+        rpu_ops::has_kernel("lang_gateup_fp8_w8a8") &&
+        rpu_ops::has_kernel("lang_o_fp8_w8a8") &&
+        rpu_ops::has_kernel("lang_down_fp8_w8a8");
+#else
+    return false;
+#endif
+  });
   m.def("_source_action_rows_available", []() {
 #if defined(RPU_HAS_SOURCE_ACTION) && defined(RPU_OPS_HAS_ACTION_ROWS)
     return true;

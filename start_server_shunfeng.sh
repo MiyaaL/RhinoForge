@@ -30,7 +30,7 @@ ACTION=start
 
 usage() {
     cat <<'EOF'
-Usage: start_server_shunfeng.sh [--prec fp16|mxint8] [--nfe N] [--dump] [--dump-dir DIRECTORY] [--stop] [--check]
+Usage: start_server_shunfeng.sh [--prec fp16|action_mxint8|mxint8|rpu_c3] [--nfe N] [--dump] [--dump-dir DIRECTORY] [--stop] [--check]
 
 Start the RPU SF package-sorting service exactly like the 5090 start_server.sh
 (ws://0.0.0.0:43001, health http://127.0.0.1:43001/healthz).
@@ -59,7 +59,7 @@ while (( $# )); do
             [[ $# -ge 2 && -n "$2" ]] || { echo '--dump-dir requires a directory' >&2; exit 2; }
             SERVER_DUMP_ENABLED=1; SERVER_DUMP_DIR="$2"; shift 2 ;;
         --prec)
-            [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16 or mxint8' >&2; exit 2; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16, action_mxint8, mxint8 or rpu_c3' >&2; exit 2; }
             PRECISION="$2"; shift 2 ;;
         --prec=*) PRECISION="${1#--prec=}"; shift ;;
         --nfe)

@@ -94,6 +94,10 @@ TORCH_LIBRARY(rpu, m) {
         TORCH_FN(rpu_qwen3_5_quantize_action_mxint8_weights));
   m.def("qwen3_5_quantize_vision_mxint8_weights(int handle) -> Tensor[]",
         TORCH_FN(rpu_qwen3_5_quantize_vision_mxint8_weights));
+  m.def("qwen3_5_quantize_vision_fp8_weights(int handle) -> Tensor[]",
+        TORCH_FN(rpu_qwen3_5_quantize_vision_fp8_weights));
+  m.def("qwen3_5_quantize_lang_fp8_weights(int handle) -> Tensor[]",
+        TORCH_FN(rpu_qwen3_5_quantize_lang_fp8_weights));
   m.def("qwen3_5_forward(int handle, Tensor hidden_states, Tensor[] k_caches, Tensor[] v_caches, Tensor[] gdn_states, Tensor[] conv_states, Tensor? attention_mask, int position, bool is_causal) -> Tensor");
   m.def("qwen3_5_set_prefill_rope(int handle, Tensor cos, Tensor sin) -> ()");
   m.def("qwen3_5_set_wall_action_prefix_bucket",

@@ -767,6 +767,30 @@ void KernelCache::initialize() {
                                             rpu_source_ops::vision_small_items_fusion_enabled()),
                              std::make_pair("merger_fc2_mxint8", source.vision),
 #endif
+#if defined(RPU_HAS_SOURCE_FP8_W8A8)
+                             std::make_pair("fp8_quant_rows_f16", source.vision || source.lang),
+                             std::make_pair("fp8_quant_col_weight_k1024_f16", source.vision),
+                             std::make_pair("fp8_quant_col_weight_k2048_f16", source.lang),
+                             std::make_pair("fp8_quant_col_weight_k4096_f16", source.vision),
+                             std::make_pair("fp8_quant_row_weight_k1024_f16", source.vision),
+                             std::make_pair("fp8_quant_row_weight_k2048_f16", source.lang),
+                             std::make_pair("fp8_quant_row_weight_k4096_f16", source.vision),
+                             std::make_pair("fp8_quant_row_weight_k6144_f16", source.lang),
+                             std::make_pair("lang_qkv_fp8_w8a8", source.lang),
+                             std::make_pair("lang_qkv_zba_fp8_w8a8", source.lang),
+                             std::make_pair("lang_gateup_fp8_w8a8", source.lang),
+                             std::make_pair("lang_o_fp8_w8a8", source.lang),
+                             std::make_pair("lang_down_fp8_w8a8", source.lang),
+                             std::make_pair("vision_qkv_rope_fp8_w8a8",
+                                            rpu_source_ops::vision_fusion_enabled()),
+                             std::make_pair("vision_up_gelu_fp8_w8a8",
+                                            rpu_source_ops::vision_fusion_enabled()),
+                             std::make_pair("vision_o_fp8_w8a8", source.vision),
+                             std::make_pair("vision_down_fp8_w8a8", source.vision),
+                             std::make_pair("merger_fc1_gelu_fp8_w8a8",
+                                            rpu_source_ops::vision_small_items_fusion_enabled()),
+                             std::make_pair("merger_fc2_fp8_w8a8", source.vision),
+#endif
                              std::make_pair("gather_embedding_f16",
                                             source.embedding || source.vision)}) {
         if (!item.second) continue;

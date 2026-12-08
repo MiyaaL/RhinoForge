@@ -88,6 +88,7 @@ public:
     // gate, gate scale, up, up scale, down, down scale, o, o scale, q|k|v|gate
     // and its scale (o/qkvg empty on identity layers) for verification.
     std::vector<at::Tensor> quantize_action_mxint8_weights();
+    std::vector<at::Tensor> quantize_lang_fp8_weights();
 
     // Per-forward entry. gdn_states / conv_states are parallel-indexed (full
     // slots empty). Stashed for the GDN seam, then run_all_layers.
@@ -340,6 +341,15 @@ private:
     };
     std::vector<ActionMxint8Weights> action_mx_;
     bool                       wall_action_mxint8_ = false;
+    // Per-Token x Per-Channel FP8 E4M3FN W8A8 Language Prefill (RPU_C3 route).
+    struct LangFp8Weights {
+        at::Tensor qkv_or_zba, qkv_or_zba_scale;
+        at::Tensor o, o_scale;
+        at::Tensor gateup, gateup_scale;
+        at::Tensor down, down_scale;
+    };
+    std::vector<LangFp8Weights> lang_fp8_;
+    bool                       wall_lang_fp8_w8a8_ = false;
     // Model-owned 256-byte aligned copies of the modulation table, one per
     // layout ([0] step rows, [1] RTC clean/step pairs) so D0 and RTC Graphs
     // keep their own baked row addresses. Fused programs bake them at BUILD;

@@ -17,6 +17,9 @@
 #ifdef RPU_HAS_SOURCE_VISION_MXINT8
 #include <rpu_ops/mxint8_abi.hpp>
 #endif
+#ifdef RPU_HAS_SOURCE_FP8_W8A8
+#include <rpu_ops/fp8_w8a8_abi.hpp>
+#endif
 
 namespace qwen35_vision_source {
 inline bool enabled() { return rpu_source_ops::configuration().vision; }
@@ -340,6 +343,167 @@ inline bool merger_fc1_gelu_mxint8(const at::Tensor&, const at::Tensor&,
                                    std::uint32_t) {
     return false;
 }
+#endif
+
+#ifdef RPU_HAS_SOURCE_FP8_W8A8
+namespace fp8 = rpu_ops::fp8_w8a8;
+
+inline bool fp8_w8a8_available() {
+    return rpu_ops::has_kernel("fp8_quant_rows_f16") &&
+           rpu_ops::has_kernel("fp8_quant_col_weight_k1024_f16") &&
+           rpu_ops::has_kernel("fp8_quant_col_weight_k4096_f16") &&
+           rpu_ops::has_kernel("fp8_quant_row_weight_k1024_f16") &&
+           rpu_ops::has_kernel("fp8_quant_row_weight_k4096_f16") &&
+           rpu_ops::has_kernel("vision_qkv_rope_fp8_w8a8") &&
+           rpu_ops::has_kernel("vision_up_gelu_fp8_w8a8") &&
+           rpu_ops::has_kernel("vision_o_fp8_w8a8") &&
+           rpu_ops::has_kernel("vision_down_fp8_w8a8") &&
+           rpu_ops::has_kernel("merger_fc1_gelu_fp8_w8a8") &&
+           rpu_ops::has_kernel("merger_fc2_fp8_w8a8");
+}
+
+inline void launch_fp8(const fp8::Plan& plan) {
+    auto* kernel = GET_KERNEL(plan.name);
+    TORCH_CHECK(kernel, "Vision FP8 W8A8 program is unavailable: ", plan.name);
+    TORCH_CHECK(fp8::apply(*kernel, plan) == 0,
+                "Vision FP8 W8A8 parameter binding failed: ", plan.name);
+    auto* queue = GET_QUEUE(8);
+    queue->set_broadcast_mode(true);
+    queue->enqueu_kernel(*kernel, {plan.grid[0], plan.grid[1], plan.grid[2]},
+                         {0, 1, 2, 3, 4, 5, 6, 7});
+}
+
+inline std::uint64_t fp8_ddr(const at::Tensor& tensor, std::uint64_t bytes,
+                             const char* what) {
+    TORCH_CHECK(tensor.defined() &&
+                    tensor.device().type() == at::kPrivateUse1 &&
+                    tensor.scalar_type() == at::kByte &&
+                    tensor.is_contiguous() &&
+                    static_cast<std::uint64_t>(tensor.numel()) == bytes,
+                what, " byte tensor mismatch");
+    const auto address = ::rhino_lkn::RpuGetDevAddr(tensor.data_ptr());
+    TORCH_CHECK((address & 0xFFU) == 0, what, " must be 256-byte aligned");
+    return address;
+}
+
+inline void fp8_quant_col_weight_k1024(const at::Tensor& src, const at::Tensor& q,
+                                       const at::Tensor& ws, std::uint32_t blocks) {
+    launch_fp8(fp8::quant_col_weight_k1024({
+        ddr(src), fp8_ddr(q, static_cast<std::uint64_t>(blocks) * 128ULL * 1024ULL, "vision fp8 W"),
+        fp8_ddr(ws, fp8::col_weight_scale_bytes(blocks * 128u), "vision fp8 Ws"), blocks}));
+}
+inline void fp8_quant_col_weight_k4096(const at::Tensor& src, const at::Tensor& q,
+                                       const at::Tensor& ws, std::uint32_t blocks) {
+    launch_fp8(fp8::quant_col_weight_k4096({
+        ddr(src), fp8_ddr(q, static_cast<std::uint64_t>(blocks) * 128ULL * 4096ULL, "merger fp8 W"),
+        fp8_ddr(ws, fp8::col_weight_scale_bytes(blocks * 128u), "merger fp8 Ws"), blocks}));
+}
+inline void fp8_quant_row_weight_k1024(const at::Tensor& src, const at::Tensor& q,
+                                       const at::Tensor& ws, std::uint32_t blocks) {
+    launch_fp8(fp8::quant_row_weight_k1024({
+        ddr(src), fp8_ddr(q, static_cast<std::uint64_t>(blocks) * 16ULL * 1024ULL, "vision fp8 W"),
+        fp8_ddr(ws, fp8::row_weight_scale_bytes(blocks * 16u), "vision fp8 Ws"), blocks}));
+}
+inline void fp8_quant_row_weight_k4096(const at::Tensor& src, const at::Tensor& q,
+                                       const at::Tensor& ws, std::uint32_t blocks) {
+    launch_fp8(fp8::quant_row_weight_k4096({
+        ddr(src), fp8_ddr(q, static_cast<std::uint64_t>(blocks) * 16ULL * 4096ULL, "vision fp8 W"),
+        fp8_ddr(ws, fp8::row_weight_scale_bytes(blocks * 16u), "vision fp8 Ws"), blocks}));
+}
+
+inline bool qkv_rope_fp8(const at::Tensor& weight, const at::Tensor& scales,
+                         std::uint32_t q_out, std::uint32_t src_f16,
+                         std::uint32_t act_q, std::uint32_t act_sa,
+                         std::uint32_t bias, std::uint32_t rows,
+                         std::uint32_t k_out, std::uint32_t v_out,
+                         std::uint32_t cos_t, std::uint32_t sin_t) {
+    launch_fp8(fp8::quant_rows({src_f16, act_q, act_sa, rows, 1024}));
+    launch_fp8(fp8::vision_qkv_rope({
+        act_q, act_sa,
+        fp8_ddr(weight, 3072ULL * 1024ULL, "vision qkv fp8 W"),
+        fp8_ddr(scales, fp8::col_weight_scale_bytes(3072), "vision qkv fp8 Ws"),
+        q_out, bias, k_out, v_out, cos_t, sin_t, rows}));
+    return true;
+}
+
+inline bool up_gelu_fp8(const at::Tensor& weight, const at::Tensor& scales,
+                        std::uint32_t out, std::uint32_t src_f16,
+                        std::uint32_t act_q, std::uint32_t act_sa,
+                        std::uint32_t bias, std::uint32_t rows) {
+    launch_fp8(fp8::quant_rows({src_f16, act_q, act_sa, rows, 1024}));
+    launch_fp8(fp8::vision_up_gelu({
+        act_q, act_sa,
+        fp8_ddr(weight, 4096ULL * 1024ULL, "vision up fp8 W"),
+        fp8_ddr(scales, fp8::col_weight_scale_bytes(4096), "vision up fp8 Ws"),
+        out, bias, rows}));
+    return true;
+}
+
+inline bool merger_fc1_gelu_fp8(const at::Tensor& weight, const at::Tensor& scales,
+                                std::uint32_t out, std::uint32_t src_f16,
+                                std::uint32_t act_q, std::uint32_t act_sa,
+                                std::uint32_t bias, std::uint32_t rows) {
+    launch_fp8(fp8::quant_rows({src_f16, act_q, act_sa, rows, 4096}));
+    launch_fp8(fp8::merger_fc1_gelu({
+        act_q, act_sa,
+        fp8_ddr(weight, 4096ULL * 4096ULL, "merger fc1 fp8 W"),
+        fp8_ddr(scales, fp8::col_weight_scale_bytes(4096), "merger fc1 fp8 Ws"),
+        out, bias, rows}));
+    return true;
+}
+
+inline bool linear_fp8(const at::Tensor& weight, const at::Tensor& scales,
+                       std::uint32_t src_f16, std::uint32_t act_q,
+                       std::uint32_t act_sa, std::uint32_t out,
+                       int64_t rows, int64_t n, int64_t k, int partition,
+                       std::uint32_t bias) {
+    TORCH_CHECK(partition == 0, "vision linear_fp8 handles row-parallel o/down/fc2");
+    const std::uint32_t r = static_cast<std::uint32_t>(rows);
+    const std::uint32_t k_local = static_cast<std::uint32_t>(k / 8);
+    launch_fp8(fp8::quant_rows({offset(src_f16), offset(act_q), offset(act_sa), r, k_local}));
+    const auto w_ddr = fp8_ddr(weight, static_cast<std::uint64_t>(n) * k, "vision row fp8 W");
+    const auto ws_ddr = fp8_ddr(scales, fp8::row_weight_scale_bytes(static_cast<std::uint32_t>(n)),
+                                "vision row fp8 Ws");
+    if (n == 1024 && k == 1024) {
+        launch_fp8(fp8::vision_o({offset(act_q), offset(act_sa), w_ddr, ws_ddr,
+                                  offset(out), offset(bias), r}));
+        return true;
+    }
+    if (n == 1024 && k == 4096) {
+        launch_fp8(fp8::vision_down({offset(act_q), offset(act_sa), w_ddr, ws_ddr,
+                                     offset(out), offset(bias), r}));
+        return true;
+    }
+    if (n == 2048 && k == 4096) {
+        launch_fp8(fp8::merger_fc2({offset(act_q), offset(act_sa), w_ddr, ws_ddr,
+                                    offset(out), offset(bias), r}));
+        return true;
+    }
+    TORCH_CHECK(false, "unsupported vision linear_fp8 shape (", n, ", ", k, ")");
+}
+#else
+inline bool fp8_w8a8_available() { return false; }
+inline void fp8_quant_col_weight_k1024(const at::Tensor&, const at::Tensor&, const at::Tensor&, std::uint32_t) {
+    TORCH_CHECK(false, "Vision FP8 W8A8 requires rpu_ops/fp8_w8a8_abi.hpp");
+}
+inline void fp8_quant_col_weight_k4096(const at::Tensor&, const at::Tensor&, const at::Tensor&, std::uint32_t) {
+    TORCH_CHECK(false, "Vision FP8 W8A8 requires rpu_ops/fp8_w8a8_abi.hpp");
+}
+inline void fp8_quant_row_weight_k1024(const at::Tensor&, const at::Tensor&, const at::Tensor&, std::uint32_t) {
+    TORCH_CHECK(false, "Vision FP8 W8A8 requires rpu_ops/fp8_w8a8_abi.hpp");
+}
+inline void fp8_quant_row_weight_k4096(const at::Tensor&, const at::Tensor&, const at::Tensor&, std::uint32_t) {
+    TORCH_CHECK(false, "Vision FP8 W8A8 requires rpu_ops/fp8_w8a8_abi.hpp");
+}
+inline bool qkv_rope_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
+                         std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                         std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { return false; }
+inline bool up_gelu_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
+                        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { return false; }
+inline bool merger_fc1_gelu_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
+                                std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { return false; }
+inline bool linear_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
+                       std::uint32_t, std::uint32_t, int64_t, int64_t, int64_t, int, std::uint32_t) { return false; }
 #endif
 
 inline void gelu(std::uint32_t input, std::uint32_t output, int64_t elements,

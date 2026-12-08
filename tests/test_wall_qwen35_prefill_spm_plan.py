@@ -99,7 +99,7 @@ public:
  SdpaConfig make_sdpa_config(int mask=1) const {
    return {SdpaKernelType::FLASH_ATTN_SPM,256,8,8,8,mask};
  }
- bool action_mode_=false, wall_action_mode_=false, wall_action_fusion_=false, wall_action_mxint8_=false;
+ bool action_mode_=false, wall_action_mode_=false, wall_action_fusion_=false, wall_action_mxint8_=false, wall_lang_fp8_w8a8_=false;
  bool wall_v1010_profile_=false;
  int64_t wall_max_prefix_rows() const { return wall_v1010_profile_ ? 512 : 384; }
  bool wall_action_rtc_enabled_=false, has_mrope_=true, has_qk_norm_=true, has_gdn_=true;
@@ -142,7 +142,8 @@ void legacy_carry(std::vector<BufferDecl>& decls) {
 int main(int argc,char** argv) {
  const int rows=std::stoi(argv[1]); const std::string mode=argv[2];
  Qwen3_5Model m;
- if(mode=="ces") { ces_profile=true; m.wall_v1010_profile_=true; }
+ if(mode=="ces" || mode=="ces_fp8") { ces_profile=true; m.wall_v1010_profile_=true; }
+ if(mode=="ces_fp8" || mode=="fused_fp8") m.wall_lang_fp8_w8a8_=true;
  if(mode=="unfused") fusion_enabled=false;
  if(mode=="reference") { fusion_enabled=false; source_enabled=false; }
  if(mode=="action" || mode=="action_mxint8") {
@@ -154,7 +155,7 @@ int main(int argc,char** argv) {
  auto decls=m.declare_buffers({rows}); Slots slots;
  auto peak=planned(decls,&slots);
  std::cout<<peak;
- if(mode=="ces") {
+ if(mode=="ces" || mode=="ces_fp8") {
    int64_t persistent=0;
    for(const auto& d:decls) {
      if(d.storage==StorageClass::Persistent) persistent+=d.size;
@@ -260,3 +261,14 @@ def test_small_or_split_bucket_keeps_legal_nonoverlapping_lifetimes(planner_prob
 ])
 def test_reference_unfused_and_action_manifests_remain_legal(planner_probe, mode, rows, peak):
     assert planner_probe(rows, mode) == (peak,)
+
+
+@pytest.mark.parametrize("rows,fp16_peak", [(448, 6_193_152), (464, 6_414_336), (512, 7_077_888)])
+def test_ces_fp8_w8a8_fits_within_zero_peak_budget(planner_probe, rows, fp16_peak):
+    peak, persistent = planner_probe(rows, "ces_fp8")
+    assert persistent == 290_816
+    # Phase-scoped FP8 activation buffers + residual1-aliased down scratch
+    # must stay within the co-resident H16 temporary budget with >=64 KiB margin.
+    available = 8_387_584 - (501_760 + 290_816 + 188_672) - 65_536
+    assert available - peak >= 65_536, f"rows={rows}: peak={peak}, available={available}"
+    assert peak <= fp16_peak + 131_072, f"rows={rows}: peak={peak} vs fp16={fp16_peak}"

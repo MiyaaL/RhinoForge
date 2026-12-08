@@ -146,6 +146,7 @@ public:
     // before the first forward. The returned tensors own the quantized DDR
     // storage (keepalive mirrors quantize_action_mxint8_weights).
     std::vector<at::Tensor> quantize_vision_mxint8_weights();
+    std::vector<at::Tensor> quantize_vision_fp8_weights();
 
     // Expose the keepalive bases for adapter-side copy_in.
     at::Tensor& position_idx_keepalive() { return position_idx_keepalive_; }
@@ -309,6 +310,10 @@ private:
     VisionMergerMxint8Weights merger_mx_;
     std::vector<VisionMxint8Weights> vision_mx_;
     bool wall_vision_mxint8_ = false;
+    // Native 2.00x FP8 E4M3FN W8A8 weights + replicated FP16 scales (RPU_C3).
+    VisionMergerMxint8Weights merger_fp8_;
+    std::vector<VisionMxint8Weights> vision_fp8_;
+    bool wall_vision_fp8_w8a8_ = false;
 
     // 2D RoPE state
     at::Tensor freq_cos_;
