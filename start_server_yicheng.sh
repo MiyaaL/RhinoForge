@@ -33,7 +33,7 @@ ACTION=start
 
 usage() {
     cat <<EOF
-Usage: start_server_yicheng.sh [--prec fp16|mxint8] [--nfe N] [--dump] [--dump-dir DIRECTORY] [--stop] [--check]
+Usage: start_server_yicheng.sh [--prec fp16|action_mxint8|mxint8] [--nfe N] [--dump] [--dump-dir DIRECTORY] [--stop] [--check]
 
 Start the RPU Yicheng (16685) package-sorting service
 (ws://0.0.0.0:43001, health http://127.0.0.1:43001/healthz).
@@ -42,7 +42,7 @@ Default: dump disabled; --dump-dir also enables dump.
 Dump directory must be under /mnt/nvme/miyaa/work/openloop.
 An already-running server must be stopped before changing dump, precision or NFE.
 
---prec fp16 (default) or mxint8: FP16 is the served default on Rhino Launch 1.2.0.
+--prec fp16 (default), action_mxint8 (Action-only MXINT8 W8A16), or mxint8 (Action+Vision MXINT8 W8A16).
 --nfe N: cold Euler step count 1..10 (default: the profile's ${YICHENG_FLOW_STEPS}). The frozen
 checkpoint serves any count; client async_params.num_flow_steps must match --nfe.
 
@@ -62,7 +62,7 @@ while (( $# )); do
             [[ $# -ge 2 && -n "$2" ]] || { echo '--dump-dir requires a directory' >&2; exit 2; }
             SERVER_DUMP_ENABLED=1; SERVER_DUMP_DIR="$2"; shift 2 ;;
         --prec)
-            [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16 or mxint8' >&2; exit 2; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo '--prec requires fp16, action_mxint8 or mxint8' >&2; exit 2; }
             PRECISION="$2"; shift 2 ;;
         --prec=*) PRECISION="${1#--prec=}"; shift ;;
         --nfe)
@@ -172,7 +172,26 @@ record = load_record(Path(state))
 if record is None or not matches(record):
     raise SystemExit(1)
 argv = record["argv"]
-running = argv[argv.index("--action-precision") + 1] if "--action-precision" in argv else "fp16"
+act_running = argv[argv.index("--action-precision") + 1] if "--action-precision" in argv else "fp16"
+proc_env = {}
+try:
+    raw = Path(f"/proc/{record['pid']}/environ").read_bytes()
+    for item in raw.split(b"\0"):
+        if b"=" in item:
+            k, v = item.split(b"=", 1)
+            proc_env[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
+except OSError:
+    pass
+vis_running = proc_env.get("RPU_WALL_QWEN35_VISION_PRECISION", "fp16")
+lang_running = proc_env.get("RPU_WALL_QWEN35_LANG_PRECISION", "fp16")
+if act_running == "fp16" and vis_running == "fp16" and lang_running == "fp16":
+    running = "fp16"
+elif act_running == "mxint8" and vis_running == "fp16" and lang_running == "fp16":
+    running = "action_mxint8"
+elif act_running == "mxint8" and vis_running == "mxint8" and lang_running == "fp16":
+    running = "mxint8"
+else:
+    running = f"act={act_running},vis={vis_running},lang={lang_running}"
 if running != sys.argv[5]:
     print(f"Server already running with --prec {running}; stop it after the current test, then restart with --prec {sys.argv[5]}.")
     raise SystemExit(3)

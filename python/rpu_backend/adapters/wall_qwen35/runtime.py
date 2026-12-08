@@ -270,6 +270,7 @@ class WallQwen35Runtime:
         profile: Any | None = None,
         action_precision: str | None = None,
         vision_precision: str | None = None,
+        lang_precision: str | None = None,
     ):
         self.checkpoint = Path(checkpoint).expanduser().resolve()
         self.dataset_key = str(dataset_key)
@@ -337,10 +338,9 @@ class WallQwen35Runtime:
                 and self.profile.name not in action_mxint8.SUPPORTED_PROFILES):
             raise ValueError(
                 f"MXINT8 Action supports only {action_mxint8.SUPPORTED_PROFILES}")
-        # The vision tower follows the Action environment: one Action
-        # precision turns every quantized module family on. Language prefill
-        # has no MXINT8 path (see mxint8.py) and always runs FP16.
-        self.lang_precision = "fp16"
+        # Each module precision is configured independently via its own
+        # argument / environment variable (ACTION / VISION / LANG).
+        self.lang_precision = action_mxint8.resolve_lang_precision(lang_precision)
         self.vision_precision = action_mxint8.resolve_vision_precision(vision_precision)
         if (self.vision_precision == "mxint8"
                 and self.profile.name not in action_mxint8.VISION_SUPPORTED_PROFILES):
@@ -471,6 +471,8 @@ class WallQwen35Runtime:
             if vision_precision == "mxint8":
                 _require_wall_vision_mxint8_runtime()
             os.environ["RPU_WALL_QWEN35_VISION_PRECISION"] = vision_precision
+            os.environ["RPU_WALL_QWEN35_LANG_PRECISION"] = getattr(
+                self, "lang_precision", "fp16")
             self._base_adapter = Qwen3_5Adapter(self.base_model)
             self._base_adapter.to_rpu(max_seq_len=self.max_seq_len)
             # The generic adapter deliberately keeps variable-length prefill as
@@ -826,9 +828,8 @@ class WallQwen35Runtime:
                 "wall_qwen35_opt": self.wall_qwen35_opt,
                 "action_execution": "fp16_one_graph" if self.wall_qwen35_opt else "fp16_steps",
                 "action_precision": getattr(self, "action_precision", "fp16"),
-                # Language prefill has one precision by construction; the key
-                # stays in the report for older readers.
-                "lang_precision": "fp16",
+                "vision_precision": getattr(self, "vision_precision", "fp16"),
+                "lang_precision": getattr(self, "lang_precision", "fp16"),
                 "num_flow_steps": getattr(self, "num_flow_steps", self.profile.inference_steps),
                 "action_graph_calls": 1 if self.wall_qwen35_opt else getattr(self, "num_flow_steps", self.profile.inference_steps),
                 "action_prefix_bucket": self.action_expert._rpu_qwen3_5.action_prefix_bucket,

@@ -35,10 +35,28 @@ SHUNFENG_RPU_ENV=(
 # options) for one --prec value.
 shunfeng_precision() {
     case "$1" in
-        fp16|mxint8)
-            SHUNFENG_PRECISION_ENV=("RPU_WALL_QWEN35_ACTION_PRECISION=$1")
-            SHUNFENG_PRECISION_ARGS=(--action-precision "$1") ;;
-        *) echo "--prec must be fp16 or mxint8, got: ${1:-<empty>}" >&2; return 2 ;;
+        fp16)
+            SHUNFENG_PRECISION_ENV=(
+                "RPU_WALL_QWEN35_ACTION_PRECISION=fp16"
+                "RPU_WALL_QWEN35_VISION_PRECISION=fp16"
+                "RPU_WALL_QWEN35_LANG_PRECISION=fp16"
+            )
+            SHUNFENG_PRECISION_ARGS=(--action-precision fp16) ;;
+        action_mxint8)
+            SHUNFENG_PRECISION_ENV=(
+                "RPU_WALL_QWEN35_ACTION_PRECISION=mxint8"
+                "RPU_WALL_QWEN35_VISION_PRECISION=fp16"
+                "RPU_WALL_QWEN35_LANG_PRECISION=fp16"
+            )
+            SHUNFENG_PRECISION_ARGS=(--action-precision mxint8) ;;
+        mxint8)
+            SHUNFENG_PRECISION_ENV=(
+                "RPU_WALL_QWEN35_ACTION_PRECISION=mxint8"
+                "RPU_WALL_QWEN35_VISION_PRECISION=mxint8"
+                "RPU_WALL_QWEN35_LANG_PRECISION=fp16"
+            )
+            SHUNFENG_PRECISION_ARGS=(--action-precision mxint8) ;;
+        *) echo "--prec must be fp16, action_mxint8 or mxint8, got: ${1:-<empty>}" >&2; return 2 ;;
     esac
 }
 

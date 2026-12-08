@@ -132,6 +132,7 @@ class WallQwen35Policy:
         num_flow_steps: int | None = None,
         action_precision: str | None = None,
         vision_precision: str | None = None,
+        lang_precision: str | None = None,
     ) -> "WallQwen35Policy":
         """Validate and bind an admitted checkpoint without loading weights.
 
@@ -203,6 +204,7 @@ class WallQwen35Policy:
             raise ValueError(
                 "MXINT8 vision tower supports only "
                 f"{action_mxint8.VISION_SUPPORTED_PROFILES}")
+        lang_precision = action_mxint8.resolve_lang_precision(lang_precision)
         instance = cls.__new__(cls)
         instance._checkpoint = checkpoint_path
         instance._profile = profile
@@ -215,6 +217,7 @@ class WallQwen35Policy:
         instance._rtc_enabled = rtc_enabled
         instance._action_precision = action_precision
         instance._vision_precision = vision_precision
+        instance._lang_precision = lang_precision
         instance._num_flow_steps = (num_flow_steps if num_flow_steps is not None
                                    else getattr(getattr(profile, "profile", None), "default_num_flow_steps", 10))
         instance._runtime = None
@@ -257,6 +260,11 @@ class WallQwen35Policy:
         """Resolved vision GEMM precision, after any MXINT8 fallback."""
         return self._vision_precision
 
+    @property
+    def lang_precision(self) -> str:
+        """Resolved language prefill GEMM precision."""
+        return getattr(self, "_lang_precision", "fp16")
+
     def to(self, device: str | torch.device) -> "WallQwen35Policy":
         if str(device) != "rpu":
             raise ValueError("WallQwen35Policy supports only .to('rpu')")
@@ -294,8 +302,10 @@ class WallQwen35Policy:
             rtc_options["rtc_enabled"] = True
         if getattr(self, "_action_precision", "fp16") == "mxint8":
             rtc_options["action_precision"] = "mxint8"
-        if getattr(self, "_vision_precision", "fp16") == "mxint8":
-            rtc_options["vision_precision"] = "mxint8"
+        if getattr(self, "_vision_precision", "fp16") != "fp16":
+            rtc_options["vision_precision"] = self._vision_precision
+        if getattr(self, "_lang_precision", "fp16") != "fp16":
+            rtc_options["lang_precision"] = self._lang_precision
         self._install_started = True
         from rpu_backend.adapters.wall_qwen35.runtime import WallQwen35Runtime
 

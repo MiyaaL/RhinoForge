@@ -114,43 +114,66 @@ def test_vision_device_weight_verification_accepts_exact_bytes_and_names_a_diffe
         wall_mx.verify_vision_device_weights(layers, merger, device)
 
 
-def test_vision_precision_resolution_follows_the_action_environment(monkeypatch):
-    # Environment precedence, independent of which programs the loaded
-    # extension carries.
+def test_vision_and_lang_precision_resolution_are_independent_of_action(monkeypatch):
+    # Each module precision is resolved strictly from its own argument or env.
     monkeypatch.setattr(wall_mx, "_mxint8_programs_available", lambda kind: True)
     monkeypatch.delenv(wall_mx.VISION_PRECISION_ENV, raising=False)
+    monkeypatch.delenv(wall_mx.LANG_PRECISION_ENV, raising=False)
     monkeypatch.delenv(wall_mx.PRECISION_ENV, raising=False)
+    assert wall_mx.resolve_precision() == "fp16"
     assert wall_mx.resolve_vision_precision() == "fp16"
-    # The Action environment turns the vision tower on as well.
+    assert wall_mx.resolve_lang_precision() == "fp16"
+    # Enabling Action MXINT8 must NOT silently switch Vision or Language.
     monkeypatch.setenv(wall_mx.PRECISION_ENV, "mxint8")
-    assert wall_mx.resolve_vision_precision() == "mxint8"
-    # An explicit argument and the dedicated env both win over the Action env.
-    assert wall_mx.resolve_vision_precision("fp16") == "fp16"
-    monkeypatch.setenv(wall_mx.VISION_PRECISION_ENV, "fp16")
+    assert wall_mx.resolve_precision() == "mxint8"
     assert wall_mx.resolve_vision_precision() == "fp16"
+    assert wall_mx.resolve_lang_precision() == "fp16"
+    # Dedicated env and explicit argument control Vision independently.
     monkeypatch.setenv(wall_mx.VISION_PRECISION_ENV, "mxint8")
     monkeypatch.setenv(wall_mx.PRECISION_ENV, "fp16")
+    assert wall_mx.resolve_precision() == "fp16"
     assert wall_mx.resolve_vision_precision() == "mxint8"
+    assert wall_mx.resolve_vision_precision("fp16") == "fp16"
     with pytest.raises(ValueError):
         wall_mx.resolve_vision_precision("int8")
+    with pytest.raises(ValueError):
+        wall_mx.resolve_lang_precision("int8")
     monkeypatch.setenv(wall_mx.VISION_VERIFY_ENV, "2")
     with pytest.raises(ValueError):
         wall_mx.vision_verify_requested()
 
 
 def test_vision_mxint8_falls_back_to_fp16_when_programs_are_absent(monkeypatch):
-    # rpu_ops does not compile the MXINT8 programs by default, so a requested
-    # MXINT8 tower degrades to fp16 instead of failing; strict mode keeps the
-    # hard failure so a validation run cannot record fp16 under an mxint8 label.
+    # When MXINT8 programs are excluded from rpu_ops, a requested MXINT8 tower
+    # degrades to fp16 instead of failing; strict mode keeps the hard failure.
     monkeypatch.setattr(wall_mx, "_mxint8_programs_available", lambda kind: False)
-    monkeypatch.delenv(wall_mx.VISION_PRECISION_ENV, raising=False)
     monkeypatch.delenv(wall_mx.STRICT_ENV, raising=False)
-    monkeypatch.setenv(wall_mx.PRECISION_ENV, "mxint8")
+    monkeypatch.setenv(wall_mx.VISION_PRECISION_ENV, "mxint8")
     with pytest.warns(RuntimeWarning, match="Falling back to fp16"):
         assert wall_mx.resolve_vision_precision() == "fp16"
     monkeypatch.setenv(wall_mx.STRICT_ENV, "1")
     with pytest.raises(RuntimeError, match="Falling back to fp16"):
         wall_mx.resolve_vision_precision()
+
+
+def test_yicheng_profile_precision_modes():
+    import subprocess
+    script = ROOT / "scripts/yicheng_profile.sh"
+    for mode, want_act, want_vis, want_lang in (
+        ("fp16", "fp16", "fp16", "fp16"),
+        ("action_mxint8", "mxint8", "fp16", "fp16"),
+        ("mxint8", "mxint8", "mxint8", "fp16"),
+    ):
+        out = subprocess.check_output(
+            ["bash", "-c",
+             f'source "{script}" && yicheng_precision "{mode}" && '
+             'printf "%s\n" "${YICHENG_PRECISION_ENV[@]}" "---" "${YICHENG_PRECISION_ARGS[@]}"'],
+            text=True,
+        )
+        assert f"RPU_WALL_QWEN35_ACTION_PRECISION={want_act}" in out
+        assert f"RPU_WALL_QWEN35_VISION_PRECISION={want_vis}" in out
+        assert f"RPU_WALL_QWEN35_LANG_PRECISION={want_lang}" in out
+        assert f"--action-precision\n{want_act}" in out
 
 
 def test_vision_mxint8_native_contract_is_wired():

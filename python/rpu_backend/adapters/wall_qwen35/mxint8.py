@@ -41,7 +41,11 @@ import torch
 from rpu_backend.quant import mxint8 as mx
 
 PRECISIONS = ("fp16", "mxint8")
+ACTION_PRECISIONS = PRECISIONS
+VISION_PRECISIONS = ("fp16", "mxint8")
+LANG_PRECISIONS = ("fp16",)
 PRECISION_ENV = "RPU_WALL_QWEN35_ACTION_PRECISION"
+LANG_PRECISION_ENV = "RPU_WALL_QWEN35_LANG_PRECISION"
 VERIFY_ENV = "RPU_WALL_QWEN35_ACTION_MXINT8_VERIFY"
 STRICT_ENV = "RPU_WALL_QWEN35_MXINT8_STRICT"
 SUPPORTED_PROFILES = ("ces-v1010-h16", "yicheng-v1116-h16")
@@ -182,15 +186,27 @@ MERGER_DEVICE_KEYS = ("fc1", "fc1_scale", "fc2", "fc2_scale")
 
 
 def resolve_vision_precision(value: str | None = None) -> str:
-    """Explicit argument, else ``RPU_WALL_QWEN35_VISION_PRECISION``, else the
-    Action precision environment, else fp16 (one env turns everything on)."""
+    """Explicit argument, else ``RPU_WALL_QWEN35_VISION_PRECISION``, else fp16.
+
+    Decoupled from ``RPU_WALL_QWEN35_ACTION_PRECISION`` so Action-only MXINT8
+    W8A16 does not silently switch the vision tower."""
     if value is None:
-        value = (os.environ.get(VISION_PRECISION_ENV, "")
-                 or os.environ.get(PRECISION_ENV, "") or "fp16")
-    if value not in PRECISIONS:
-        raise ValueError(f"Wall vision precision must be one of {PRECISIONS}, got {value!r}")
+        value = os.environ.get(VISION_PRECISION_ENV, "") or "fp16"
+    if value not in VISION_PRECISIONS:
+        raise ValueError(
+            f"Wall vision precision must be one of {VISION_PRECISIONS}, got {value!r}")
     if value == "mxint8" and not _mxint8_programs_available("vision"):
         return _fall_back_to_fp16("vision tower")
+    return value
+
+
+def resolve_lang_precision(value: str | None = None) -> str:
+    """Explicit argument, else ``RPU_WALL_QWEN35_LANG_PRECISION``, else fp16."""
+    if value is None:
+        value = os.environ.get(LANG_PRECISION_ENV, "") or "fp16"
+    if value not in LANG_PRECISIONS:
+        raise ValueError(
+            f"Wall language precision must be one of {LANG_PRECISIONS}, got {value!r}")
     return value
 
 

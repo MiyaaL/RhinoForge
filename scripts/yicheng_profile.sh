@@ -29,15 +29,36 @@ YICHENG_RPU_ENV=(
     "QWEN3_5_VISION_GRAPH_MAX_ENTRIES=8"
 )
 
-# --prec fp16|mxint8. fp16 is the default served profile on Rhino Launch 1.2.0.
+# --prec fp16|action_mxint8|mxint8.
+#   fp16          : Action=fp16, Vision=fp16, Lang=fp16 (default)
+#   action_mxint8 : Action=mxint8 (W8A16), Vision=fp16, Lang=fp16 (recommended P0)
+#   mxint8        : Action=mxint8 (W8A16), Vision=mxint8 (W8A16), Lang=fp16 (compat)
 # Set YICHENG_PRECISION_ENV (environment) and YICHENG_PRECISION_ARGS (server
 # options) for one --prec value.
 yicheng_precision() {
     case "$1" in
-        fp16|mxint8)
-            YICHENG_PRECISION_ENV=("RPU_WALL_QWEN35_ACTION_PRECISION=$1")
-            YICHENG_PRECISION_ARGS=(--action-precision "$1") ;;
-        *) echo "--prec must be fp16 or mxint8, got: ${1:-<empty>}" >&2; return 2 ;;
+        fp16)
+            YICHENG_PRECISION_ENV=(
+                "RPU_WALL_QWEN35_ACTION_PRECISION=fp16"
+                "RPU_WALL_QWEN35_VISION_PRECISION=fp16"
+                "RPU_WALL_QWEN35_LANG_PRECISION=fp16"
+            )
+            YICHENG_PRECISION_ARGS=(--action-precision fp16) ;;
+        action_mxint8)
+            YICHENG_PRECISION_ENV=(
+                "RPU_WALL_QWEN35_ACTION_PRECISION=mxint8"
+                "RPU_WALL_QWEN35_VISION_PRECISION=fp16"
+                "RPU_WALL_QWEN35_LANG_PRECISION=fp16"
+            )
+            YICHENG_PRECISION_ARGS=(--action-precision mxint8) ;;
+        mxint8)
+            YICHENG_PRECISION_ENV=(
+                "RPU_WALL_QWEN35_ACTION_PRECISION=mxint8"
+                "RPU_WALL_QWEN35_VISION_PRECISION=mxint8"
+                "RPU_WALL_QWEN35_LANG_PRECISION=fp16"
+            )
+            YICHENG_PRECISION_ARGS=(--action-precision mxint8) ;;
+        *) echo "--prec must be fp16, action_mxint8 or mxint8, got: ${1:-<empty>}" >&2; return 2 ;;
     esac
 }
 
