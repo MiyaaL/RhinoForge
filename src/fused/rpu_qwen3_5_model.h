@@ -328,6 +328,7 @@ private:
         return len >= 64 && (len % 64 == 0 || (wall_v1010_profile_ && len == 464));
     }
     bool can_fuse_lang_ar_norm(int64_t seq_len) const;
+    bool can_fuse_lang_ar_norm_fp8(int64_t seq_len) const;
     int64_t wall_max_prefix_rows() const { return wall_v1010_profile_ ? 512 : 384; }
     // Wall Action fused programs selected (process-cold, fixed at mode enable).
     bool                       wall_action_fusion_ = false;

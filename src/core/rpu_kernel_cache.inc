@@ -801,6 +801,12 @@ void KernelCache::initialize() {
                              std::make_pair("vision_all_reduce_layernorm_fp8",
                                             rpu_source_ops::vision_fusion_enabled() &&
                                             rpu_ops::has_kernel("vision_all_reduce_layernorm_fp8")),
+                             std::make_pair("lang_all_reduce_rmsnorm_fp8",
+                                            source.lang &&
+                                            rpu_ops::has_kernel("lang_all_reduce_rmsnorm_fp8")),
+                             std::make_pair("lang_silu_mul_fp8_k768",
+                                            source.lang &&
+                                            rpu_ops::has_kernel("lang_silu_mul_fp8_k768")),
 #endif
                              std::make_pair("gather_embedding_f16",
                                             source.embedding || source.vision)}) {

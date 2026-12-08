@@ -201,6 +201,8 @@ def test_native_cpp_fp8_w8a8_wiring_contract():
         "vision_qkv_rope_fp8_w8a8", "vision_up_gelu_fp8_w8a8", "vision_o_fp8_w8a8",
         "vision_down_fp8_w8a8", "merger_fc1_gelu_fp8_w8a8", "merger_fc2_fp8_w8a8",
         "vision_all_reduce_layernorm_fp8",
+        "lang_all_reduce_rmsnorm_fp8",
+        "lang_silu_mul_fp8_k768",
     ):
         assert f'"{name}"' in cache_inc, f"missing preload entry {name}"
 
@@ -225,3 +227,15 @@ def test_vision_fp8_ar_ln_fused_wiring_contract():
     assert "all_reduce_layernorm_fp8(" in vis_src
     assert vis_cpp.count("source::all_reduce_layernorm_fp8(") == 2
     assert "fp8_ln1_prequant" in vis_cpp and "fp8_ln2_fused" in vis_cpp
+
+
+def test_lang_fp8_p3_fused_wiring_contract():
+    lang_src = (ROOT / "src/fused/rpu_qwen3_5_lang_packed_source.h").read_text()
+    lang_cpp = (ROOT / "src/fused/rpu_qwen3_5_model.cpp").read_text()
+    assert "fp8_ar_rmsnorm_available()" in lang_src
+    assert "fp8_silu_mul_k768_available()" in lang_src
+    assert "all_reduce_rmsnorm_fp8(" in lang_src
+    assert "silu_mul_fp8_k768(" in lang_src
+    assert lang_cpp.count("qwen35_lang_packed_source::all_reduce_rmsnorm_fp8(") == 3
+    assert lang_cpp.count("qwen35_lang_packed_source::silu_mul_fp8_k768(") == 1
+    assert "fp8_ln1_prequant" in lang_cpp and "fp8_ln2_prequant" in lang_cpp

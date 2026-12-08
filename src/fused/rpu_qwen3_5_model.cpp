@@ -1665,11 +1665,17 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
         // qkv_zba +26% at 448 rows, K128 FP16) and is not wired. The rpu_ops
         // programs remain in the library for a future shape.
         if (wall_lang_fp8_w8a8_ && seq_len >= 64 && seq_len <= 512) {
+            const bool fp8_ln1_prequant =
+                can_fuse_lang_ar_norm_fp8(seq_len) && layer_idx > 0 && ctx().input_in_spm;
+            const uint32_t act_q = fp8_ln1_prequant ? addr(0, "input_norm") : addr(0, "fp8_qkv_q");
+            const uint32_t act_sa = fp8_ln1_prequant
+                ? (act_q + static_cast<uint32_t>(Align(seq_len * h, 256)))
+                : addr(0, "fp8_qkv_sa");
             qwen35_lang_packed_source::lang_qkv_fp8(
                 lang_fp8_[layer_idx].qkv_or_zba, lang_fp8_[layer_idx].qkv_or_zba_scale,
-                addr(0, "input_norm"), addr(0, "fp8_qkv_q"), addr(0, "fp8_qkv_sa"),
+                addr(0, "input_norm"), act_q, act_sa,
                 addr(0, "q"), addr(0, "attn_gate"), addr(0, "k"), addr(0, "v"),
-                static_cast<std::uint32_t>(seq_len));
+                static_cast<std::uint32_t>(seq_len), fp8_ln1_prequant);
         } else {
             qwen35_lang_packed_source::gemm(
                 qwen35_lang_packed_source::abi::Entry::LangQkv,
@@ -1991,6 +1997,14 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk) {
     if (source_action) {
         qwen35_action_source::reduce(
             addr(0, "oproj"), addr(0, "residual2"), static_cast<std::uint32_t>(action_len_));
+    } else if (can_fuse_lang_ar_norm_fp8(seq_len) && tp == NUM_CORES) {
+        const uint32_t q_out = addr(0, "residual1");
+        const uint32_t sa_out = q_out + static_cast<uint32_t>(Align(seq_len * h, 256));
+        qwen35_lang_packed_source::all_reduce_rmsnorm_fp8(
+            addr(0, "residual2"), addr(0, "oproj"), addr(0, "residual1"),
+            q_out, sa_out, layer_addr(layer_idx, 0, "post_norm_w"),
+            static_cast<std::uint32_t>(seq_len), static_cast<float>(eps_),
+            2u * static_cast<unsigned>(layer_idx));
     } else if (can_fuse_lang_ar_norm(seq_len) && tp == NUM_CORES) {
         qwen35_lang_source::all_reduce_rmsnorm(
             addr(0, "residual2"), addr(0, "oproj"), addr(0, "residual1"),
@@ -2098,11 +2112,17 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
 #ifdef RPU_HAS_SOURCE_LANG_PLANAR
         // FP16 only; see the qkv site for the measured MXINT8 loss.
         if (wall_lang_fp8_w8a8_ && L >= 64 && L <= 512) {
+            const bool fp8_ln1_prequant =
+                !decode && can_fuse_lang_ar_norm_fp8(L) && layer_idx > 0 && ctx().input_in_spm;
+            const uint32_t act_q = fp8_ln1_prequant ? D("input_norm") : D("fp8_zba_q");
+            const uint32_t act_sa = fp8_ln1_prequant
+                ? (act_q + static_cast<uint32_t>(Align(L * hidden, 256)))
+                : D("fp8_zba_sa");
             qwen35_lang_packed_source::lang_qkv_zba_fp8(
                 lang_fp8_[layer_idx].qkv_or_zba, lang_fp8_[layer_idx].qkv_or_zba_scale,
-                D("input_norm"), D("fp8_zba_q"), D("fp8_zba_sa"),
+                D("input_norm"), act_q, act_sa,
                 q_out, k_out, v_out, z_out, b_out, a_out,
-                static_cast<std::uint32_t>(L));
+                static_cast<std::uint32_t>(L), fp8_ln1_prequant);
         } else {
             qwen35_lang_packed_source::gemm(
                 qwen35_lang_packed_source::abi::Entry::LangQkvZba,
@@ -2606,7 +2626,15 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode)
         fused_prefill ? D("gdn_c_fused_cs") : D("gdn_cs"),
         &conv_state_live_addr_[layer_idx], 0, Kc * lconv, Kc * lconv * 2, nc);
     // AllReduce the out_proj partials + h_in residual → post-mixer stream (== HF `mixer_out`).
-    if (!decode && can_fuse_lang_ar_norm(L) && nc == NUM_CORES) {
+    if (!decode && can_fuse_lang_ar_norm_fp8(L) && nc == NUM_CORES) {
+        const uint32_t q_out = addr(0, "residual1");
+        const uint32_t sa_out = q_out + static_cast<uint32_t>(Align(L * hidden, 256));
+        qwen35_lang_packed_source::all_reduce_rmsnorm_fp8(
+            D("residual2"), m_buf, addr(0, "residual1"),
+            q_out, sa_out, layer_addr(layer_idx, 0, "post_norm_w"),
+            static_cast<std::uint32_t>(L), static_cast<float>(eps_),
+            2u * static_cast<unsigned>(layer_idx));
+    } else if (!decode && can_fuse_lang_ar_norm(L) && nc == NUM_CORES) {
         qwen35_lang_source::all_reduce_rmsnorm(
             D("residual2"), m_buf, addr(0, "residual1"),
             addr(0, "residual1"), layer_addr(layer_idx, 0, "post_norm_w"),
@@ -2755,10 +2783,16 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
 #ifdef RPU_HAS_SOURCE_LANG_PLANAR
             // FP16 only; see the qkv site for the measured MXINT8 loss.
             if (wall_lang_fp8_w8a8_ && seq_len >= 64 && seq_len <= 512) {
+                const bool fp8_ln2_prequant = can_fuse_lang_ar_norm_fp8(seq_len);
+                const uint32_t act_q = fp8_ln2_prequant ? addr(0, "residual1") : addr(0, "fp8_gateup_q");
+                const uint32_t act_sa = fp8_ln2_prequant
+                    ? (act_q + static_cast<uint32_t>(Align(seq_len * h, 256)))
+                    : addr(0, "fp8_gateup_sa");
                 qwen35_lang_packed_source::lang_gateup_fp8(
                     lang_fp8_[layer_idx].gateup, lang_fp8_[layer_idx].gateup_scale,
-                    addr(0, "residual1"), addr(0, "fp8_gateup_q"), addr(0, "fp8_gateup_sa"),
-                    addr(0, "gate"), addr(0, "up"), static_cast<std::uint32_t>(seq_len));
+                    addr(0, "residual1"), act_q, act_sa,
+                    addr(0, "gate"), addr(0, "up"), static_cast<std::uint32_t>(seq_len),
+                    fp8_ln2_prequant);
             } else {
                 qwen35_lang_packed_source::gemm(
                     qwen35_lang_packed_source::abi::Entry::LangGateUp,
@@ -2771,45 +2805,74 @@ void Qwen3_5Model::emit_mlp_and_output(int layer_idx, const ChunkInfo& chunk) {
                 false,
                 "lang_gateup requires an ABI-7 planar language GEMM build");
 #endif
-            const int64_t local_elements =
-                seq_len * (intermediate_size() / NUM_CORES);
-            const bool source_silu = use_silu_ &&
-                qwen35_lang_source::silu_selected(seq_len, action_mode_);
-            if (use_silu_ && !source_silu) {
-                rpu_launch_eltwise_unary_spm_kernel(
-                    addr(0, "gate"), addr(0, "gate"), local_elements,
-                    ValuOpType::SILU);
-            }
-            if (source_silu) {
-                TORCH_CHECK(
-                    qwen35_lang_source::silu_mul(
-                        addr(0, "gate"), addr(0, "up"), addr(0, "gate"),
-                        local_elements, seq_len, NUM_CORES, action_mode_),
-                    "selected Wall language SiLU-mul profile did not dispatch");
-            } else {
-                rpu_launch_eltwise_binary_spm_kernel(
-                    addr(0, "gate"), addr(0, "up"), addr(0, "gate"),
-                    local_elements, ValuOpType::MUL, c10::Half(1.0),
-                    NUM_CORES);
-            }
-            if (wall_lang_fp8_w8a8_ && seq_len >= 64 && seq_len <= 512) {
-                // residual1 is dead after lang_gateup until all_reduce(_rmsnorm) overwrites it.
-                // Aliasing fp8_down_q (cs*768 B) + fp8_down_sa (cs*32 B) inside residual1 (cs*4096 B)
-                // adds zero SPM bytes to the phase-22 peak at M=512.
+            const bool fp8_silu_fused = wall_lang_fp8_w8a8_ && use_silu_ &&
+                seq_len >= 64 && seq_len <= 512 && (seq_len % 16) == 0 &&
+                intermediate_size() == 6144 &&
+                qwen35_lang_packed_source::fp8_silu_mul_k768_available();
+            if (fp8_silu_fused) {
+                // Fused P3: SiLU(gate)*up + per-row FP8 quant directly into dead residual1,
+                // skipping intermediate FP16 gate store/reload and fp8_quant_rows_f16.
                 const uint32_t fp8_down_q = addr(0, "residual1");
                 const uint32_t fp8_down_sa =
                     fp8_down_q + static_cast<uint32_t>(Align(seq_len * (intermediate_size() / NUM_CORES), 256));
+                qwen35_lang_packed_source::silu_mul_fp8_k768(
+                    addr(0, "gate"), addr(0, "up"), fp8_down_q, fp8_down_sa,
+                    static_cast<std::uint32_t>(seq_len));
                 qwen35_lang_packed_source::lang_down_fp8(
                     lang_fp8_[layer_idx].down, lang_fp8_[layer_idx].down_scale,
                     addr(0, "gate"), fp8_down_q, fp8_down_sa,
-                    addr(0, "down"), static_cast<std::uint32_t>(seq_len));
+                    addr(0, "down"), static_cast<std::uint32_t>(seq_len),
+                    /*prequantized=*/true);
             } else {
-                launch_linear(
-                    addr(0, "gate"), lw.down_w, addr(0, "down"),
-                    seq_len, h, intermediate_size(),
-                    /*partition=*/0, NUM_CORES);
+                const int64_t local_elements =
+                    seq_len * (intermediate_size() / NUM_CORES);
+                const bool source_silu = use_silu_ &&
+                    qwen35_lang_source::silu_selected(seq_len, action_mode_);
+                if (use_silu_ && !source_silu) {
+                    rpu_launch_eltwise_unary_spm_kernel(
+                        addr(0, "gate"), addr(0, "gate"), local_elements,
+                        ValuOpType::SILU);
+                }
+                if (source_silu) {
+                    TORCH_CHECK(
+                        qwen35_lang_source::silu_mul(
+                            addr(0, "gate"), addr(0, "up"), addr(0, "gate"),
+                            local_elements, seq_len, NUM_CORES, action_mode_),
+                        "selected Wall language SiLU-mul profile did not dispatch");
+                } else {
+                    rpu_launch_eltwise_binary_spm_kernel(
+                        addr(0, "gate"), addr(0, "up"), addr(0, "gate"),
+                        local_elements, ValuOpType::MUL, c10::Half(1.0),
+                        NUM_CORES);
+                }
+                if (wall_lang_fp8_w8a8_ && seq_len >= 64 && seq_len <= 512) {
+                    // residual1 is dead after lang_gateup until all_reduce(_rmsnorm) overwrites it.
+                    // Aliasing fp8_down_q (cs*768 B) + fp8_down_sa (cs*32 B) inside residual1 (cs*4096 B)
+                    // adds zero SPM bytes to the phase-22 peak at M=512.
+                    const uint32_t fp8_down_q = addr(0, "residual1");
+                    const uint32_t fp8_down_sa =
+                        fp8_down_q + static_cast<uint32_t>(Align(seq_len * (intermediate_size() / NUM_CORES), 256));
+                    qwen35_lang_packed_source::lang_down_fp8(
+                        lang_fp8_[layer_idx].down, lang_fp8_[layer_idx].down_scale,
+                        addr(0, "gate"), fp8_down_q, fp8_down_sa,
+                        addr(0, "down"), static_cast<std::uint32_t>(seq_len));
+                } else {
+                    launch_linear(
+                        addr(0, "gate"), lw.down_w, addr(0, "down"),
+                        seq_len, h, intermediate_size(),
+                        /*partition=*/0, NUM_CORES);
+                }
             }
-            if (can_fuse_lang_ar_norm(seq_len) &&
+            if (can_fuse_lang_ar_norm_fp8(seq_len) &&
+                !is_last_layer && ctx().output_to_spm) {
+                const uint32_t q_out = addr(0, "input_norm");
+                const uint32_t sa_out = q_out + static_cast<uint32_t>(Align(seq_len * h, 256));
+                qwen35_lang_packed_source::all_reduce_rmsnorm_fp8(
+                    addr(0, "residual1"), addr(0, "down"), addr(0, "residual2"),
+                    q_out, sa_out, layer_addr(layer_idx + 1, 0, "norm_w"),
+                    static_cast<std::uint32_t>(seq_len), static_cast<float>(eps_),
+                    2u * static_cast<unsigned>(layer_idx) + 1u);
+            } else if (can_fuse_lang_ar_norm(seq_len) &&
                 !is_last_layer && ctx().output_to_spm) {
                 qwen35_lang_source::all_reduce_rmsnorm(
                     addr(0, "residual1"), addr(0, "down"), addr(0, "residual2"),
@@ -3568,6 +3631,16 @@ bool Qwen3_5Model::can_fuse_lang_ar_norm(int64_t seq_len) const {
     return !action_mode_ && !get_debug_export() &&
            qwen35_lang_source::all_reduce_rmsnorm_selected(
                seq_len, hidden_size(), eps_, action_mode_);
+}
+
+bool Qwen3_5Model::can_fuse_lang_ar_norm_fp8(int64_t seq_len) const {
+    return wall_lang_fp8_w8a8_ && !action_mode_ && !get_debug_export() &&
+           can_fuse_lang_ar_norm(seq_len) &&
+           seq_len >= 64 && seq_len <= 512 && (seq_len % 16) == 0 &&
+           qwen35_lang_packed_source::selected(rpu_source_ops::LangOp::Qkv) &&
+           qwen35_lang_packed_source::selected(rpu_source_ops::LangOp::QkvZba) &&
+           qwen35_lang_packed_source::selected(rpu_source_ops::LangOp::GateUp) &&
+           qwen35_lang_packed_source::fp8_ar_rmsnorm_available();
 }
 
 void Qwen3_5Model::set_wall_cache_only(bool enabled) {

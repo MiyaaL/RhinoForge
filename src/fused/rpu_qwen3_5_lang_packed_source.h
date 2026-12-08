@@ -105,6 +105,14 @@ inline bool fp8_w8a8_available() {
            rpu_ops::has_kernel("lang_down_fp8_w8a8");
 }
 
+inline bool fp8_ar_rmsnorm_available() {
+    return rpu_ops::has_kernel("lang_all_reduce_rmsnorm_fp8");
+}
+
+inline bool fp8_silu_mul_k768_available() {
+    return rpu_ops::has_kernel("lang_silu_mul_fp8_k768");
+}
+
 inline void launch_fp8(const fp8::Plan& plan) {
     auto* kernel = GET_KERNEL(plan.name);
     TORCH_CHECK(kernel, "Language FP8 W8A8 program is unavailable: ", plan.name);
@@ -156,12 +164,31 @@ inline void fp8_quant_row_weight_k6144(const at::Tensor& src, const at::Tensor& 
         blocks}));
 }
 
+inline void all_reduce_rmsnorm_fp8(
+    std::uint32_t x, std::uint32_t partial, std::uint32_t residual,
+    std::uint32_t q, std::uint32_t sa, std::uint32_t gamma,
+    std::uint32_t rows, float eps, unsigned sync_epoch) {
+    launch_fp8(fp8::lang_all_reduce_rmsnorm_fp8({
+        offset(x), offset(partial), offset(residual),
+        offset(q), offset(sa), offset(gamma), rows, eps, sync_epoch}));
+}
+
+inline void silu_mul_fp8_k768(
+    std::uint32_t gate, std::uint32_t up,
+    std::uint32_t q_out, std::uint32_t sa_out, std::uint32_t rows) {
+    launch_fp8(fp8::lang_silu_mul_fp8_k768({
+        offset(gate), offset(up), offset(q_out), offset(sa_out), rows}));
+}
+
 inline void lang_qkv_fp8(const at::Tensor& w, const at::Tensor& ws,
                          std::uint32_t src_f16, std::uint32_t act_q,
                          std::uint32_t act_sa, std::uint32_t q_out,
                          std::uint32_t qgate_out, std::uint32_t k_out,
-                         std::uint32_t v_out, std::uint32_t rows) {
-    launch_fp8(fp8::quant_rows({offset(src_f16), offset(act_q), offset(act_sa), rows, 2048}));
+                         std::uint32_t v_out, std::uint32_t rows,
+                         bool prequantized = false) {
+    if (!prequantized) {
+        launch_fp8(fp8::quant_rows({offset(src_f16), offset(act_q), offset(act_sa), rows, 2048}));
+    }
     launch_fp8(fp8::lang_qkv({
         offset(act_q), offset(act_sa),
         fp8_ddr(w, 8192ULL * 2048ULL, "lang qkv fp8 W"),
@@ -174,8 +201,11 @@ inline void lang_qkv_zba_fp8(const at::Tensor& w, const at::Tensor& ws,
                              std::uint32_t act_sa, std::uint32_t q_out,
                              std::uint32_t k_out, std::uint32_t v_out,
                              std::uint32_t z_out, std::uint32_t b_out,
-                             std::uint32_t a_out, std::uint32_t rows) {
-    launch_fp8(fp8::quant_rows({offset(src_f16), offset(act_q), offset(act_sa), rows, 2048}));
+                             std::uint32_t a_out, std::uint32_t rows,
+                             bool prequantized = false) {
+    if (!prequantized) {
+        launch_fp8(fp8::quant_rows({offset(src_f16), offset(act_q), offset(act_sa), rows, 2048}));
+    }
     launch_fp8(fp8::lang_qkv_zba({
         offset(act_q), offset(act_sa),
         fp8_ddr(w, 8448ULL * 2048ULL, "lang zba fp8 W"),
@@ -187,8 +217,11 @@ inline void lang_qkv_zba_fp8(const at::Tensor& w, const at::Tensor& ws,
 inline void lang_gateup_fp8(const at::Tensor& w, const at::Tensor& ws,
                             std::uint32_t src_f16, std::uint32_t act_q,
                             std::uint32_t act_sa, std::uint32_t gate_out,
-                            std::uint32_t up_out, std::uint32_t rows) {
-    launch_fp8(fp8::quant_rows({offset(src_f16), offset(act_q), offset(act_sa), rows, 2048}));
+                            std::uint32_t up_out, std::uint32_t rows,
+                            bool prequantized = false) {
+    if (!prequantized) {
+        launch_fp8(fp8::quant_rows({offset(src_f16), offset(act_q), offset(act_sa), rows, 2048}));
+    }
     launch_fp8(fp8::lang_gateup({
         offset(act_q), offset(act_sa),
         fp8_ddr(w, 12288ULL * 2048ULL, "lang gateup fp8 W"),
@@ -211,8 +244,10 @@ inline void lang_o_fp8(const at::Tensor& w, const at::Tensor& ws,
 inline void lang_down_fp8(const at::Tensor& w, const at::Tensor& ws,
                           std::uint32_t src_f16, std::uint32_t act_q,
                           std::uint32_t act_sa, std::uint32_t out,
-                          std::uint32_t rows) {
-    launch_fp8(fp8::quant_rows({offset(src_f16), offset(act_q), offset(act_sa), rows, 768}));
+                          std::uint32_t rows, bool prequantized = false) {
+    if (!prequantized) {
+        launch_fp8(fp8::quant_rows({offset(src_f16), offset(act_q), offset(act_sa), rows, 768}));
+    }
     launch_fp8(fp8::lang_down({
         offset(act_q), offset(act_sa),
         fp8_ddr(w, 2048ULL * 6144ULL, "lang down fp8 W"),
@@ -221,6 +256,17 @@ inline void lang_down_fp8(const at::Tensor& w, const at::Tensor& ws,
 }
 #else
 inline bool fp8_w8a8_available() { return false; }
+inline bool fp8_ar_rmsnorm_available() { return false; }
+inline bool fp8_silu_mul_k768_available() { return false; }
+inline void all_reduce_rmsnorm_fp8(std::uint32_t, std::uint32_t, std::uint32_t,
+                                   std::uint32_t, std::uint32_t, std::uint32_t,
+                                   std::uint32_t, float, unsigned) {
+    TORCH_CHECK(false, "Language FP8 AR+RMSNorm requires rpu_ops/fp8_w8a8_abi.hpp");
+}
+inline void silu_mul_fp8_k768(std::uint32_t, std::uint32_t, std::uint32_t,
+                              std::uint32_t, std::uint32_t) {
+    TORCH_CHECK(false, "Language FP8 SiLU-Mul requires rpu_ops/fp8_w8a8_abi.hpp");
+}
 inline void fp8_quant_col_weight_k2048(const at::Tensor&, const at::Tensor&, const at::Tensor&, std::uint32_t) {
     TORCH_CHECK(false, "Language FP8 W8A8 requires rpu_ops/fp8_w8a8_abi.hpp");
 }
@@ -232,16 +278,16 @@ inline void fp8_quant_row_weight_k6144(const at::Tensor&, const at::Tensor&, con
 }
 inline void lang_qkv_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
                          std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
-                         std::uint32_t, std::uint32_t) {
+                         std::uint32_t, std::uint32_t, bool = false) {
     TORCH_CHECK(false, "Language FP8 W8A8 requires rpu_ops/fp8_w8a8_abi.hpp");
 }
 inline void lang_qkv_zba_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
                              std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
-                             std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+                             std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, bool = false) {
     TORCH_CHECK(false, "Language FP8 W8A8 requires rpu_ops/fp8_w8a8_abi.hpp");
 }
 inline void lang_gateup_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
-                            std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+                            std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, bool = false) {
     TORCH_CHECK(false, "Language FP8 W8A8 requires rpu_ops/fp8_w8a8_abi.hpp");
 }
 inline void lang_o_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
@@ -249,7 +295,7 @@ inline void lang_o_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std:
     TORCH_CHECK(false, "Language FP8 W8A8 requires rpu_ops/fp8_w8a8_abi.hpp");
 }
 inline void lang_down_fp8(const at::Tensor&, const at::Tensor&, std::uint32_t, std::uint32_t,
-                          std::uint32_t, std::uint32_t, std::uint32_t) {
+                          std::uint32_t, std::uint32_t, std::uint32_t, bool = false) {
     TORCH_CHECK(false, "Language FP8 W8A8 requires rpu_ops/fp8_w8a8_abi.hpp");
 }
 #endif
